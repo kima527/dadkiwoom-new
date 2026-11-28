@@ -225,8 +225,11 @@ def get_venue_session_state(
     if dtime(8, 50, 0) <= now_t < dtime(9, 0, 0):
         return False, "정규장 동시호가(08:50~09:00)", ""
 
-    if dtime(9, 0, 0) <= now_t < dtime(15, 30, 0):
-        return True, "KRX 정규장(09:00~15:30)", "KRX"
+    if dtime(9, 0, 0) <= now_t < dtime(15, 19, 30):
+        return True, "KRX 정규장(09:00~15:19:30)", "KRX"
+
+    if dtime(15, 19, 30) <= now_t < dtime(15, 30, 0):
+        return False, "KRX 종가 동시호가(15:19:30~15:30:00)", ""
 
     if dtime(15, 30, 0) <= now_t < dtime(15, 40, 0):
         return False, "장후 동시호가 전환(15:30~15:40)", ""

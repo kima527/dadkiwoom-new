@@ -103,6 +103,20 @@ def test_venue_session_rules():
     assert ok_n2 and ex_n2 == "KRX"
     assert ok_k2 and ex_k2 == "KRX"
 
+    # 15:19:30 KRX 종가 동시호가 차단 -> 15:40:00 애프터장 재개 검증
+    wed_151929 = datetime(2026, 11, 25, 15, 19, 29)
+    wed_151930 = datetime(2026, 11, 25, 15, 19, 30)
+    wed_152500 = datetime(2026, 11, 25, 15, 25, 0)
+    wed_154000 = datetime(2026, 11, 25, 15, 40, 0)
+    assert get_venue_session_state("KRX", wed_151929)[0] is True
+    assert get_venue_session_state("NXT", wed_151929)[0] is True
+    assert get_venue_session_state("KRX", wed_151930)[0] is False
+    assert get_venue_session_state("NXT", wed_151930)[0] is False
+    assert get_venue_session_state("KRX", wed_152500)[0] is False
+    assert get_venue_session_state("NXT", wed_152500)[0] is False
+    assert get_venue_session_state("NXT", wed_154000) == (True, "NXT 애프터마켓(15:40~20:00)", "NXT")
+    assert get_venue_session_state("KRX", wed_154000) == (True, "SOR 애프터마켓(15:40~20:00)", "SOR")
+
     wed_1630 = datetime(2026, 11, 25, 16, 30, 0)
     ok_n3, _, ex_n3 = get_venue_session_state("NXT", wed_1630)
     ok_k3, _, ex_k3 = get_venue_session_state("KRX", wed_1630, allow_krx_aftermarket=True)
@@ -566,6 +580,14 @@ def test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles():
     sc_0903 = score_60m_entry_candidate(6.5, early_daily, sig_ok, rvp_early, now_dt=datetime(2026, 11, 26, 9, 3, 30))
     assert sc_0903["tv_mode"] == "3m수급" and abs(sc_0903["eff_tv_ratio_pct"] - 320.0) < 0.5
     assert sc_0903["score_tv"] >= 24.0, f"Expected >=24/30 on 3m surge at 09:03, got {sc_0903}"
+
+    # 2-B) NXT 0.2배 보정은 8점 절대규모에만 적용되고 activity_3m(22점 비율)에 이중 적용되지 않음 검증
+    rvp_nxt_eq = {"rvp_valid": True, "rvp60": 145.0, "rvp180": 130.0, "v_3m": 500_000_000.0, "activity_3m": 2.0, "is_nxt": True}
+    rvp_krx_eq = {"rvp_valid": True, "rvp60": 145.0, "rvp180": 130.0, "v_3m": 2_500_000_000.0, "activity_3m": 2.0, "is_nxt": False}
+    sc_nxt = score_60m_entry_candidate(5.0, early_daily, sig_ok, rvp_nxt_eq, now_dt=datetime(2026, 11, 26, 8, 5, 0))
+    sc_krx = score_60m_entry_candidate(5.0, early_daily, sig_ok, rvp_krx_eq, now_dt=datetime(2026, 11, 26, 9, 5, 0))
+    assert sc_nxt["eff_tv_ratio_pct"] == 200.0 and sc_krx["eff_tv_ratio_pct"] == 200.0
+    assert sc_nxt["score_tv"] == sc_krx["score_tv"], f"0.2x scale must equalize 8pt size only, no double scale on activity_3m: {sc_nxt} vs {sc_krx}"
 
     # 3) 시간대별 RVP 허들 점검
     req_0830 = get_rvp_entry_requirements(datetime(2026, 11, 26, 8, 30, 0))
