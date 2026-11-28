@@ -654,6 +654,83 @@ def test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles():
     print("PASS test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles")
 
 
+def test_60m_gijun_upward_inflection_take_profit():
+    # 1) evaluate_60m_exit 단위 검증:
+    #    - 5-20 GC 유지(데드크로스 미발생) + 수익중(+10.4%) + 기준선 상향 변곡(48,000 -> 56,000) -> 전량 익절!
+    sig_up = {
+        "valid": True,
+        "price": 55200.0,
+        "tema5": 54500.0,
+        "tema20": 51000.0,
+        "gijun_60m": 56000.0,
+        "is_gc_bull": True,
+        "dc_sell_signal": False,
+        "dc_reason": "",
+    }
+    sell_tp, reason_tp, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=50000.0, ref_gijun_60m=48000.0)
+    assert sell_tp and "상향 변곡" in reason_tp, f"Expected gijun upward inflection take profit: {(sell_tp, reason_tp)}"
+
+    #    - 손실중(entry=58,000 -> live=55,200, -4.8%)에는 상향 변곡 익절 미작동
+    sell_loss, _, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=58000.0, ref_gijun_60m=48000.0)
+    assert not sell_loss, "Must NOT take-profit-exit when position is in loss"
+
+    #    - 하향 변곡(58,000 -> 53,000)은 상향 변곡이 아니므로 유지
+    sig_down = dict(sig_up, gijun_60m=53000.0)
+    sell_dn, _, _ = evaluate_60m_exit(sig_down, 55200.0, False, entry_price=50000.0, ref_gijun_60m=58000.0)
+    assert not sell_dn, "Downward gijun step must NOT trigger upward inflection exit"
+
+    # 2) 실제 60분봉 DataFrame 피크 생성 + Swing60mBot 엔드투엔드 전량 익절 검증 (1주 마커 보존!)
+    # 60봉 완만 상승(5>20>60 정배열, 46,000 -> 49,000 피크 후 48,000으로 꺾여 gijun=49,000) -> 진입(50,000)
+    # -> 54,000 -> 58,000 급등 후 57,200 소폭 눌림(TEMA5 > TEMA20 유지, gijun이 49,000 -> 58,000 상향 변곡!)
+    hist = (
+        [40000.0 + i * 100.0 for i in range(60)]  # up to 45900
+        + [46500.0, 47800.0, 49000.0, 48200.0, 48600.0, 50000.0]  # peak at 49,000 -> gijun_60m=49,000
+        + [53000.0, 55500.0, 58000.0]
+    )
+    df_hold = _make_60m_df(hist, start_dt=datetime(2026, 11, 20, 9, 0))
+    last_bar_dt = df_hold.index[-1].to_pydatetime()
+
+    class _FakeUpInflectAPI(_FakeAPI):
+        def get_60m_candles(self, code):
+            if code == "323280":
+                return df_hold.copy()
+            return super().get_60m_candles(code)
+
+    fake_api = _FakeUpInflectAPI()
+    fake_api.holdings["323280"]["qty"] = 86
+    bot = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api, condition_name="")
+    bot._clear_active_position()
+    bot.state.update({
+        "active_code": "323280",
+        "active_name": "태성",
+        "marker_qty": 1,
+        "bot_qty": 85,
+        "entry_price": 50000.0,
+        "ref_gijun_60m": 49000.0,
+        "was_above_60m_gijun": True,
+    })
+    bot._save_state()
+
+    # 아직 직전봉 고점(58,000) 위에서 계속 상승(59,500)할 때는 변곡 미발생 -> 보유 유지
+    now_ep = _t.time()
+    bot.live_ticks["323280"] = {"price": 59500.0, "ts": now_ep}
+    bot.live_orderbooks["323280"] = {"ask1": 59500.0, "bid1": 59500.0, "ts": now_ep}
+    t_next_hr = last_bar_dt + timedelta(hours=1, minutes=10)
+    bot.run_cycle(now_dt=t_next_hr.replace(year=2026, month=11, day=26, hour=10, minute=10))
+    assert len(fake_api.orders) == 0, f"Must hold while rising cleanly with no inflection: {fake_api.orders}"
+
+    # 58,000 -> 57,200 소폭 눌림(아직 5-20 GC & +14.4% 수익중) -> 기준선 49,000 -> 58,000 상향 변곡 즉시 전량 익절(85주, 1주 보존)!
+    bot.live_ticks["323280"] = {"price": 57200.0, "ts": _t.time()}
+    bot.live_orderbooks["323280"] = {"ask1": 57200.0, "bid1": 57200.0, "ts": _t.time()}
+    bot.run_cycle(now_dt=datetime(2026, 11, 26, 10, 20))
+    assert len(fake_api.orders) == 1, f"Expected full take-profit sell on upward gijun inflection: {fake_api.orders}"
+    assert fake_api.orders[0][:3] == ("SELL", "323280", 85)
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print("PASS test_60m_gijun_upward_inflection_take_profit")
+
+
 if __name__ == "__main__":
     test_venue_session_rules()
     test_daily_seryek_gijun_formula()
@@ -667,4 +744,5 @@ if __name__ == "__main__":
     test_order_flow_auction_gap_ka10003_and_c0_180()
     test_gc_zero_chase_and_hard_gate_blackout()
     test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles()
-    print("\nALL 12 SWING_60M TESTS PASSED!")
+    test_60m_gijun_upward_inflection_take_profit()
+    print("\nALL 13 SWING_60M TESTS PASSED!")
