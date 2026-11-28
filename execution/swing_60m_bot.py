@@ -266,6 +266,57 @@ def get_open_stabilization_block(
     return False, ""
 
 
+def get_rvp_entry_requirements(now_dt: Optional[datetime] = None) -> Dict[str, Any]:
+    """
+    시간대별 RVP 최소 허들 & 횡보장(10:00~14:30) 돌파 필터 기준 반환:
+      - 08:00~09:30 (프리마켓·개장 초반): rvp60 >= 85%, rvp180 >= 80%
+      - 09:30~10:00 (오전 2차 수급전환) : rvp60 >= 100%, rvp180 >= 95%
+      - 10:00~14:30 (장중 순환매 선별) : rvp60 >= 120%, rvp180 >= 105%, 3m 활동성 >= 1.20x, 3m 순매수 > 0
+      - 14:30~20:00 (장후반·애프터)    : rvp60 >= 100%, rvp180 >= 95%
+    """
+    dt = now_dt or datetime.now()
+    now_t = dt.time()
+    if dtime(8, 0, 0) <= now_t < dtime(9, 30, 0):
+        return {
+            "rvp60_min": 85.0,
+            "rvp180_min": 80.0,
+            "activity_min": 0.0,
+            "require_net_buy_pos": False,
+            "label": "초반(>=85%)",
+        }
+    if dtime(9, 30, 0) <= now_t < dtime(10, 0, 0):
+        return {
+            "rvp60_min": 100.0,
+            "rvp180_min": 95.0,
+            "activity_min": 0.0,
+            "require_net_buy_pos": False,
+            "label": "오전전환(>=100%)",
+        }
+    if dtime(10, 0, 0) <= now_t < dtime(14, 30, 0):
+        return {
+            "rvp60_min": 120.0,
+            "rvp180_min": 105.0,
+            "activity_min": 1.20,
+            "require_net_buy_pos": True,
+            "label": "장중순환매(>=120%·활동>=1.2x)",
+        }
+    if dtime(14, 30, 0) <= now_t < dtime(20, 0, 0):
+        return {
+            "rvp60_min": 100.0,
+            "rvp180_min": 95.0,
+            "activity_min": 0.0,
+            "require_net_buy_pos": False,
+            "label": "후반·애프터(>=100%)",
+        }
+    return {
+        "rvp60_min": 85.0,
+        "rvp180_min": 80.0,
+        "activity_min": 0.0,
+        "require_net_buy_pos": False,
+        "label": "시간외(>=85%)",
+    }
+
+
 def inject_live_price_60m(
     df_60m: Optional[pd.DataFrame],
     current_price: Optional[float] = None,
@@ -440,14 +491,22 @@ def evaluate_60m_exit(
     live_price: float,
     was_above_60m_gijun: bool,
     gijun_buffer_pct: float = 0.0,
+    take_profit_pct: float = 0.0,
+    entry_price: float = 0.0,
 ) -> Tuple[bool, str, bool]:
     """
     60분봉 보유 청산 판정:
-      1) 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 매도
-      2) 백업: 60분봉 기준선(theme_gijun) 위에 안착했던 종목이 기준선 하향 이탈 시 즉시 전량 시장가 매도
+      1) 선택 목표 수익률(`take_profit_pct > 0`) 도달 시 전량 시장가 익절
+      2) 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 매도
+      3) 백업: 60분봉 기준선(theme_gijun) 위에 안착했던 종목이 기준선 하향 이탈 시 즉시 전량 시장가 매도
     """
     gijun_60m = float(sig_60m.get("gijun_60m", 0.0) or 0.0)
     updated_above = bool(was_above_60m_gijun or (gijun_60m > 0 and live_price >= gijun_60m * 1.001))
+
+    if take_profit_pct and take_profit_pct > 0 and entry_price and entry_price > 0 and live_price > 0:
+        pnl_pct = (live_price - entry_price) / entry_price * 100.0
+        if pnl_pct >= float(take_profit_pct):
+            return True, f"목표 수익률(+{take_profit_pct:.1f}%) 도달 익절({pnl_pct:+.2f}%)", updated_above
 
     if sig_60m.get("dc_sell_signal"):
         return True, sig_60m.get("dc_reason") or "60분봉 TEMA 5-20 데드크로스", updated_above
@@ -461,16 +520,46 @@ def evaluate_60m_exit(
     return False, "", updated_above
 
 
+def _size_score_from_eok(tv_eok: float) -> float:
+    if tv_eok >= 300.0:
+        return 8.0
+    if tv_eok >= 150.0:
+        return 6.0
+    if tv_eok >= 70.0:
+        return 4.0
+    if tv_eok >= 25.0:
+        return 2.0
+    return 1.0
+
+
+def _flow_size_score_from_v3m(v_3m_krw: float, is_nxt: bool = False) -> float:
+    """최근 3분 거래대금 절대 규모(0~8점): NXT는 유동성 0.2배 보정, KRX 3분 25억(분당 ~8.3억) 이상 만점"""
+    s = 0.2 if is_nxt else 1.0
+    v_equiv_eok = (max(0.0, float(v_3m_krw)) / 1e8) / s
+    if v_equiv_eok >= 25.0:
+        return 8.0
+    if v_equiv_eok >= 12.0:
+        return 6.0
+    if v_equiv_eok >= 5.0:
+        return 4.0
+    if v_equiv_eok >= 2.0:
+        return 2.0
+    return 1.0
+
+
 def score_60m_entry_candidate(
     day_ret_pct: float,
     daily_metrics: Dict[str, Any],
     sig_60m: Dict[str, Any],
     rvp_info: Optional[Dict[str, Any]] = None,
-) -> Dict[str, float]:
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
     """
     9종목 풀 중 1종목 풀매수 우선순위 100점 스코어링:
       1) 당일 상승률(힘)         : 35점
-      2) 5일평균 거래대금 비율/규모: 30점 (비율 22 + 절대대금 8)
+      2) 거래대금 비율·규모       : 30점 (비율 22 + 절대대금 8)
+         - 프리/애프터 및 09:00~09:30 장초반: 실시간 3분 거래대금(v_3m)·동시간대 대비 폭증비율(activity_3m) 근거
+         - 09:30~15:30 정규장 중반 이후   : 일봉 당일 누적과 3분 수급 폭증 점진 결합(오후 순환매 즉시 포착)
       3) 일봉 기준·세력선 & 3-5 GC : 20점
       4) 실시간 체결강도(RVP)·각도  : 15점
     """
@@ -478,19 +567,54 @@ def score_60m_entry_candidate(
     score_ret = min(35.0, max(0.0, (float(day_ret_pct) + 1.0) / 21.0 * 35.0))
 
     # 2) 거래대금 비율 + 규모 (30점)
+    rvp_info = rvp_info or {}
+    rvp_valid = bool(rvp_info.get("rvp_valid", False))
+    v_3m = float(rvp_info.get("v_3m", 0.0) or 0.0)
+    act_3m = float(rvp_info.get("activity_3m", 0.0) or 0.0)
+    flow_is_nxt = bool(rvp_info.get("is_nxt", False))
+
     tv_ratio = float(daily_metrics.get("tv_ratio_pct", 0.0) or 0.0)
     today_tv_eok = float(daily_metrics.get("today_tv_eok", 0.0) or 0.0)
-    score_tv_ratio = min(22.0, max(0.0, (tv_ratio - 50.0) / 350.0 * 22.0))
-    if today_tv_eok >= 300.0:
-        score_tv_size = 8.0
-    elif today_tv_eok >= 150.0:
-        score_tv_size = 6.0
-    elif today_tv_eok >= 70.0:
-        score_tv_size = 4.0
-    elif today_tv_eok >= 25.0:
-        score_tv_size = 2.0
+    today_tv_is_live = bool(daily_metrics.get("today_tv_is_live", True))
+
+    daily_ratio_score = min(22.0, max(0.0, (tv_ratio - 50.0) / 350.0 * 22.0)) if today_tv_is_live else 0.0
+    daily_size_score = _size_score_from_eok(today_tv_eok) if today_tv_is_live else 1.0
+
+    has_flow_tv = rvp_valid and v_3m > 0.0 and act_3m > 0.0
+    flow_ratio_pct = act_3m * 100.0
+    flow_ratio_score = min(22.0, max(0.0, (flow_ratio_pct - 50.0) / 350.0 * 22.0)) if has_flow_tv else 0.0
+    flow_size_score = _flow_size_score_from_v3m(v_3m, is_nxt=flow_is_nxt) if has_flow_tv else 1.0
+
+    if not has_flow_tv:
+        score_tv_ratio = daily_ratio_score
+        score_tv_size = daily_size_score
+        eff_ratio_pct = tv_ratio if today_tv_is_live else 0.0
+        tv_mode = "일봉" if today_tv_is_live else "대기"
+    elif now_dt is None:
+        score_tv_ratio = max(daily_ratio_score, flow_ratio_score)
+        score_tv_size = max(daily_size_score, flow_size_score)
+        eff_ratio_pct = max(tv_ratio, flow_ratio_pct)
+        tv_mode = "일봉+3m"
     else:
-        score_tv_size = 1.0
+        t_cur = now_dt.time()
+        in_regular = dtime(9, 0, 0) <= t_cur < dtime(15, 30, 0)
+        mins_from_0900 = (t_cur.hour * 60 + t_cur.minute + t_cur.second / 60.0) - 540.0
+        if (not in_regular) or (not today_tv_is_live) or (mins_from_0900 < 30.0):
+            # 프리마켓·애프터마켓·정규장 초반 30분(09:00~09:30): 3분 실시간 동시간대 수급 근거 사용
+            score_tv_ratio = flow_ratio_score
+            score_tv_size = flow_size_score
+            eff_ratio_pct = flow_ratio_pct
+            tv_mode = "3m수급"
+        else:
+            # 09:30 이후: 일봉 누적 점수와 3분 급증 점수를 부드럽게 결합해 오후 순환매도 놓치지 않음
+            w_day = min(1.0, max(0.0, (mins_from_0900 - 30.0) / 30.0))
+            blended_ratio = daily_ratio_score * w_day + flow_ratio_score * (1.0 - w_day)
+            blended_size = daily_size_score * w_day + flow_size_score * (1.0 - w_day)
+            score_tv_ratio = max(flow_ratio_score, blended_ratio)
+            score_tv_size = max(flow_size_score, blended_size)
+            eff_ratio_pct = max(flow_ratio_pct, tv_ratio * w_day + flow_ratio_pct * (1.0 - w_day))
+            tv_mode = "일봉+3m"
+
     score_tv = score_tv_ratio + score_tv_size
 
     # 3) 일봉 기준선/세력선 & SMA 3-5 (20점)
@@ -513,8 +637,6 @@ def score_60m_entry_candidate(
 
     # 4) 60m TEMA5 상승 기울기 & RVP 체결강도 (15점)
     score_slope = 5.0 if float(sig_60m.get("t5_slope", 0.0) or 0.0) > 0 else 0.0
-    rvp_info = rvp_info or {}
-    rvp_valid = bool(rvp_info.get("rvp_valid", False))
     rvp_val = max(float(rvp_info.get("rvp60", 0.0) or 0.0), float(rvp_info.get("rvp180", 0.0) or 0.0))
     if not rvp_valid:
         score_rvp = 0.0  # 워밍업 미충족 종목 중립 5점 역설 제거 (Hard Gate와 일관 유지)
@@ -535,6 +657,8 @@ def score_60m_entry_candidate(
         "score_tv": round(score_tv, 1),
         "score_daily": round(score_daily, 1),
         "score_flow": round(score_flow, 1),
+        "eff_tv_ratio_pct": round(eff_ratio_pct, 1),
+        "tv_mode": tv_mode,
     }
 
 
@@ -548,6 +672,7 @@ class Swing60mBot:
         max_budget_pct: float = 99.2,
         allow_krx_aftermarket: bool = True,
         gijun_buffer_pct: float = 0.002,
+        take_profit_pct: float = 0.0,
         condition_name: str = "Swing60m",
         strict_condition: bool = False,
         api: Optional[Any] = None,
@@ -560,6 +685,7 @@ class Swing60mBot:
         self.max_budget_pct = max(10.0, min(99.8, float(max_budget_pct)))
         self.allow_krx_aftermarket = allow_krx_aftermarket
         self.gijun_buffer_pct = max(0.0, float(gijun_buffer_pct))
+        self.take_profit_pct = max(0.0, float(take_profit_pct))
         self.condition_name = (condition_name or "").strip()
         self.strict_condition = bool(strict_condition)
 
@@ -1167,20 +1293,23 @@ class Swing60mBot:
                 logger.warning(f"⚠️ [{info['name']}({active_code})] 60분봉 데이터 부족으로 청산 판단 보류")
                 return
 
+            entry_px = float(self.state.get("entry_price", 0.0) or 0.0)
             should_sell, reason, updated_above = evaluate_60m_exit(
                 sig60,
                 live_price=sig60["price"],
                 was_above_60m_gijun=bool(self.state.get("was_above_60m_gijun", False)),
                 gijun_buffer_pct=self.gijun_buffer_pct,
+                take_profit_pct=self.take_profit_pct,
+                entry_price=entry_px,
             )
             if updated_above != bool(self.state.get("was_above_60m_gijun", False)):
                 self.state["was_above_60m_gijun"] = updated_above
                 self._save_state()
 
-            entry_px = float(self.state.get("entry_price", 0.0) or 0.0)
             pnl_pct = ((sig60["price"] - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
+            tp_tag = f"·목표+{self.take_profit_pct:.1f}%" if self.take_profit_pct > 0 else "·60m추세유지"
             logger.info(
-                f"🔒 [보유 감시] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
+                f"🔒 [보유 청산감시(신규스캔중단{tp_tag})] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
                 f"봇수량:{bot_qty}주(마커:{marker_qty}주) | 현재:{sig60['price']:,.0f}({pnl_pct:+.2f}%) | "
                 f"60m T5:{sig60['tema5']:,.0f} vs T20:{sig60['tema20']:,.0f}({sig60['gap_pct']:+.2f}%) | "
                 f"60m기준선:{sig60['gijun_60m']:,.0f}(안착:{updated_above})"
@@ -1241,7 +1370,11 @@ class Swing60mBot:
             if cur_px <= 0 and not df_60m.empty:
                 cur_px = float(df_60m["close"].iloc[-1])
 
-            d_metrics = calculate_daily_seryek_gijun_lines(df_daily, current_price=cur_px)
+            d_metrics = calculate_daily_seryek_gijun_lines(
+                df_daily,
+                current_price=cur_px,
+                as_of_date=now.strftime("%Y%m%d"),
+            )
             if d_metrics["prev5_tv_eok"] > 0:
                 self._v_ref_cache[code] = (d_metrics["prev5_tv_eok"] * 1e8) / 390.0
 
@@ -1267,27 +1400,33 @@ class Swing60mBot:
 
             v_ref_val = self._v_ref_cache.get(code, 5_000_000.0)
             rvp_ts = now.timestamp() if now_dt is not None else time.time()
+            is_nxt_flow = (venue == "NXT" and pref_ex == "NXT")
             rvp_raw = self.strength_engine.evaluate_entry_strength(
                 code,
                 df_1m=None,
                 v_ref_1m=v_ref_val,
-                is_nxt=(venue == "NXT" and pref_ex == "NXT"),
+                is_nxt=is_nxt_flow,
                 now_ts=rvp_ts,
                 prior_5d_1m_amt=v_ref_val,
             )
             rvp_valid = bool(rvp_raw.get("rvp_valid", rvp_raw.get("source") == "LIVE_WS"))
             rvp60 = float(rvp_raw.get("rvp_60s", 100.0) or 100.0)
             rvp180 = float(rvp_raw.get("rvp_180s", 100.0) or 100.0)
+            v_3m = float(rvp_raw.get("v_3m", 0.0) or 0.0)
             net_buy_3m = float(rvp_raw.get("net_buy_3m", 0.0) or 0.0)
+            activity_3m = float(rvp_raw.get("activity_3m", 0.0) or 0.0)
             live_ticks_cnt = int(rvp_raw.get("live_ticks", 0) or 0)
             live_cov_sec = float(rvp_raw.get("live_coverage_sec", 0.0) or 0.0)
             rvp_info = {
                 "rvp_valid": rvp_valid,
                 "rvp60": rvp60,
                 "rvp180": rvp180,
+                "v_3m": v_3m,
                 "net_buy_3m": net_buy_3m,
+                "activity_3m": activity_3m,
+                "is_nxt": is_nxt_flow,
             }
-            scores = score_60m_entry_candidate(day_ret_pct, d_metrics, sig60, rvp_info=rvp_info)
+            scores = score_60m_entry_candidate(day_ret_pct, d_metrics, sig60, rvp_info=rvp_info, now_dt=now)
 
             gc_tag = (
                 f"🔥60m GC({sig60['gc_bars_ago']}봉·+{sig60['price_vs_gc_pct']:.2f}%)"
@@ -1295,19 +1434,19 @@ class Swing60mBot:
                 else (f"GC지남({sig60['gc_bars_ago']}봉)" if sig60["is_gc_bull"] else f"60m DC({sig60['gap_pct']:+.2f}%)")
             )
             rvp_str = (
-                f"RVP:{rvp60:.0f}%({live_ticks_cnt}t/{live_cov_sec:.0f}s)"
+                f"RVP:{rvp60:.0f}%({live_ticks_cnt}t/{live_cov_sec:.0f}s·{activity_3m*100:.0f}%활동)"
                 if rvp_valid
                 else f"RVP:대기({live_ticks_cnt}/5t,{live_cov_sec:.0f}/30s)"
             )
             logger.info(
                 f"  · [{name}({code})][{venue}{'(거래가능)' if tradable else '(대기:'+sess_label+')'}][{cond_tag}] "
                 f"총점:{scores['total']:5.1f} [상승{scores['score_ret']:.0f}·대금{scores['score_tv']:.0f}·일봉{scores['score_daily']:.0f}·수급{scores['score_flow']:.0f}] | "
-                f"현재:{sig60['price']:,.0f}({day_ret_pct:+.2f}%) | 거래비율:{d_metrics['tv_ratio_pct']:.0f}%({d_metrics['today_tv_eok']:.0f}억) | "
+                f"현재:{sig60['price']:,.0f}({day_ret_pct:+.2f}%) | 거래비율:{scores['eff_tv_ratio_pct']:.0f}%({scores['tv_mode']}·누적{d_metrics['today_tv_eok']:.0f}억) | "
                 f"기준:{d_metrics['gijun']:,.0f}({d_metrics['dist_gijun_pct']:+.1f}%) 세력:{d_metrics['seryek']:,.0f}({d_metrics['dist_seryek_pct']:+.1f}%) | "
                 f"{gc_tag} | {rvp_str}"
             )
 
-            # 매수 자격: 거래 가능 + 조건검색(또는 폴백) + 60m TEMA 5-20 신규 GC + 장초반 안정화 + RVP Hard Gate + 수급 약세/감속 방어
+            # 매수 자격: 거래 가능 + 조건검색 + 60m TEMA 5-20 GC + 장초반 안정화 + RVP Hard Gate + 시간대별 RVP/순환매 허들 + 감속 차단
             if not tradable or not cond_ok or not sig60["is_entry_gc_ready"]:
                 continue
 
@@ -1323,10 +1462,23 @@ class Swing60mBot:
                 )
                 continue
 
-            if rvp60 < 75.0 or (rvp60 < rvp180 * 0.90 and net_buy_3m <= 0.0):
+            rvp_req = get_rvp_entry_requirements(now)
+            fail_msgs = []
+            if rvp60 < rvp_req["rvp60_min"]:
+                fail_msgs.append(f"RVP60:{rvp60:.0f}%<{rvp_req['rvp60_min']:.0f}%")
+            if rvp180 < rvp_req["rvp180_min"]:
+                fail_msgs.append(f"RVP180:{rvp180:.0f}%<{rvp_req['rvp180_min']:.0f}%")
+            if rvp_req["activity_min"] > 0 and activity_3m < rvp_req["activity_min"]:
+                fail_msgs.append(f"3m활동성:{activity_3m:.2f}x<{rvp_req['activity_min']:.2f}x")
+            if rvp_req["require_net_buy_pos"] and net_buy_3m <= 0.0:
+                fail_msgs.append(f"3m순매수:{net_buy_3m/1e6:+.1f}M<=0")
+            if rvp60 < rvp180 * 0.90 and net_buy_3m <= 0.0:
+                fail_msgs.append("수급감속투매")
+
+            if fail_msgs:
                 logger.info(
-                    f"    ⏭️ [{name}] 60m GC 발생했으나 체결강도 약세/감속"
-                    f"(RVP60:{rvp60:.0f}% · RVP180:{rvp180:.0f}% · 순매수:{net_buy_3m/1e6:+.1f}M)로 관망"
+                    f"    ⏭️ [{name}] 60m GC 발생했으나 시간대 수급허들[{rvp_req['label']}] 미달"
+                    f"({', '.join(fail_msgs)})로 관망"
                 )
                 continue
 
@@ -1432,6 +1584,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-budget-pct", type=float, default=99.2, help="주문가능현금 대비 투자 비중(%%, 기본 99.2)")
     parser.add_argument("--no-ws", action="store_true", help="실시간 웹소켓 비활성화")
     parser.add_argument("--no-aftermarket-krx", action="store_true", help="15:40~20:00 KRX 종목 SOR 매매 비활성화")
+    parser.add_argument("--take-profit-pct", type=float, default=0.0, help="목표 수익 실현 %% (기본 0=비활성화·60m 데드크로스/기준선 추세추종)")
     parser.add_argument("--condition", type=str, default="Swing60m", help="연동할 HTS 조건검색식명 (기본 Swing60m, 빈문자열이면 비활성화)")
     parser.add_argument("--strict-condition", action="store_true", help="프리/애프터 포함 전 시간 HTS 조건식 편입 종목만 진입 허용")
     args = parser.parse_args()
@@ -1461,6 +1614,7 @@ if __name__ == "__main__":
         enable_ws=(not args.no_ws),
         max_budget_pct=args.max_budget_pct,
         allow_krx_aftermarket=(not args.no_aftermarket_krx),
+        take_profit_pct=args.take_profit_pct,
         condition_name=args.condition,
         strict_condition=args.strict_condition,
     )

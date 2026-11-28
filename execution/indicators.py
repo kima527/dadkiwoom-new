@@ -581,6 +581,7 @@ def calculate_pred_volume_ratio(df_daily: Optional[pd.DataFrame], curr_day_vol: 
 def calculate_daily_seryek_gijun_lines(
     df_daily: Optional[pd.DataFrame],
     current_price: Optional[float] = None,
+    as_of_date: Optional[str] = None,
 ) -> dict:
     """
     대표님 지정 일봉 세력선 · 기준선 · SMA 3-5 골든크로스 · 5일 평균 거래대금 비율 산출:
@@ -602,6 +603,7 @@ def calculate_daily_seryek_gijun_lines(
         "today_tv_eok": 0.0,
         "prev5_tv_eok": 0.0,
         "tv_ratio_pct": 0.0,
+        "today_tv_is_live": False,
     }
     if df_daily is None or len(df_daily) < 10:
         return empty
@@ -619,11 +621,14 @@ def calculate_daily_seryek_gijun_lines(
     if close_s.isna().all():
         return empty
 
-    today_str = datetime.now().strftime("%Y%m%d")
+    today_str = (as_of_date or datetime.now().strftime("%Y%m%d")).replace("-", "").replace("/", "").strip()[:8]
+    last_dt = ""
+    if "date" in df_d.columns:
+        last_dt = str(df_d["date"].iloc[-1]).replace("-", "").replace("/", "").strip()[:8]
+
     if current_price is not None and float(current_price) > 0:
         cp = float(current_price)
         if "date" in df_d.columns:
-            last_dt = str(df_d["date"].iloc[-1]).replace("-", "").replace("/", "").strip()[:8]
             if last_dt == today_str:
                 close_s.iloc[-1] = cp
             else:
@@ -675,13 +680,25 @@ def calculate_daily_seryek_gijun_lines(
     else:
         tv_m_s = pd.Series(dtype=float)
 
-    today_tv_m = float(tv_m_s.iloc[-1]) if len(tv_m_s) >= 1 else 0.0
-    if len(tv_m_s) >= 6:
-        prev5_tv_m = float(tv_m_s.iloc[-6:-1].mean())
-    elif len(tv_m_s) >= 2:
-        prev5_tv_m = float(tv_m_s.iloc[:-1].mean())
+    # as_of_date가 전달됐는데 일봉 마지막 날짜가 오늘이 아니면(예: 08:00대 장전) 어제 거래대금을 오늘치로 오독하지 않음
+    has_today_bar = True
+    if as_of_date is not None and "date" in df_d.columns and last_dt:
+        has_today_bar = (last_dt == today_str)
+
+    if has_today_bar:
+        today_tv_m = float(tv_m_s.iloc[-1]) if len(tv_m_s) >= 1 else 0.0
+        if len(tv_m_s) >= 6:
+            prev5_tv_m = float(tv_m_s.iloc[-6:-1].mean())
+        elif len(tv_m_s) >= 2:
+            prev5_tv_m = float(tv_m_s.iloc[:-1].mean())
+        else:
+            prev5_tv_m = 0.0
     else:
-        prev5_tv_m = 0.0
+        today_tv_m = 0.0
+        if len(tv_m_s) >= 5:
+            prev5_tv_m = float(tv_m_s.iloc[-5:].mean())
+        else:
+            prev5_tv_m = float(tv_m_s.mean()) if len(tv_m_s) >= 1 else 0.0
 
     tv_ratio_pct = (today_tv_m / prev5_tv_m * 100.0) if prev5_tv_m > 0 else 0.0
     dist_g = ((c_now - gijun_val) / gijun_val * 100.0) if gijun_val > 0 else 999.0
@@ -700,6 +717,7 @@ def calculate_daily_seryek_gijun_lines(
         "today_tv_eok": today_tv_m / 100.0,
         "prev5_tv_eok": prev5_tv_m / 100.0,
         "tv_ratio_pct": tv_ratio_pct,
+        "today_tv_is_live": has_today_bar,
     }
 
 

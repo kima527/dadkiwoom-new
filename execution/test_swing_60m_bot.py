@@ -27,6 +27,7 @@ from execution.swing_60m_bot import (
     Swing60mBot,
     get_venue_session_state,
     get_open_stabilization_block,
+    get_rvp_entry_requirements,
     inject_live_price_60m,
     evaluate_60m_signals,
     evaluate_60m_exit,
@@ -544,6 +545,93 @@ def test_gc_zero_chase_and_hard_gate_blackout():
     print("PASS test_gc_zero_chase_and_hard_gate_blackout")
 
 
+def test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles():
+    # 1) 일봉 날짜 불일치(08:03 프리마켓 등 오늘 일봉 미생성) 시 어제 거래대금 오독 차단
+    base_d = [40000 + i * 100 for i in range(65)] + [48000, 49000, 48500, 47000, 46000] + [45500, 46500, 48000, 50500, 52000]
+    df_prev = _make_daily_df(base_d, start_dt=datetime(2026, 9, 13))  # last_dt = 20261126
+    m_pre = calculate_daily_seryek_gijun_lines(df_prev, current_price=52500.0, as_of_date="20261127")
+    assert m_pre["today_tv_is_live"] is False and m_pre["today_tv_eok"] == 0.0, f"Must not misread yesterday TV at premarket: {m_pre}"
+
+    # 2) 09:03 정규장 초반 3분 스코어링: 일봉은 15%(15억)여도 실시간 3분 수급 폭증(320%·30억) 근거로 정상 배점!
+    early_daily = {
+        "tv_ratio_pct": 15.0,
+        "today_tv_eok": 15.0,
+        "today_tv_is_live": True,
+        "dist_gijun_pct": 1.0,
+        "dist_seryek_pct": 2.0,
+        "sma3_gt_5": True,
+    }
+    sig_ok = {"t5_slope": 120.0}
+    rvp_early = {"rvp_valid": True, "rvp60": 145.0, "rvp180": 130.0, "v_3m": 3_000_000_000.0, "activity_3m": 3.2, "is_nxt": False}
+    sc_0903 = score_60m_entry_candidate(6.5, early_daily, sig_ok, rvp_early, now_dt=datetime(2026, 11, 26, 9, 3, 30))
+    assert sc_0903["tv_mode"] == "3m수급" and abs(sc_0903["eff_tv_ratio_pct"] - 320.0) < 0.5
+    assert sc_0903["score_tv"] >= 24.0, f"Expected >=24/30 on 3m surge at 09:03, got {sc_0903}"
+
+    # 3) 시간대별 RVP 허들 점검
+    req_0830 = get_rvp_entry_requirements(datetime(2026, 11, 26, 8, 30, 0))
+    req_0935 = get_rvp_entry_requirements(datetime(2026, 11, 26, 9, 35, 0))
+    req_1130 = get_rvp_entry_requirements(datetime(2026, 11, 26, 11, 30, 0))
+    req_1600 = get_rvp_entry_requirements(datetime(2026, 11, 26, 16, 0, 0))
+    assert req_0830["rvp60_min"] == 85.0
+    assert req_0935["rvp60_min"] == 100.0
+    assert req_1130["rvp60_min"] == 120.0 and req_1130["activity_min"] == 1.20 and req_1130["require_net_buy_pos"] is True
+    assert req_1600["rvp60_min"] == 100.0
+
+    # 4) 11:30 횡보장 차단 vs 오후 진짜 순환매 진입 테스트
+    dt_1130 = datetime(2026, 11, 26, 11, 30, 0)
+    fake_chop = _FakeAPI()
+    bot_chop = Swing60mBot(dry_run=False, enable_ws=False, api=fake_chop, condition_name="")
+    bot_chop._clear_active_position()
+    now_epoch = _t.time()
+    for cd, px in [("323280", 51200.0), ("042510", 19200.0), ("181710", 49500.0)]:
+        bot_chop.live_ticks[cd] = {"price": px, "ts": now_epoch}
+        bot_chop.live_orderbooks[cd] = {"ask1": px, "bid1": px, "ts": now_epoch}
+
+    # 4-A) 11:30 혼조 매수세 (rvp60 ~103% < 120%) -> 오전(<09:30) 허들은 통과할 수준이지만 10:00~14:30 허들에서 차단!
+    t_b = dt_1130.timestamp()
+    for i in range(6):
+        ti = t_b - 90.0 + i * 15.0
+        q_sign = "+80" if i % 2 == 0 else "-60"
+        bot_chop.strength_engine.on_tick(
+            {"code": "323280", "price": 51200, "qty": abs(int(q_sign)), "raw_15": q_sign, "accum_volume": 1000 + i * 100, "time": datetime.fromtimestamp(ti).strftime("%H%M%S")},
+            v_ref_1m=2_500_000.0, now_ts=ti, is_nxt=False, prior_5d_1m_amt=2_500_000.0,
+        )
+    bot_chop.run_cycle(now_dt=dt_1130)
+    assert len(fake_chop.orders) == 0, f"Midday <120% RVP must be blocked at 11:30: {fake_chop.orders}"
+
+    # 4-B) 11:30 저거래량 틱(activity_3m < 1.20x) -> 거래량 없는 횡보 돌파 차단!
+    fake_thin = _FakeAPI()
+    bot_thin = Swing60mBot(dry_run=False, enable_ws=False, api=fake_thin, condition_name="")
+    bot_thin._clear_active_position()
+    for cd, px in [("323280", 51200.0), ("042510", 19200.0), ("181710", 49500.0)]:
+        bot_thin.live_ticks[cd] = {"price": px, "ts": now_epoch}
+        bot_thin.live_orderbooks[cd] = {"ask1": px, "bid1": px, "ts": now_epoch}
+    _warmup_rvp(bot_thin, "323280", dt_1130, is_nxt=False, price=51200.0, qty=3, n_ticks=6)
+    bot_thin.run_cycle(now_dt=dt_1130)
+    assert len(fake_thin.orders) == 0, f"Low-activity midday breakout (<1.2x) must be blocked at 11:30: {fake_thin.orders}"
+
+    # 11:30 진짜 순환매 (대량 매수 집중 -> RVP60 >= 120% & activity >= 1.2x) -> 정상 진입!
+    fake_rot = _FakeAPI()
+    bot_rot = Swing60mBot(dry_run=False, enable_ws=False, api=fake_rot, condition_name="")
+    bot_rot._clear_active_position()
+    for cd, px in [("323280", 51200.0), ("042510", 19200.0), ("181710", 49500.0)]:
+        bot_rot.live_ticks[cd] = {"price": px, "ts": now_epoch}
+        bot_rot.live_orderbooks[cd] = {"ask1": px, "bid1": px, "ts": now_epoch}
+    _warmup_rvp(bot_rot, "323280", dt_1130, is_nxt=False, price=51200.0, qty=300, n_ticks=6)
+    bot_rot.run_cycle(now_dt=dt_1130)
+    assert len(fake_rot.orders) == 1 and fake_rot.orders[0][1] == "323280", f"Afternoon rotational leader must enter at 11:30: {fake_rot.orders}"
+
+    # 5) 선택 목표 수익률(--take-profit-pct) 익절 판정 확인
+    sig_bull = {"valid": True, "price": 56250.0, "tema5": 54000.0, "tema20": 52000.0, "gijun_60m": 51000.0, "dc_sell_signal": False, "dc_reason": ""}
+    tp_off, _, _ = evaluate_60m_exit(sig_bull, 56250.0, True, take_profit_pct=0.0, entry_price=50000.0)
+    tp_on, tp_reason, _ = evaluate_60m_exit(sig_bull, 56250.0, True, take_profit_pct=12.0, entry_price=50000.0)
+    assert not tp_off and tp_on and "목표 수익률" in tp_reason
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print("PASS test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles")
+
+
 if __name__ == "__main__":
     test_venue_session_rules()
     test_daily_seryek_gijun_formula()
@@ -556,4 +644,5 @@ if __name__ == "__main__":
     test_swing60m_cond_delete_does_not_affect_exit()
     test_order_flow_auction_gap_ka10003_and_c0_180()
     test_gc_zero_chase_and_hard_gate_blackout()
-    print("\nALL 11 SWING_60M TESTS PASSED!")
+    test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles()
+    print("\nALL 12 SWING_60M TESTS PASSED!")
