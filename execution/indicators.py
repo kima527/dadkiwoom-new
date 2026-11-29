@@ -187,6 +187,7 @@ def calculate_all_60m_indicators(df_60m: pd.DataFrame, p1: int = 5, p2: int = 20
     df = calculate_theme_gate_line(df, p1, p2)
     df = calculate_theme_gate_high(df, p1, p2)
     df = calculate_theme_gijun_line(df, p1, p2, p_slow)
+    df['tema60'] = calculate_tema(df['close'], p_slow)
     df = detect_gate_inflection(df)
     return df
 

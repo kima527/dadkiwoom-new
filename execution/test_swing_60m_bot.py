@@ -821,6 +821,169 @@ def test_same_day_rebuy_ban_and_next_day_reset():
     print("PASS test_same_day_rebuy_ban_and_next_day_reset")
 
 
+def test_pre_profit_tema_5_60_stop_loss():
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+
+    # 1) 수익 발생 전(was_in_profit=False, entry=50,000, live=49,800) + TEMA5 > TEMA60 이력 있음:
+    #    TEMA 5-20 DC가 발생해도 5 > 60 유지 중이면 손절 보류(홀딩), 5-60 DC 발생 시에만 손절!
+    sig_5_20_dc_only = {
+        "valid": True,
+        "price": 49800.0,
+        "tema5": 50200.0,
+        "tema20": 50500.0,
+        "tema60": 49500.0,
+        "gap_pct": -0.59,
+        "gap_5_60_pct": 1.41,
+        "gijun_60m": 49000.0,
+        "is_gc_bull": False,
+        "is_5_60_bull": True,
+        "dc_sell_signal": True,
+        "dc_reason": "60분봉 TEMA 5-20 하향 이탈(-0.59%)",
+        "dc_5_60_sell_signal": False,
+        "dc_5_60_reason": "",
+    }
+    meta1 = {}
+    sell_hold, _, _ = evaluate_60m_exit(
+        sig_5_20_dc_only,
+        live_price=49800.0,
+        was_above_60m_gijun=True,
+        entry_price=50000.0,
+        was_in_profit=False,
+        was_t5_above_t60=True,
+        state_out=meta1,
+    )
+    assert not sell_hold and meta1["stop_mode"] == "5-60DC(수익발생전)", (
+        f"Before profit, 5-20 DC alone must NOT stop out when 5>60: {(sell_hold, meta1)}"
+    )
+
+    sig_5_60_dc = dict(
+        sig_5_20_dc_only,
+        price=48800.0,
+        tema5=49000.0,
+        tema60=49400.0,
+        is_5_60_bull=False,
+        dc_5_60_sell_signal=True,
+        dc_5_60_reason="60분봉 TEMA 5-60 실시간 데드크로스(이격 -0.81%)",
+    )
+    meta2 = {}
+    sell_560, reason_560, _ = evaluate_60m_exit(
+        sig_5_60_dc,
+        live_price=48800.0,
+        was_above_60m_gijun=True,
+        entry_price=50000.0,
+        was_in_profit=False,
+        was_t5_above_t60=True,
+        state_out=meta2,
+    )
+    assert sell_560 and "5-60" in reason_560, f"Expected pre-profit 5-60 DC stop: {(sell_560, reason_560)}"
+
+    # 2) 수익 발생 후(was_in_profit=True): 같은 5-20 DC(5>60)라도 수익 보호를 위해 5-20 DC 즉시 청산!
+    meta3 = {}
+    sell_post_profit, reason_post, _ = evaluate_60m_exit(
+        sig_5_20_dc_only,
+        live_price=50400.0,
+        was_above_60m_gijun=True,
+        entry_price=50000.0,
+        was_in_profit=True,
+        was_t5_above_t60=True,
+        state_out=meta3,
+    )
+    assert sell_post_profit and "5-20" in reason_post and meta3["stop_mode"] == "5-20DC(수익발생후)"
+
+    # 3) 진입 시 이미 5<60 바닥 GC 타점(was_t5_above_t60=False): bar 0에서 즉시 오손절 금지!
+    sig_bottom_gc = dict(sig_5_20_dc_only, price=50100.0, is_gc_bull=True, is_5_60_bull=False, dc_sell_signal=False, dc_5_60_sell_signal=True)
+    meta4 = {}
+    sell_bar0, _, _ = evaluate_60m_exit(
+        sig_bottom_gc,
+        live_price=50100.0,
+        was_above_60m_gijun=False,
+        entry_price=50000.0,
+        was_in_profit=False,
+        was_t5_above_t60=False,
+        state_out=meta4,
+    )
+    assert not sell_bar0 and meta4["was_t5_above_t60"] is False, "Bottom GC below TEMA60 must not instant-sell on entry"
+
+    # 4) 실제 60분봉 DataFrame + Swing60mBot 엔드투엔드 검증
+    #    횡보(40,000) 후 급등(->54,200) 뒤 소폭 눌림(53,500): cur=52,600에서 TEMA5(53,183)<TEMA20(54,473)이나 TEMA5>TEMA60(48,245) 유지
+    hist = [40000.0] * 45 + [41500.0, 43500.0, 46000.0, 48500.0, 50800.0, 52500.0, 53600.0, 54200.0, 54000.0, 53500.0]
+    df_hold_560 = _make_60m_df(hist, start_dt=datetime(2026, 11, 20, 9, 0))
+    last_dt = df_hold_560.index[-1].to_pydatetime()
+
+    # Check indicator topology: cur=52,600 -> TEMA5 < TEMA20 (5-20 DC) while TEMA5 > TEMA60 (5-60 bull)
+    sig_chk = evaluate_60m_signals(df_hold_560, current_price=52600.0, now_dt=last_dt + timedelta(hours=1))
+    assert sig_chk["valid"] and sig_chk["dc_sell_signal"] and sig_chk["is_5_60_bull"], f"Unexpected test fixture: {sig_chk}"
+
+    class _Fake560API(_FakeAPI):
+        def get_60m_candles(self, code):
+            if code == "323280":
+                return df_hold_560.copy()
+            return super().get_60m_candles(code)
+
+    fake_api = _Fake560API()
+    fake_api.holdings["323280"]["qty"] = 86
+    bot = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api, condition_name="")
+    bot._clear_active_position()
+    bot.state.update({
+        "active_code": "323280",
+        "active_name": "태성",
+        "marker_qty": 1,
+        "bot_qty": 85,
+        "entry_price": 53500.0,  # 현재가 52,600 -> -1.68% (수익 발생 전!)
+        "was_above_60m_gijun": True,
+        "was_in_profit": False,
+        "was_t5_above_t60": True,
+        "ref_gijun_60m": 49000.0,
+    })
+    bot._save_state()
+
+    dt_chk = (last_dt + timedelta(hours=1)).replace(year=2026, month=11, day=26, hour=10, minute=10)
+    bot.live_ticks["323280"] = {"price": 52600.0, "ts": _t.time()}
+    bot.live_orderbooks["323280"] = {"ask1": 52600.0, "bid1": 52600.0, "ts": _t.time()}
+    bot.run_cycle(now_dt=dt_chk)
+    assert len(fake_api.orders) == 0, f"Pre-profit 5-20 DC must hold while 5>60: {fake_api.orders}"
+
+    # 급락(43,000)으로 TEMA 5-60 데드크로스 발생 시 전량 손절(85주 매도, 1주 보존)
+    bot._m60_cache.clear()
+    bot.live_ticks["323280"] = {"price": 43000.0, "ts": _t.time()}
+    bot.live_orderbooks["323280"] = {"ask1": 43000.0, "bid1": 43000.0, "ts": _t.time()}
+    bot.run_cycle(now_dt=dt_chk + timedelta(minutes=10))
+    assert len(fake_api.orders) == 1 and fake_api.orders[0][:3] == ("SELL", "323280", 85), (
+        f"Pre-profit 5-60 DC must trigger full stop loss: {fake_api.orders}"
+    )
+
+    # 5) 동일 52,600원 5-20 DC 구간이라도 수익 발생 후(entry=50,000 -> +5.2%)에는 5-20 DC 즉시 추세 청산
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    fake_api2 = _Fake560API()
+    fake_api2.holdings["323280"]["qty"] = 86
+    bot2 = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api2, condition_name="")
+    bot2._clear_active_position()
+    bot2.state.update({
+        "active_code": "323280",
+        "active_name": "태성",
+        "marker_qty": 1,
+        "bot_qty": 85,
+        "entry_price": 50000.0,
+        "was_above_60m_gijun": True,
+        "was_in_profit": False,
+        "was_t5_above_t60": True,
+        "ref_gijun_60m": 49000.0,
+    })
+    bot2._save_state()
+    bot2.live_ticks["323280"] = {"price": 52600.0, "ts": _t.time()}
+    bot2.live_orderbooks["323280"] = {"ask1": 52600.0, "bid1": 52600.0, "ts": _t.time()}
+    bot2.run_cycle(now_dt=dt_chk)
+    assert len(fake_api2.orders) == 1 and fake_api2.orders[0][:3] == ("SELL", "323280", 85), (
+        f"Post-profit 5-20 DC must exit to protect profit: {fake_api2.orders}"
+    )
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print("PASS test_pre_profit_tema_5_60_stop_loss")
+
+
 if __name__ == "__main__":
     test_venue_session_rules()
     test_daily_seryek_gijun_formula()
@@ -836,4 +999,5 @@ if __name__ == "__main__":
     test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles()
     test_60m_gijun_upward_inflection_take_profit()
     test_same_day_rebuy_ban_and_next_day_reset()
-    print("\nALL 14 SWING_60M TESTS PASSED!")
+    test_pre_profit_tema_5_60_stop_loss()
+    print("\nALL 15 SWING_60M TESTS PASSED!")

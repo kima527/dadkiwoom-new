@@ -16,8 +16,8 @@ swing_60m_bot.py - 계좌 1주 마커 감시종목 + HTS 조건검색식 `Swing6
    - 매수 수량: 미수 없는 현금 100% 주문가능액(`kt00001 100stk_ord_alow_amt`) 기준 풀매수
    - 기본 `1주` 관종 마커 보존: 진입 전 계좌 보유 수량을 `marker_qty`로 잠금 보존
 3. 매도 청산 (전량 시장가 매도 · 기본 1주 마커 제외 · 조건검색 이탈 시에도 청산 추적 유지):
-   - 수익 익절: `5-20` 데드크로스 미발생 & 수익중 상태에서 60분봉 기준선(`theme_gijun`) **상향 변곡** 발생 시 전량 익절
-   - 추세 청산: 60분봉 `TEMA 5-20` 데드크로스(`TEMA5 < TEMA20`) 시 봇 진입 물량 전량 매도
+   - 수익 발생 전 손절: 수익(`+0.5%` 이상) 미발생 구간에서는 `TEMA 5-20 DC`를 유예하고 `60분봉 TEMA 5-60` 데드크로스(`TEMA5 < TEMA60`)를 손절라인으로 적용 (단, 진입 시부터 `TEMA5 < TEMA60`인 미돌파 구간은 실패 시 `5-20 DC` 폴백)
+   - 수익 발생 후 청산: 수익 확인(`+0.5%` 이상 도달) 이후부터는 `60분봉 TEMA 5-20` 데드크로스 시 추세 청산, `5-20` DC 미발생 & 수익 중 기준선(`theme_gijun`) **상향 변곡** 시 전량 익절
    - 당일 재매수 금지: 금일 1회 매도한 종목은 당일 추가 재매수 금지(익일 장 개시 시 자동 해제)
    - 매도 완료 시 기본 1주 마커만 계좌에 남기고 즉시 슬롯 개방
 """
@@ -48,6 +48,7 @@ for p in [PROJECT_ROOT, CURRENT_DIR, MOVING_AVERAGE_TRAID, REAL_TRADING_PATH]:
 from execution.indicators import (
     calculate_all_60m_indicators,
     calculate_daily_seryek_gijun_lines,
+    calculate_tema,
 )
 from execution.order_flow import ExecutionStrengthEngine, get_session_info
 
@@ -384,25 +385,32 @@ def evaluate_60m_signals(
     max_chase_pct: float = 2.5,
 ) -> Dict[str, Any]:
     """
-    60분봉 TEMA 5-20 골든크로스/데드크로스 및 60분봉 기준선(theme_gijun) 산출
+    60분봉 TEMA 5-20 / 5-60 크로스 및 60분봉 기준선(theme_gijun) 산출
     """
     empty = {
         "valid": False,
         "price": 0.0,
         "tema5": 0.0,
         "tema20": 0.0,
+        "tema60": 0.0,
         "tema5_prev": 0.0,
         "tema20_prev": 0.0,
+        "tema60_prev": 0.0,
         "t5_slope": 0.0,
         "gap_pct": 0.0,
+        "gap_5_60_pct": 0.0,
         "gijun_60m": 0.0,
         "is_gc_bull": False,
+        "is_5_60_bull": False,
+        "cross_dn_5_60_recent": False,
         "gc_bars_ago": None,
         "gc_close": 0.0,
         "price_vs_gc_pct": 0.0,
         "is_entry_gc_ready": False,
         "dc_sell_signal": False,
         "dc_reason": "",
+        "dc_5_60_sell_signal": False,
+        "dc_5_60_reason": "",
     }
     if df_60m is None or len(df_60m) < 25:
         return empty
@@ -415,11 +423,14 @@ def evaluate_60m_signals(
     t5 = df_ind["tema_fast"]
     t20 = df_ind["tema_slow"]
     closes = df_ind["close"]
+    t60 = df_ind["tema60"] if "tema60" in df_ind.columns else calculate_tema(closes, 60)
 
     t5_cur = float(t5.iloc[-1])
     t20_cur = float(t20.iloc[-1])
+    t60_cur = float(t60.iloc[-1]) if pd.notna(t60.iloc[-1]) else 0.0
     t5_prev = float(t5.iloc[-2])
     t20_prev = float(t20.iloc[-2])
+    t60_prev = float(t60.iloc[-2]) if pd.notna(t60.iloc[-2]) else 0.0
     price_cur = float(closes.iloc[-1])
 
     if any(np.isnan(v) for v in (t5_cur, t20_cur, t5_prev, t20_prev, price_cur)) or t20_cur <= 0:
@@ -435,6 +446,17 @@ def evaluate_60m_signals(
 
     cross_up_s = (t5.shift(1) <= t20.shift(1)) & (t5 > t20)
     cross_dn_s = (t5.shift(1) >= t20.shift(1)) & (t5 < t20)
+
+    gap_5_60_pct = ((t5_cur - t60_cur) / t60_cur * 100.0) if t60_cur > 0 else 0.0
+    is_5_60_bull = bool(t60_cur > 0 and t5_cur > t60_cur)
+    cross_dn_5_60_s = (t5.shift(1) >= t60.shift(1)) & (t5 < t60)
+    cross_dn_5_60_recent = bool(
+        t60_cur > 0
+        and (
+            bool(cross_dn_5_60_s.iloc[-1])
+            or (len(df_ind) >= 3 and bool(cross_dn_5_60_s.iloc[-2]))
+        )
+    )
 
     gc_bars_ago = None
     gc_close = 0.0
@@ -470,23 +492,43 @@ def evaluate_60m_signals(
             dc_sell_signal = True
             dc_reason = f"60분봉 TEMA 5-20 하향 이탈({gap_pct:+.2f}%)"
 
+    dc_5_60_sell_signal = False
+    dc_5_60_reason = ""
+    if t60_cur > 0 and not is_5_60_bull:
+        if bool(cross_dn_5_60_s.iloc[-1]) and gap_5_60_pct <= -0.10:
+            dc_5_60_sell_signal = True
+            dc_5_60_reason = f"60분봉 TEMA 5-60 실시간 데드크로스(이격 {gap_5_60_pct:+.2f}%)"
+        elif len(df_ind) >= 3 and bool(cross_dn_5_60_s.iloc[-2]):
+            dc_5_60_sell_signal = True
+            dc_5_60_reason = f"60분봉 TEMA 5-60 직전완성봉 확정 데드크로스(이격 {gap_5_60_pct:+.2f}%)"
+        elif gap_5_60_pct <= -0.15:
+            dc_5_60_sell_signal = True
+            dc_5_60_reason = f"60분봉 TEMA 5-60 하향 이탈({gap_5_60_pct:+.2f}%)"
+
     return {
         "valid": True,
         "price": price_cur,
         "tema5": t5_cur,
         "tema20": t20_cur,
+        "tema60": t60_cur,
         "tema5_prev": t5_prev,
         "tema20_prev": t20_prev,
+        "tema60_prev": t60_prev,
         "t5_slope": t5_slope,
         "gap_pct": gap_pct,
+        "gap_5_60_pct": gap_5_60_pct,
         "gijun_60m": gijun_val,
         "is_gc_bull": is_gc_bull,
+        "is_5_60_bull": is_5_60_bull,
+        "cross_dn_5_60_recent": cross_dn_5_60_recent,
         "gc_bars_ago": gc_bars_ago,
         "gc_close": gc_close,
         "price_vs_gc_pct": price_vs_gc_pct,
         "is_entry_gc_ready": is_entry_gc_ready,
         "dc_sell_signal": dc_sell_signal,
         "dc_reason": dc_reason,
+        "dc_5_60_sell_signal": dc_5_60_sell_signal,
+        "dc_5_60_reason": dc_5_60_reason,
     }
 
 
@@ -499,34 +541,78 @@ def evaluate_60m_exit(
     entry_price: float = 0.0,
     ref_gijun_60m: Optional[float] = None,
     min_profit_pct: float = 0.5,
+    was_in_profit: Optional[bool] = None,
+    was_t5_above_t60: Optional[bool] = None,
+    state_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str, bool]:
     """
     60분봉 보유 청산 판정:
       1) 선택 목표 수익률(`take_profit_pct > 0`) 도달 시 전량 시장가 익절
-      2) 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 매도
-      3) 5-20 DC 미발생 + 수익중(`>= min_profit_pct`) 상태에서 60분봉 기준선(`theme_gijun`) 상향 변곡 발생 시 전량 익절
-    (기준선 하향 이탈 백업 매도는 매수 직후 잦은 휩쏘 방지를 위해 제거됨; `was_above_60m_gijun`/`gijun_buffer_pct`는 호출 호환용)
+      2) 수익 발생 전(`effective_profitable == False`, 누적 수익 >= min_profit_pct 미도달):
+         - TEMA 5-20 DC는 유예하고 **TEMA 5-60 데드크로스**를 손절라인으로 적용
+         - (단, 진입 시부터 TEMA5 < TEMA60 이고 아직 60선 상향 돌파 이력이 없는 미돌파 구간은 5-20 DC 폴백)
+      3) 수익 발생 후(`effective_profitable == True`, 또는 매수가 미상 레거시):
+         - 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 추세 청산
+         - 5-20 DC 미발생 & 현재 수익중(`>= min_profit_pct`) 상태에서 60분봉 기준선 상향 변곡 발생 시 전량 익절
     """
     gijun_60m = float(sig_60m.get("gijun_60m", 0.0) or 0.0)
     updated_above = bool(was_above_60m_gijun or (gijun_60m > 0 and live_price >= gijun_60m * 1.001))
 
+    has_entry = bool(entry_price and entry_price > 0)
     pnl_pct = 0.0
-    if entry_price and entry_price > 0 and live_price > 0:
+    if has_entry and live_price > 0:
         pnl_pct = (live_price - entry_price) / entry_price * 100.0
 
-    if take_profit_pct and take_profit_pct > 0 and entry_price and entry_price > 0 and live_price > 0:
+    cur_profitable = bool(has_entry and live_price > 0 and pnl_pct >= float(min_profit_pct))
+    effective_profitable = bool(was_in_profit or cur_profitable) if has_entry else True
+
+    t60_val = float(sig_60m.get("tema60", 0.0) or 0.0)
+    t5_val = float(sig_60m.get("tema5", 0.0) or 0.0)
+    has_5_60_data = bool(t60_val > 0 or ("dc_5_60_sell_signal" in sig_60m))
+    is_5_60_bull_sig = bool(sig_60m.get("is_5_60_bull", (t60_val > 0 and t5_val > t60_val)))
+    cross_5_60_recent = bool(sig_60m.get("cross_dn_5_60_recent", False))
+    if was_t5_above_t60 is None:
+        updated_t5_above_t60 = bool(is_5_60_bull_sig or cross_5_60_recent or ("dc_5_60_sell_signal" in sig_60m and t60_val <= 0))
+    else:
+        updated_t5_above_t60 = bool(was_t5_above_t60 or is_5_60_bull_sig)
+
+    if effective_profitable:
+        stop_mode = "5-20DC(수익발생후)" if has_entry else "5-20DC(기본)"
+    elif has_5_60_data and updated_t5_above_t60:
+        stop_mode = "5-60DC(수익발생전)"
+    else:
+        stop_mode = "5-20DC(60선미돌파폴백)"
+
+    if state_out is not None:
+        state_out["was_in_profit"] = bool(was_in_profit or cur_profitable)
+        state_out["was_t5_above_t60"] = updated_t5_above_t60
+        state_out["stop_mode"] = stop_mode
+
+    if take_profit_pct and take_profit_pct > 0 and has_entry and live_price > 0:
         if pnl_pct >= float(take_profit_pct):
             return True, f"목표 수익률(+{take_profit_pct:.1f}%) 도달 익절({pnl_pct:+.2f}%)", updated_above
+
+    if not effective_profitable:
+        if has_5_60_data and updated_t5_above_t60:
+            if sig_60m.get("dc_5_60_sell_signal"):
+                reason_560 = sig_60m.get("dc_5_60_reason") or "60분봉 TEMA 5-60 데드크로스"
+                return True, f"수익발생전 손절: {reason_560} ({pnl_pct:+.2f}%)", updated_above
+            return False, "", updated_above
+        # 진입 시부터 60선 아래에 머문 미돌파 구간 폴백 손절
+        if sig_60m.get("dc_sell_signal"):
+            base_dc = sig_60m.get("dc_reason") or "60분봉 TEMA 5-20 데드크로스"
+            return True, f"수익발생전(60선미돌파) {base_dc}", updated_above
+        return False, "", updated_above
 
     if sig_60m.get("dc_sell_signal"):
         return True, sig_60m.get("dc_reason") or "60분봉 TEMA 5-20 데드크로스", updated_above
 
-    # 5-20 데드크로스 미발생 & 수익중 상태에서 60분봉 기준선 상향 변곡 발생 시 전량 익절
+    # 5-20 데드크로스 미발생 & 현재 수익중 상태에서 60분봉 기준선 상향 변곡 발생 시 전량 익절
     if (
         ref_gijun_60m is not None
         and sig_60m.get("is_gc_bull")
-        and entry_price and entry_price > 0
-        and pnl_pct >= float(min_profit_pct)
+        and has_entry
+        and cur_profitable
         and gijun_60m > 0
     ):
         ref_g = float(ref_gijun_60m)
@@ -746,6 +832,8 @@ class Swing60mBot:
             "entry_time": "",
             "entry_venue": "",
             "was_above_60m_gijun": False,
+            "was_in_profit": False,
+            "was_t5_above_t60": None,
             "ref_gijun_60m": None,
             "pending_buy": None,
             "pending_sell": None,
@@ -1227,6 +1315,8 @@ class Swing60mBot:
                     self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
                     self.state["entry_venue"] = pb.get("venue", "NXT")
                     self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
+                    self.state["was_in_profit"] = False
+                    self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
                     self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
                     logger.info(f"✅ [풀매수 실체결 확정] [{self.state['active_name']}({code})] 봇진입 {filled_bot_qty}주 (마커 {marker_qty}주 보존)")
                 else:
@@ -1254,6 +1344,8 @@ class Swing60mBot:
                     self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
                     self.state["entry_venue"] = pb.get("venue", "NXT")
                     self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
+                    self.state["was_in_profit"] = False
+                    self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
                     self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
                     logger.info(f"✅ [부분체결 확정] [{self.state['active_name']}({code})] 봇진입 {filled_bot_qty}주 유지")
                 self.state["pending_buy"] = None
@@ -1318,6 +1410,8 @@ class Swing60mBot:
         self.state["entry_time"] = ""
         self.state["entry_venue"] = ""
         self.state["was_above_60m_gijun"] = False
+        self.state["was_in_profit"] = False
+        self.state["was_t5_above_t60"] = None
         self.state["ref_gijun_60m"] = None
         self.state["pending_buy"] = None
         self.state["pending_sell"] = None
@@ -1371,6 +1465,7 @@ class Swing60mBot:
                 self._save_state()
             ref_gijun = float(self.state.get("ref_gijun_60m") or 0.0)
 
+            exit_meta: Dict[str, Any] = {}
             should_sell, reason, updated_above = evaluate_60m_exit(
                 sig60,
                 live_price=sig60["price"],
@@ -1379,10 +1474,21 @@ class Swing60mBot:
                 take_profit_pct=self.take_profit_pct,
                 entry_price=entry_px,
                 ref_gijun_60m=ref_gijun,
+                was_in_profit=bool(self.state.get("was_in_profit", False)),
+                was_t5_above_t60=self.state.get("was_t5_above_t60"),
+                state_out=exit_meta,
             )
             state_dirty = False
             if updated_above != bool(self.state.get("was_above_60m_gijun", False)):
                 self.state["was_above_60m_gijun"] = updated_above
+                state_dirty = True
+            new_in_profit = bool(exit_meta.get("was_in_profit", False))
+            if new_in_profit != bool(self.state.get("was_in_profit", False)):
+                self.state["was_in_profit"] = new_in_profit
+                state_dirty = True
+            new_t5_above_t60 = exit_meta.get("was_t5_above_t60")
+            if new_t5_above_t60 is not None and new_t5_above_t60 != self.state.get("was_t5_above_t60"):
+                self.state["was_t5_above_t60"] = new_t5_above_t60
                 state_dirty = True
             if (not should_sell) and cur_gijun_60m > 0 and (ref_gijun <= 0 or cur_gijun_60m < ref_gijun):
                 self.state["ref_gijun_60m"] = cur_gijun_60m
@@ -1392,11 +1498,14 @@ class Swing60mBot:
                 self._save_state()
 
             pnl_pct = ((sig60["price"] - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
-            tp_tag = f"·목표+{self.take_profit_pct:.1f}%" if self.take_profit_pct > 0 else "·60m추세유지"
+            stop_mode = exit_meta.get("stop_mode", "5-20DC")
+            tp_tag = f"·목표+{self.take_profit_pct:.1f}%" if self.take_profit_pct > 0 else ""
+            t60_val = float(sig60.get("tema60", 0.0) or 0.0)
+            g560 = float(sig60.get("gap_5_60_pct", 0.0) or 0.0)
             logger.info(
-                f"🔒 [보유 청산감시(신규스캔중단{tp_tag})] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
+                f"🔒 [보유 청산감시(신규스캔중단·손절:{stop_mode}{tp_tag})] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
                 f"봇수량:{bot_qty}주(마커:{marker_qty}주) | 현재:{sig60['price']:,.0f}({pnl_pct:+.2f}%) | "
-                f"60m T5:{sig60['tema5']:,.0f} vs T20:{sig60['tema20']:,.0f}({sig60['gap_pct']:+.2f}%) | "
+                f"60m T5:{sig60['tema5']:,.0f} vs T20:{sig60['tema20']:,.0f}({sig60['gap_pct']:+.2f}%) T60:{t60_val:,.0f}({g560:+.2f}%) | "
                 f"60m기준선:{cur_gijun_60m:,.0f}(기준:{ref_gijun:,.0f}·안착:{updated_above})"
             )
 
@@ -1618,6 +1727,7 @@ class Swing60mBot:
         marker_qty = int(winner["held_qty"])
         gijun_60m = float(winner["sig60"].get("gijun_60m", 0.0) or 0.0)
         init_above_gijun = bool(gijun_60m > 0 and buy_price >= gijun_60m)
+        init_t5_above_t60 = bool(winner["sig60"].get("is_5_60_bull", False))
 
         logger.info(
             f"👑 [1등 풀매수 선정] [{w_name}({w_code})] 총점:{winner['scores']['total']:.1f}점 | "
@@ -1644,6 +1754,7 @@ class Swing60mBot:
             "price": buy_price,
             "init_above_60m_gijun": init_above_gijun,
             "init_gijun_60m": gijun_60m,
+            "init_t5_above_t60": init_t5_above_t60,
             "timestamp": time.time(),
         }
         self._save_state()
