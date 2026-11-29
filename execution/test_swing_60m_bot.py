@@ -169,8 +169,8 @@ def test_60m_tema_gc_and_live_injection():
     print("PASS test_60m_tema_gc_and_live_injection")
 
 
-def test_exit_60m_dc_and_backup_gijun():
-    # 1) Backup gijun triggers ONLY if was_above_60m_gijun is True
+def test_exit_60m_dc_and_no_backup_gijun():
+    # 1) Backup downside gijun exit REMOVED: crossing below gijun_60m while TEMA 5-20 stays GC must NOT trigger premature sell
     sig_bull_above_to_below = {
         "valid": True,
         "price": 9900.0,
@@ -182,17 +182,24 @@ def test_exit_60m_dc_and_backup_gijun():
         "dc_sell_signal": False,
         "dc_reason": "",
     }
-    sell_no, _, above_no = evaluate_60m_exit(sig_bull_above_to_below, 9900.0, was_above_60m_gijun=False, gijun_buffer_pct=0.002)
-    assert not sell_no and not above_no, "Must not false-trigger overhead gijun stop if never crossed above"
+    sell_no, _, _ = evaluate_60m_exit(sig_bull_above_to_below, 9900.0, was_above_60m_gijun=False, gijun_buffer_pct=0.002)
+    assert not sell_no, "Must not false-trigger when never crossed above gijun"
 
-    sell_yes, reason_yes, above_yes = evaluate_60m_exit(sig_bull_above_to_below, 9900.0, was_above_60m_gijun=True, gijun_buffer_pct=0.002)
-    assert sell_yes and above_yes and "기준선" in reason_yes, f"Expected backup gijun stop: {(sell_yes, reason_yes)}"
+    sell_below_kept, reason_kept, _ = evaluate_60m_exit(
+        sig_bull_above_to_below,
+        9900.0,
+        was_above_60m_gijun=True,
+        gijun_buffer_pct=0.002,
+        entry_price=9800.0,
+        ref_gijun_60m=10000.0,
+    )
+    assert not sell_below_kept, f"Downside gijun crossing while TEMA5>20 must NOT sell prematurely: {reason_kept}"
 
     # 2) Primary 60m TEMA 5-20 DC always triggers
     sig_dc = dict(sig_bull_above_to_below, dc_sell_signal=True, dc_reason="60분봉 TEMA 5-20 실시간 데드크로스(-0.20%)")
     sell_dc, reason_dc, _ = evaluate_60m_exit(sig_dc, 10050.0, was_above_60m_gijun=True)
     assert sell_dc and "데드크로스" in reason_dc
-    print("PASS test_exit_60m_dc_and_backup_gijun")
+    print("PASS test_exit_60m_dc_and_no_backup_gijun")
 
 
 def test_9stock_leader_ranking():
@@ -296,10 +303,11 @@ def test_mocked_full_cycle_marker_preservation():
     assert s_side == "SELL" and s_code == "323280" and s_qty == qty, f"Must preserve 1-share marker! sell={s_qty}, bot={qty}"
     assert s_type == "03" and s_ex == "KRX", f"Regular session sell must be market order '03' KRX: {(s_type, s_ex)}"
 
-    # 4) Simulate sell filled leaving 1 share marker -> bot clears slot back to IDLE
+    # 4) Simulate sell filled leaving 1 share marker -> bot clears slot back to IDLE & marks sold_today
     fake_api.holdings["323280"]["qty"] = 1
     bot.run_cycle(now_dt=dt_0925)
     assert bot.state["active_code"] is None and bot.state["bot_qty"] == 0
+    assert "323280" in bot.state.get("sold_today", []) and bot.state.get("sold_today_date") == "20261126"
     bot._clear_active_position()
     if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
         os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
@@ -731,11 +739,93 @@ def test_60m_gijun_upward_inflection_take_profit():
     print("PASS test_60m_gijun_upward_inflection_take_profit")
 
 
+def test_same_day_rebuy_ban_and_next_day_reset():
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+
+    # 1) Start with 태성(323280) + NHN(181710, DC) only -> buy 태성 at 08:30, fill at 09:15, sell via DC at 09:25
+    fake_api = _FakeAPI()
+    fake_api.holdings.pop("042510", None)
+    bot = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api, condition_name="")
+
+    dt_0830 = datetime(2026, 11, 26, 8, 30, 0)
+    now_ep = _t.time()
+    bot.live_ticks["323280"] = {"price": 51200.0, "ts": now_ep}
+    bot.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": now_ep}
+    _warmup_rvp(bot, "323280", dt_0830, is_nxt=True, price=51200.0)
+    bot.run_cycle(now_dt=dt_0830)
+    assert len(fake_api.orders) == 1 and fake_api.orders[0][:2] == ("BUY", "323280")
+    bought_qty = fake_api.orders[0][2]
+
+    fake_api.holdings["323280"]["qty"] = 1 + bought_qty
+    bot.run_cycle(now_dt=datetime(2026, 11, 26, 9, 15, 0))
+    assert bot.state["active_code"] == "323280"
+
+    fake_api.state_mode = "SELL_READY"
+    bot._m60_cache.clear()
+    bot.live_ticks["323280"] = {"price": 49500.0, "ts": _t.time()}
+    bot.run_cycle(now_dt=datetime(2026, 11, 26, 9, 25, 0))
+    assert len(fake_api.orders) == 2 and fake_api.orders[1][:2] == ("SELL", "323280")
+
+    # Fill sell -> back to IDLE, 태성 must be registered in sold_today for 20261126
+    fake_api.holdings["323280"]["qty"] = 1
+    bot.run_cycle(now_dt=datetime(2026, 11, 26, 9, 25, 30))
+    assert bot.state["active_code"] is None
+    assert "323280" in bot.state.get("sold_today", []) and bot.state.get("sold_today_date") == "20261126"
+
+    # 2) Same day 11:00: 태성 turns back to strong 60m GC + high RVP -> MUST STILL BE BLOCKED!
+    fake_api.state_mode = "BUY_READY"
+    bot._m60_cache.clear()
+    dt_1100 = datetime(2026, 11, 26, 11, 0, 0)
+    bot.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
+    bot.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot, "323280", dt_1100, is_nxt=False, price=51200.0, qty=400, n_ticks=8)
+    bot.run_cycle(now_dt=dt_1100)
+    assert len(fake_api.orders) == 2, f"Sold-today stock 323280 must NOT be re-bought same day: {fake_api.orders}"
+
+    # 3) Bot restart on SAME day (reloads swing_60m_state.json) -> 323280 remains banned,
+    #    while untouched stock 라온시큐어(042510) IS allowed to buy!
+    bot2 = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api, condition_name="")
+    assert "323280" in bot2.state.get("sold_today", []), "Same-day ban must persist across restarts"
+    dt_1400 = datetime(2026, 11, 26, 14, 0, 0)
+    bot2.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot2, "323280", dt_1400, is_nxt=False, price=51200.0, qty=400, n_ticks=8)
+    bot2.run_cycle(now_dt=dt_1400)
+    assert len(fake_api.orders) == 2, "Persisted same-day ban must still block 323280 after restart"
+
+    # Untouched 042510 enters cleanly while 323280 stays banned
+    fake_api.holdings["042510"] = {"name": "라온시큐어", "qty": 1, "buy_price": 50500.0, "current_price": 51200.0}
+    bot2.live_ticks["042510"] = {"price": 51200.0, "ts": _t.time()}
+    bot2.live_orderbooks["042510"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot2, "042510", dt_1400, is_nxt=False, price=51200.0, qty=400, n_ticks=8)
+    bot2.run_cycle(now_dt=dt_1400)
+    assert len(fake_api.orders) == 3 and fake_api.orders[2][:2] == ("BUY", "042510"), (
+        f"Untouched stock 042510 should enter while 323280 is banned: {fake_api.orders}"
+    )
+
+    # 4) Next trading day (2026-11-27 08:30): sold_today resets automatically & 323280 can enter again
+    bot2._clear_active_position()
+    fake_api.holdings.pop("042510", None)
+    dt_next = datetime(2026, 11, 27, 8, 30, 0)
+    bot2.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
+    bot2.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot2, "323280", dt_next, is_nxt=True, price=51200.0, qty=400, n_ticks=8)
+    bot2.run_cycle(now_dt=dt_next)
+    assert bot2.state.get("sold_today_date") == "20261127" and bot2.state.get("sold_today") == []
+    assert len(fake_api.orders) == 4 and fake_api.orders[3][:2] == ("BUY", "323280"), (
+        f"Next day should reset ban and allow 323280 entry: {fake_api.orders}"
+    )
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print("PASS test_same_day_rebuy_ban_and_next_day_reset")
+
+
 if __name__ == "__main__":
     test_venue_session_rules()
     test_daily_seryek_gijun_formula()
     test_60m_tema_gc_and_live_injection()
-    test_exit_60m_dc_and_backup_gijun()
+    test_exit_60m_dc_and_no_backup_gijun()
     test_9stock_leader_ranking()
     test_mocked_full_cycle_marker_preservation()
     test_kiwoom_unfilled_oso_parsing()
@@ -745,4 +835,5 @@ if __name__ == "__main__":
     test_gc_zero_chase_and_hard_gate_blackout()
     test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles()
     test_60m_gijun_upward_inflection_take_profit()
-    print("\nALL 13 SWING_60M TESTS PASSED!")
+    test_same_day_rebuy_ban_and_next_day_reset()
+    print("\nALL 14 SWING_60M TESTS PASSED!")

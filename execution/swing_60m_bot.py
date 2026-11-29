@@ -18,7 +18,7 @@ swing_60m_bot.py - 계좌 1주 마커 감시종목 + HTS 조건검색식 `Swing6
 3. 매도 청산 (전량 시장가 매도 · 기본 1주 마커 제외 · 조건검색 이탈 시에도 청산 추적 유지):
    - 수익 익절: `5-20` 데드크로스 미발생 & 수익중 상태에서 60분봉 기준선(`theme_gijun`) **상향 변곡** 발생 시 전량 익절
    - 추세 청산: 60분봉 `TEMA 5-20` 데드크로스(`TEMA5 < TEMA20`) 시 봇 진입 물량 전량 매도
-   - 백업 방어: 진입 후 `60분봉 기준선(theme_gijun)` 상단에 안착한 적이 있던 종목이 기준선 하향 이탈 시 즉시 전량 시장가 매도
+   - 당일 재매수 금지: 금일 1회 매도한 종목은 당일 추가 재매수 금지(익일 장 개시 시 자동 해제)
    - 매도 완료 시 기본 1주 마커만 계좌에 남기고 즉시 슬롯 개방
 """
 
@@ -505,7 +505,7 @@ def evaluate_60m_exit(
       1) 선택 목표 수익률(`take_profit_pct > 0`) 도달 시 전량 시장가 익절
       2) 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 매도
       3) 5-20 DC 미발생 + 수익중(`>= min_profit_pct`) 상태에서 60분봉 기준선(`theme_gijun`) 상향 변곡 발생 시 전량 익절
-      4) 백업: 60분봉 기준선(`theme_gijun`) 위에 안착했던 종목이 기준선 하향 이탈 시 즉시 전량 시장가 매도
+    (기준선 하향 이탈 백업 매도는 매수 직후 잦은 휩쏘 방지를 위해 제거됨; `was_above_60m_gijun`/`gijun_buffer_pct`는 호출 호환용)
     """
     gijun_60m = float(sig_60m.get("gijun_60m", 0.0) or 0.0)
     updated_above = bool(was_above_60m_gijun or (gijun_60m > 0 and live_price >= gijun_60m * 1.001))
@@ -540,12 +540,6 @@ def evaluate_60m_exit(
                 f"60분봉 기준선 상향 변곡({ref_g:,.0f}→{gijun_60m:,.0f}원) 전량 익절({pnl_pct:+.2f}%)",
                 updated_above,
             )
-
-    if was_above_60m_gijun and gijun_60m > 0 and live_price > 0:
-        cutoff = gijun_60m * (1.0 - max(0.0, float(gijun_buffer_pct)))
-        if live_price < cutoff:
-            diff_pct = (live_price - gijun_60m) / gijun_60m * 100.0
-            return True, f"60분봉 기준선({gijun_60m:,.0f}원) 하향 이탈({diff_pct:+.2f}%) 백업 전량매도", updated_above
 
     return False, "", updated_above
 
@@ -756,6 +750,8 @@ class Swing60mBot:
             "pending_buy": None,
             "pending_sell": None,
             "venue_overrides": {},
+            "sold_today_date": "",
+            "sold_today": [],
         }
 
     def _load_state(self) -> Dict[str, Any]:
@@ -778,6 +774,44 @@ class Swing60mBot:
                 json.dump(self.state, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.error(f"상태 파일 저장 에러: {e}")
+
+    def _sync_sold_today(self, now_dt: Optional[datetime] = None) -> set:
+        """금일 매도 종목 차단 목록의 영업일 경계를 동기화하고 정규화된 set 반환 (익일 자동 초기화)"""
+        dt = now_dt or datetime.now()
+        cur_date = dt.strftime("%Y%m%d")
+        prev_date = str(self.state.get("sold_today_date", "") or "")
+        raw_list = self.state.get("sold_today")
+        if prev_date != cur_date or not isinstance(raw_list, list):
+            had_stale = bool(prev_date or raw_list)
+            self.state["sold_today_date"] = cur_date
+            self.state["sold_today"] = []
+            if had_stale:
+                self._save_state()
+            return set()
+        normalized = []
+        seen = set()
+        for item in raw_list:
+            cc = normalize_code(str(item))
+            if cc and cc not in seen:
+                seen.add(cc)
+                normalized.append(cc)
+        if len(normalized) != len(raw_list):
+            self.state["sold_today"] = normalized
+            self._save_state()
+        return seen
+
+    def _record_sold_today(self, code: str, now_dt: Optional[datetime] = None) -> None:
+        """당일 1회 매도한 종목을 금일 재매수 금지 목록에 영속 기록"""
+        dt = now_dt or datetime.now()
+        cc = normalize_code(code)
+        if not cc:
+            return
+        sold_set = self._sync_sold_today(dt)
+        if cc not in sold_set:
+            sold_list = list(self.state.get("sold_today") or [])
+            sold_list.append(cc)
+            self.state["sold_today"] = sold_list
+            self._save_state()
 
     def _reset_cond_picks_if_new_day(self, now_dt: datetime) -> None:
         cur_date = now_dt.strftime("%Y%m%d")
@@ -1235,7 +1269,8 @@ class Swing60mBot:
             rem_bot_qty = max(0, held_qty - marker_qty)
 
             if u is None and rem_bot_qty == 0:
-                logger.info(f"🎉 [전량 매도 완료 · 슬롯 개방] [{ps.get('name', code)}({code})] 기본 {marker_qty}주 마커 보존 완료!")
+                logger.info(f"🎉 [전량 매도 완료 · 슬롯 개방] [{ps.get('name', code)}({code})] 기본 {marker_qty}주 마커 보존 · 당일 재매수 금지 적용")
+                self._record_sold_today(code, now_dt)
                 self._clear_active_position()
                 return True
 
@@ -1291,6 +1326,7 @@ class Swing60mBot:
     def run_cycle(self, now_dt: Optional[datetime] = None) -> None:
         now = now_dt or datetime.now()
         self._reset_cond_picks_if_new_day(now)
+        sold_today_set = self._sync_sold_today(now)
         sess_key, _, _, _ = get_session_info(now.timestamp(), is_nxt=False)
         if self._last_session_key and self._last_session_key != sess_key:
             self._ka10003_seeded.clear()
@@ -1304,7 +1340,7 @@ class Swing60mBot:
         if self._reconcile_pending_orders(holdings, now):
             return
 
-        # ── [CASE 1] 현재 1종목 풀매수 포지션 보유 중 ➔ 60분봉 TEMA 5-20 DC / 기준선 이탈 전량 매도 감시 ──
+        # ── [CASE 1] 현재 1종목 풀매수 포지션 보유 중 ➔ 60분봉 TEMA 5-20 DC / 60m 기준선 상향 변곡 익절 감시 ──
         active_code = self.state.get("active_code")
         if active_code:
             info = universe.get(active_code, {"code": active_code, "name": self.state.get("active_name", active_code), "venue": self.get_venue(active_code), "held_qty": 0, "current_price": 0.0})
@@ -1314,7 +1350,8 @@ class Swing60mBot:
             bot_qty = min(int(self.state.get("bot_qty", avail_sell) or avail_sell), avail_sell)
 
             if bot_qty <= 0 and not self.dry_run:
-                logger.info(f"ℹ️ [포지션 자동 정리] [{info['name']}({active_code})] 계좌 보유({held_qty}주) <= 마커({marker_qty}주) ➔ 슬롯 개방")
+                logger.info(f"ℹ️ [포지션 자동 정리] [{info['name']}({active_code})] 계좌 보유({held_qty}주) <= 마커({marker_qty}주) ➔ 슬롯 개방(당일 재매수 금지)")
+                self._record_sold_today(active_code, now)
                 self._clear_active_position()
                 return
 
@@ -1368,7 +1405,8 @@ class Swing60mBot:
                     logger.info(f"⏳ [매도 신호 대기] [{info['name']}({active_code})] {reason} ➔ 현재 {sess_label} (개시 즉시 전량 매도)")
                     return
                 if self.dry_run:
-                    logger.info(f"💻 [DRY-RUN 전량 매도] [{info['name']}({active_code})] {bot_qty}주(마커 {marker_qty}주 보존) | 사유: {reason}")
+                    logger.info(f"💻 [DRY-RUN 전량 매도] [{info['name']}({active_code})] {bot_qty}주(마커 {marker_qty}주 보존 · 당일 재매수 금지) | 사유: {reason}")
+                    self._record_sold_today(active_code, now)
                     self._clear_active_position()
                     return
 
@@ -1376,7 +1414,8 @@ class Swing60mBot:
                     active_code, bot_qty, sig60["price"], best_bid, pref_ex
                 )
                 if ord_no:
-                    logger.warning(f"🚨 [전량 매도 발송] [{info['name']}({active_code})] {bot_qty}주 @ {exec_px:,.0f}원 ({used_ex}) | 사유: {reason}")
+                    logger.warning(f"🚨 [전량 매도 발송] [{info['name']}({active_code})] {bot_qty}주 @ {exec_px:,.0f}원 ({used_ex} · 당일 재매수 금지 등록) | 사유: {reason}")
+                    self._record_sold_today(active_code, now)
                     self.state["pending_sell"] = {
                         "order_no": str(ord_no),
                         "code": active_code,
@@ -1409,6 +1448,7 @@ class Swing60mBot:
         for code, info in universe.items():
             name = info["name"]
             venue = info["venue"]
+            is_sold_today = code in sold_today_set
             tradable, sess_label, pref_ex = get_venue_session_state(venue, now, self.allow_krx_aftermarket)
 
             df_daily = self._get_daily_df(code)
@@ -1426,8 +1466,9 @@ class Swing60mBot:
             if d_metrics["prev5_tv_eok"] > 0:
                 self._v_ref_cache[code] = (d_metrics["prev5_tv_eok"] * 1e8) / 390.0
 
-            # 반드시 일봉 기반 _v_ref_cache 계산 후에 ka10003 시딩 호출!
-            self._seed_ka10003_if_needed(code, now_dt=now, pref_ex=pref_ex)
+            # 반드시 일봉 기반 _v_ref_cache 계산 후에 ka10003 시딩 호출! (금일 매도 금지 종목은 TR 절약)
+            if not is_sold_today:
+                self._seed_ka10003_if_needed(code, now_dt=now, pref_ex=pref_ex)
 
             sig60 = evaluate_60m_signals(df_60m, current_price=cur_px, now_dt=now)
             if not sig60["valid"]:
@@ -1486,15 +1527,21 @@ class Swing60mBot:
                 if rvp_valid
                 else f"RVP:대기({live_ticks_cnt}/5t,{live_cov_sec:.0f}/30s)"
             )
+            cond_tag_disp = f"{cond_tag}·당일매도금지" if is_sold_today else cond_tag
             logger.info(
-                f"  · [{name}({code})][{venue}{'(거래가능)' if tradable else '(대기:'+sess_label+')'}][{cond_tag}] "
+                f"  · [{name}({code})][{venue}{'(거래가능)' if tradable else '(대기:'+sess_label+')'}][{cond_tag_disp}] "
                 f"총점:{scores['total']:5.1f} [상승{scores['score_ret']:.0f}·대금{scores['score_tv']:.0f}·일봉{scores['score_daily']:.0f}·수급{scores['score_flow']:.0f}] | "
                 f"현재:{sig60['price']:,.0f}({day_ret_pct:+.2f}%) | 거래비율:{scores['eff_tv_ratio_pct']:.0f}%({scores['tv_mode']}·누적{d_metrics['today_tv_eok']:.0f}억) | "
                 f"기준:{d_metrics['gijun']:,.0f}({d_metrics['dist_gijun_pct']:+.1f}%) 세력:{d_metrics['seryek']:,.0f}({d_metrics['dist_seryek_pct']:+.1f}%) | "
                 f"{gc_tag} | {rvp_str}"
             )
 
-            # 매수 자격: 거래 가능 + 조건검색 + 60m TEMA 5-20 GC + 장초반 안정화 + RVP Hard Gate + 시간대별 RVP/순환매 허들 + 감속 차단
+            # 매수 자격: 당일 재매수 금지 + 거래 가능 + 조건검색 + 60m TEMA 5-20 GC + 장초반 안정화 + RVP Hard Gate + 시간대별 RVP/순환매 허들 + 감속 차단
+            if is_sold_today:
+                if sig60["is_entry_gc_ready"] and cond_ok and tradable:
+                    logger.info(f"    ⛔ [{name}] 60m GC 발생했으나 금일 1회 매도 이력으로 당일 재매수 금지")
+                continue
+
             if not tradable or not cond_ok or not sig60["is_entry_gc_ready"]:
                 continue
 
