@@ -1285,6 +1285,27 @@ class Swing60mBot:
                 return ord_no, "SOR", sell_px
         return None, preferred_ex, sell_px
 
+    def _activate_filled_position(
+        self, pb: Dict[str, Any], holdings: Dict[str, dict], filled_bot_qty: int, now_dt: datetime
+    ) -> None:
+        """체결 확정된 매수 포지션 상태 기록 (과거 1주 마커 매입가 혼입 방지를 위해 신규 주문단가 pb['price'] 우선)"""
+        code = pb["code"]
+        marker_qty = int(pb.get("marker_qty", 0) or 0)
+        order_px = float(pb.get("price", 0.0) or 0.0)
+        broker_avg_px = float(holdings.get(code, {}).get("buy_price", 0.0) or 0.0)
+
+        self.state["active_code"] = code
+        self.state["active_name"] = pb.get("name", code)
+        self.state["marker_qty"] = marker_qty
+        self.state["bot_qty"] = filled_bot_qty
+        self.state["entry_price"] = order_px if order_px > 0 else broker_avg_px
+        self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        self.state["entry_venue"] = pb.get("venue", "NXT")
+        self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
+        self.state["was_in_profit"] = False
+        self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
+        self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
+
     def _reconcile_pending_orders(self, holdings: Dict[str, dict], now_dt: datetime) -> bool:
         """미체결 매수/매도 주문 감시 (매수 20초 초과 취소, 매도 10초 초과 호가 정정). 작업 있으면 True 반환."""
         pb = self.state.get("pending_buy")
@@ -1307,18 +1328,11 @@ class Swing60mBot:
             if u is None:
                 # 주문 완료(전량 체결 또는 취소)
                 if filled_bot_qty > 0:
-                    self.state["active_code"] = code
-                    self.state["active_name"] = pb.get("name", code)
-                    self.state["marker_qty"] = marker_qty
-                    self.state["bot_qty"] = filled_bot_qty
-                    self.state["entry_price"] = float(holdings.get(code, {}).get("buy_price") or pb.get("price", 0.0))
-                    self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-                    self.state["entry_venue"] = pb.get("venue", "NXT")
-                    self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
-                    self.state["was_in_profit"] = False
-                    self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
-                    self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
-                    logger.info(f"✅ [풀매수 실체결 확정] [{self.state['active_name']}({code})] 봇진입 {filled_bot_qty}주 (마커 {marker_qty}주 보존)")
+                    self._activate_filled_position(pb, holdings, filled_bot_qty, now_dt)
+                    logger.info(
+                        f"✅ [풀매수 실체결 확정] [{self.state['active_name']}({code})] "
+                        f"봇진입 {filled_bot_qty}주 @ {self.state['entry_price']:,.0f}원 (마커 {marker_qty}주 보존)"
+                    )
                 else:
                     logger.info(f"ℹ️ [매수 미체결 종료] [{pb.get('name', code)}({code})] 체결 수량 없음 ➔ IDLE 복귀")
                 self.state["pending_buy"] = None
@@ -1336,18 +1350,11 @@ class Swing60mBot:
                     held_qty = int(holdings.get(code, {}).get("qty", 0) or 0)
                     filled_bot_qty = max(0, held_qty - marker_qty)
                 if filled_bot_qty > 0:
-                    self.state["active_code"] = code
-                    self.state["active_name"] = pb.get("name", code)
-                    self.state["marker_qty"] = marker_qty
-                    self.state["bot_qty"] = filled_bot_qty
-                    self.state["entry_price"] = float(holdings.get(code, {}).get("buy_price") or pb.get("price", 0.0))
-                    self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-                    self.state["entry_venue"] = pb.get("venue", "NXT")
-                    self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
-                    self.state["was_in_profit"] = False
-                    self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
-                    self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
-                    logger.info(f"✅ [부분체결 확정] [{self.state['active_name']}({code})] 봇진입 {filled_bot_qty}주 유지")
+                    self._activate_filled_position(pb, holdings, filled_bot_qty, now_dt)
+                    logger.info(
+                        f"✅ [부분체결 확정] [{self.state['active_name']}({code})] "
+                        f"봇진입 {filled_bot_qty}주 @ {self.state['entry_price']:,.0f}원 유지"
+                    )
                 self.state["pending_buy"] = None
                 self._save_state()
             return True

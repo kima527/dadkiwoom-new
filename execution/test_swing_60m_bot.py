@@ -979,6 +979,40 @@ def test_pre_profit_tema_5_60_stop_loss():
         f"Post-profit 5-20 DC must exit to protect profit: {fake_api2.orders}"
     )
 
+    # 6) 회귀 검증: 기존 1주 마커 매입가(예: 37,500) 때문에 계좌 buy_price(52,000)가 낮아지더라도
+    #    신규 매수단가 pb["price"](53,500)를 우선 사용해 52,600원 눌림에서 허위 수익(+1.15%) 오인 방지!
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    fake_api3 = _Fake560API()
+    fake_api3.holdings["323280"] = {"name": "태성", "qty": 86, "buy_price": 52000.0, "current_price": 52600.0}
+    bot3 = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api3, condition_name="")
+    bot3._clear_active_position()
+    bot3.state["pending_buy"] = {
+        "order_no": "ORD_BUY_MARKER_SKEW",
+        "code": "323280",
+        "name": "태성",
+        "venue": "NXT",
+        "exchange": "NXT",
+        "qty": 85,
+        "marker_qty": 1,
+        "price": 53500.0,
+        "init_above_60m_gijun": True,
+        "init_gijun_60m": 49000.0,
+        "init_t5_above_t60": True,
+        "timestamp": _t.time(),
+    }
+    bot3.run_cycle(now_dt=dt_chk)
+    assert bot3.state["entry_price"] == 53500.0, (
+        f"Must prefer pb['price'](53,500) over marker-skewed holdings buy_price(52,000): {bot3.state['entry_price']}"
+    )
+    assert bot3.state["was_in_profit"] is False
+    bot3.live_ticks["323280"] = {"price": 52600.0, "ts": _t.time()}
+    bot3.live_orderbooks["323280"] = {"ask1": 52600.0, "bid1": 52600.0, "ts": _t.time()}
+    bot3.run_cycle(now_dt=dt_chk + timedelta(seconds=10))
+    assert bot3.state["was_in_profit"] is False and len(fake_api3.orders) == 0, (
+        f"52,600원(-1.68% vs 53,500) must stay pre-profit and hold 5-20 DC: {(bot3.state['was_in_profit'], fake_api3.orders)}"
+    )
+
     if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
         os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
     print("PASS test_pre_profit_tema_5_60_stop_loss")
