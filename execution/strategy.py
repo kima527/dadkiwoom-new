@@ -10,6 +10,7 @@ try:
         calculate_day3_m_line,
         calculate_120t_tema_indicators,
         calculate_1m_tema_indicators,
+        calculate_2m_tema_indicators,
         check_daily_ma3_5_eligible,
         calculate_3m_sma5_20_status,
     )
@@ -18,6 +19,7 @@ except ImportError:
         calculate_day3_m_line,
         calculate_120t_tema_indicators,
         calculate_1m_tema_indicators,
+        calculate_2m_tema_indicators,
         check_daily_ma3_5_eligible,
         calculate_3m_sma5_20_status,
     )
@@ -304,9 +306,10 @@ class ThemeGate60mStrategy:
         if self.position.state in (StrategyState.FIRST_BUY_DONE, StrategyState.FULL_POSITION) and is_3m_sma5_20_dc_now:
             self.position.m3_dead_cross_seen = True
 
-        # ⚡ [1분봉 일원화 파동·매매 지표]: 매수(TEMA 60-120 GC) & 매도(120>=240 ? TEMA 60-240 DC : TEMA 60-120 DC)
-        has_1m_wave = False
-        df_1m_calc = None
+        # ⚡ [2분봉 주력 파동·매매 지표]: 매수(2분봉 TEMA 60-120 GC + 시가 3분 야간선물 대응) & 매도(수익: 60-240/60-120 DC, 손실: 5-60 DC)
+        df_2m_raw = kwargs.get('df_2m', None)
+        has_2m_wave = False
+        df_2m_calc = None
         m1_t5 = np.nan
         m1_t20 = np.nan
         m1_t60 = np.nan
@@ -333,8 +336,10 @@ class ThemeGate60mStrategy:
         is_m1_tema60_120_gc_bar = False
         is_m1_tema60_120_dc_bar = False
         is_m1_tema60_120_dead = False
+        is_m2_tema60_rising = False
         bars_since_m1_60_120_gc = np.nan
         m1_gc_60_120_bar_key = ""
+        m2_cur_bar_key = ""
         is_m1_tema60_240_dc_bar = False
         is_m1_tema60_240_dead = False
         is_m1_tema5_rising = False
@@ -346,12 +351,27 @@ class ThemeGate60mStrategy:
         is_m1_sma5_60_dead = False
         m1_bars_since_5_60_gc = np.nan
 
-        if isinstance(df_1m_raw, pd.DataFrame) and not df_1m_raw.empty and len(df_1m_raw) >= 20 and 'close' in df_1m_raw:
-            df_1m_calc = calculate_1m_tema_indicators(df_1m_raw, current_price=tick_close)
-            if not df_1m_calc.empty:
-                has_1m_wave = True
-                last_1m = df_1m_calc.iloc[-1]
-                prev_1m = df_1m_calc.iloc[-2] if len(df_1m_calc) >= 2 else last_1m
+        wave_raw = df_2m_raw
+        if not (isinstance(wave_raw, pd.DataFrame) and not wave_raw.empty and len(wave_raw) >= 20 and 'close' in wave_raw):
+            if isinstance(df_1m_raw, pd.DataFrame) and not df_1m_raw.empty and len(df_1m_raw) >= 20 and 'close' in df_1m_raw:
+                wave_raw = df_1m_raw
+                # DatetimeIndex 기반 실제 1분봉이 단독 전달되면 2분봉으로 자동 합성
+                if isinstance(df_1m_raw.index, pd.DatetimeIndex) and len(df_1m_raw) >= 40:
+                    diffs_w = df_1m_raw.index.to_series().diff().dt.total_seconds().dropna()
+                    if not diffs_w.empty and float(diffs_w.median()) < 90.0:
+                        agg_w = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}
+                        if 'volume' in df_1m_raw.columns:
+                            agg_w['volume'] = 'sum'
+                        res_w = df_1m_raw.resample('2min').agg(agg_w).dropna(subset=['close'])
+                        if len(res_w) >= 20:
+                            wave_raw = res_w
+
+        if isinstance(wave_raw, pd.DataFrame) and not wave_raw.empty and len(wave_raw) >= 20 and 'close' in wave_raw:
+            df_2m_calc = calculate_2m_tema_indicators(wave_raw, current_price=tick_close)
+            if not df_2m_calc.empty:
+                has_2m_wave = True
+                last_1m = df_2m_calc.iloc[-1]
+                prev_1m = df_2m_calc.iloc[-2] if len(df_2m_calc) >= 2 else last_1m
                 m1_t5 = float(last_1m.get('tema5', np.nan))
                 m1_t20 = float(last_1m.get('tema20', np.nan))
                 m1_t60 = float(last_1m.get('tema60', np.nan))
@@ -363,6 +383,16 @@ class ThemeGate60mStrategy:
                 prev_m1_t120 = float(prev_1m.get('tema120', np.nan))
                 prev_m1_t240 = float(prev_1m.get('tema240', np.nan))
 
+                if 'datetime' in wave_raw.columns:
+                    m2_cur_bar_key = str(wave_raw['datetime'].iloc[-1])
+                elif 'time' in wave_raw.columns:
+                    m2_cur_bar_key = str(wave_raw['time'].iloc[-1])
+                else:
+                    m2_cur_bar_key = str(wave_raw.index[-1])
+
+                is_m2_tema60_rising = bool(
+                    not np.isnan(m1_t60) and not np.isnan(prev_m1_t60) and m1_t60 > prev_m1_t60
+                )
                 is_m1_tema60_120_bull = bool(
                     not np.isnan(m1_t60) and not np.isnan(m1_t120) and m1_t120 > 0 and m1_t60 > m1_t120
                 )
@@ -384,14 +414,14 @@ class ThemeGate60mStrategy:
                 if (np.isnan(bars_since_m1_60_120_gc)) and is_m1_tema60_120_gc_bar:
                     bars_since_m1_60_120_gc = 0.0
                 if not np.isnan(bars_since_m1_60_120_gc) and bars_since_m1_60_120_gc >= 0:
-                    gc_pos = len(df_1m_calc) - 1 - int(bars_since_m1_60_120_gc)
-                    if 0 <= gc_pos < len(df_1m_calc):
-                        if 'datetime' in df_1m_calc.columns:
-                            m1_gc_60_120_bar_key = str(df_1m_calc['datetime'].iloc[gc_pos])
-                        elif 'time' in df_1m_calc.columns:
-                            m1_gc_60_120_bar_key = str(df_1m_calc['time'].iloc[gc_pos])
+                    gc_pos = len(df_2m_calc) - 1 - int(bars_since_m1_60_120_gc)
+                    if 0 <= gc_pos < len(df_2m_calc):
+                        if 'datetime' in wave_raw.columns:
+                            m1_gc_60_120_bar_key = str(wave_raw['datetime'].iloc[gc_pos])
+                        elif 'time' in wave_raw.columns:
+                            m1_gc_60_120_bar_key = str(wave_raw['time'].iloc[gc_pos])
                         else:
-                            m1_gc_60_120_bar_key = str(df_1m_calc.index[gc_pos])
+                            m1_gc_60_120_bar_key = str(wave_raw.index[gc_pos])
 
                 is_m1_tema60_240_dc_bar = bool(last_1m.get('is_tema60_240_dc', False)) or bool(
                     not any(np.isnan(x) for x in (prev_m1_t60, prev_m1_t240, m1_t60, m1_t240))
@@ -461,7 +491,7 @@ class ThemeGate60mStrategy:
                 last_1m_open = float(last_1m.get('open', tick_close))
                 last_1m_high = float(last_1m.get('high', tick_close))
 
-        is_1m_entry_assist_ok = True if not has_1m_wave else bool(
+        is_1m_entry_assist_ok = True if not has_2m_wave else bool(
             is_m1_tema5_20_bull
             or (
                 is_m1_tema5_rising
@@ -742,7 +772,7 @@ class ThemeGate60mStrategy:
                 self.position.wave_high_price = tick_close
             if last_120t_high > self.position.wave_high_price:
                 self.position.wave_high_price = last_120t_high
-            if has_1m_wave and last_1m_high > self.position.wave_high_price:
+            if has_2m_wave and last_1m_high > self.position.wave_high_price:
                 self.position.wave_high_price = last_1m_high
 
         enable_core_swing_split = bool(kwargs.get('enable_core_swing_split', True))
@@ -784,15 +814,85 @@ class ThemeGate60mStrategy:
                             self.position.target_gijun_price = 0.0
 
         strength_metrics = kwargs.get('strength_metrics', None)
+        is_opening_3m = bool(kwargs.get('is_opening_3m', False))
+        fut_regime = str(kwargs.get('fut_regime', 'NORMAL_BULL') or 'NORMAL_BULL').upper()
+        overnight_regime = str(kwargs.get('overnight_regime', fut_regime) or fut_regime).upper()
 
-        def _is_1m_60_120_gc_buy_ready() -> bool:
+        open_5m = float(kwargs.get('open_5m', 0.0) or 0.0)
+        low_5m = float(kwargs.get('low_5m', 0.0) or 0.0)
+        day_open_val = float(kwargs.get('day_open', 0.0) or open_price or 0.0)
+        ref_low_fallback = low_5m if low_5m > 0 else (open_5m if open_5m > 0 else day_open_val)
+        ref_open_fallback = day_open_val if day_open_val > 0 else (open_5m if open_5m > 0 else tick_close)
+
+        if "CRASH_LOCK" in (fut_regime, overnight_regime):
+            effective_open_regime = "CRASH_LOCK"
+        elif "CAUTION_DEFENSE" in (fut_regime, overnight_regime):
+            effective_open_regime = "CAUTION_DEFENSE"
+        elif "STRONG_BULL" in (fut_regime, overnight_regime):
+            effective_open_regime = "STRONG_BULL"
+        else:
+            effective_open_regime = "NORMAL_BULL"
+
+        def _is_2m_opening_3m_buy_ready() -> tuple[bool, str, str]:
             """
-            통합 일원화 매수 판정 (1파·N파 공통, 모든 규제 제거):
-              1) 1분봉 TEMA 60 > TEMA 120 골든크로스 발생 시점(0~2봉 이내)
+            장 시작 후 3분 이내(08:00~08:03 프리 / 09:00~09:03 정규장) 야간선물·선물지수 연동 시가 대응 매수:
+              - CRASH_LOCK (-1.5%↓): 시가 추격 매수 전면 차단
+              - CAUTION_DEFENSE (-0.7%~-1.5%): 시가 +0.3%↑ 무훼손 + 지수초과강도(+1.5%p↑) + 2분봉 TEMA 60>120 엄선
+              - STRONG_BULL / NORMAL_BULL: 시가 지지 양봉 + RVP 통과 + (2분봉 TEMA 60>120 또는 TEMA 5>60·상승변곡) 즉시 선취매
+            """
+            if not is_opening_3m or not has_2m_wave:
+                return False, "", ""
+            if effective_open_regime == "CRASH_LOCK":
+                return False, "", ""
+            if strength_metrics is not None and not bool(strength_metrics.get('passed', False)):
+                return False, "", ""
+
+            open_ref = day_open_val if day_open_val > 0 else open_5m
+            dedup_key = m1_gc_60_120_bar_key or m2_cur_bar_key
+            if dedup_key and dedup_key == getattr(self.position, 'last_entry_gc_key', ''):
+                return False, "", ""
+            if m2_cur_bar_key and m2_cur_bar_key == getattr(self.position, 'last_entry_gc_key', ''):
+                return False, "", ""
+
+            if effective_open_regime == "CAUTION_DEFENSE":
+                if open_ref > 0 and tick_close < open_ref * 1.003:
+                    return False, "", ""
+                if day_alpha < 1.5:
+                    return False, "", ""
+                if not is_m1_tema60_120_bull or is_m1_tema60_120_dead:
+                    return False, "", ""
+                return True, f"🌙[야간선물 약세·시가 3분 대장주 엄선(Alpha{day_alpha:+.1f}%p)] ", "OPEN3M_CAUTION_60_120"
+
+            min_open_ratio = 0.998 if effective_open_regime == "STRONG_BULL" else 1.0
+            if open_ref > 0 and tick_close < open_ref * min_open_ratio:
+                return False, "", ""
+
+            if is_m1_tema60_120_bull and not is_m1_tema60_120_dead:
+                reg_lbl = "🔥야간강세" if effective_open_regime == "STRONG_BULL" else "🟢야간정상"
+                return True, f"🌅[{reg_lbl}·시가 3분 2분봉 60>120 선취매] ", "OPEN3M_BULL_60_120"
+
+            has_5_60_surge = (
+                not np.isnan(m1_t5) and not np.isnan(m1_t60) and m1_t60 > 0 and m1_t5 > m1_t60
+                and (is_m2_tema60_rising or is_m1_tema5_20_bull)
+            )
+            near_60_120_cross = (
+                not np.isnan(m1_t60) and not np.isnan(m1_t120) and m1_t120 > 0
+                and (effective_open_regime == "STRONG_BULL" or m1_t60 >= m1_t120 * 0.992)
+            )
+            if has_5_60_surge and near_60_120_cross:
+                reg_lbl = "🔥야간강세" if effective_open_regime == "STRONG_BULL" else "🟢야간정상"
+                return True, f"🌅[{reg_lbl}·시가 3분 2분봉 5>60 급등 선취매] ", "OPEN3M_EARLY_5_60"
+
+            return False, "", ""
+
+        def _is_2m_60_120_gc_buy_ready() -> bool:
+            """
+            2분봉 TEMA 60-120 골든크로스 매수 판정:
+              1) 2분봉 TEMA 60 > TEMA 120 골든크로스 발생 시점(0~2봉 이내)
               2) 동일 골든크로스 파동 중복 재진입 방지 (last_entry_gc_key)
-              3) 근본 체결강도(ExecutionStrengthEngine RVP/순매수/5분 박스) 충족 시 진입 (상한 캡/규제 없음)
+              3) 근본 체결강도(ExecutionStrengthEngine RVP/순매수/5분 박스) 충족 시 진입
             """
-            if not has_1m_wave:
+            if not has_2m_wave:
                 return False
             if not is_m1_tema60_120_bull or is_m1_tema60_120_dead:
                 return False
@@ -808,8 +908,14 @@ class ThemeGate60mStrategy:
                 return False
             return True
 
-        def _build_buy1_order(qual_prefix: str = "", is_reentry_wave: bool = False) -> Optional[TradeOrder]:
-            """1분봉 TEMA 60-120 골든크로스 일원화 매수 주문 생성 및 상태 전이"""
+        def _build_buy1_order(
+            qual_prefix: str = "",
+            is_reentry_wave: bool = False,
+            entry_mode_val: str = "2M_TEMA60_120",
+            cross_type_val: str = "2M_TEMA60_120_GC",
+            bar_dedup_key: str = "",
+        ) -> Optional[TradeOrder]:
+            """2분봉 TEMA 60-120 GC / 시가 3분 야간선물 대응 매수 주문 생성 및 상태 전이"""
             buy_price = tick_close
             if getattr(self, 'fixed_qty', 0) > 0:
                 qty = self.fixed_qty
@@ -838,12 +944,15 @@ class ThemeGate60mStrategy:
             if self.position.wave_high_price > self.position.session_high_price:
                 self.position.session_high_price = self.position.wave_high_price
             self.position.state = StrategyState.FIRST_BUY_DONE
-            self.position.entry_mode = "1M_TEMA60_120"
-            self.position.first_cross_type = "1M_TEMA60_120_GC"
+            self.position.entry_mode = entry_mode_val
+            self.position.first_cross_type = cross_type_val
             self.position.first_cross_price = buy_price
-            self.position.tema60_bull_armed = True
-            self.position.tema60_120_armed = True
-            self.position.last_entry_gc_key = m1_gc_60_120_bar_key
+            self.position.tema60_bull_armed = bool(is_m1_tema60_120_bull)
+            self.position.tema60_120_armed = bool(is_m1_tema60_120_bull)
+            self.position.m1_tema5_60_armed = bool(
+                not np.isnan(m1_t5) and not np.isnan(m1_t60) and m1_t60 > 0 and m1_t5 >= m1_t60
+            )
+            self.position.last_entry_gc_key = bar_dedup_key or m1_gc_60_120_bar_key or m2_cur_bar_key
             self.position.low_5m = ref_low_fallback if ref_low_fallback > 0 else buy_price * 0.992
             self.position.open_5m = ref_open_fallback if ref_open_fallback > 0 else buy_price
 
@@ -853,10 +962,16 @@ class ThemeGate60mStrategy:
             if isinstance(strength_metrics, dict):
                 rvp_tag = f" | RVP60:{strength_metrics.get('rvp_60s', 100.0):.0f}%/180:{strength_metrics.get('rvp_180s', 100.0):.0f}%"
             t240_tag = f"/240:{m1_t240:,.0f}" if (not np.isnan(m1_t240) and m1_t240 > 0) else ""
-            trigger_str = (
-                f"⚡ [1분봉 {wave_lbl}·TEMA 60-120 GC] "
-                f"TEMA60({m1_t60:,.0f})>TEMA120({m1_t120:,.0f}{t240_tag}) 골든크로스 가격 {buy_price:,.0f}원 {qty}주 매수{rvp_tag}"
-            )
+            if entry_mode_val == "2M_OPEN3M":
+                trigger_str = (
+                    f"⚡ [2분봉 시가3분 {wave_lbl}·{cross_type_val}] "
+                    f"TEMA5({m1_t5:,.0f})/60({m1_t60:,.0f})/120({m1_t120:,.0f}{t240_tag}) 가격 {buy_price:,.0f}원 {qty}주 매수{rvp_tag}"
+                )
+            else:
+                trigger_str = (
+                    f"⚡ [2분봉 {wave_lbl}·TEMA 60-120 GC] "
+                    f"TEMA60({m1_t60:,.0f})>TEMA120({m1_t120:,.0f}{t240_tag}) 골든크로스 가격 {buy_price:,.0f}원 {qty}주 매수{rvp_tag}"
+                )
             order = TradeOrder(
                 timestamp=timestamp,
                 action="BUY_1",
@@ -869,32 +984,46 @@ class ThemeGate60mStrategy:
             self.trade_history.append(order)
             return order
 
-        open_5m = float(kwargs.get('open_5m', 0.0) or 0.0)
-        low_5m = float(kwargs.get('low_5m', 0.0) or 0.0)
-        day_open_val = float(kwargs.get('day_open', 0.0) or open_price or 0.0)
-        ref_low_fallback = low_5m if low_5m > 0 else (open_5m if open_5m > 0 else day_open_val)
-        ref_open_fallback = day_open_val if day_open_val > 0 else (open_5m if open_5m > 0 else tick_close)
-
         # ─────────────────────────────────────────────────────────────
-        # 1. IDLE / PROFIT_TAKEN 상태: 1분봉 TEMA 60-120 GC + 근본 체결강도 일원화 반복 매수 (무규제)
+        # 1. IDLE / PROFIT_TAKEN 상태: 시가 3분(야간선물 연동) OR 2분봉 TEMA 60-120 GC 매수
         # ─────────────────────────────────────────────────────────────
         if self.position.state in (StrategyState.IDLE, StrategyState.PROFIT_TAKEN):
-            if not allow_new_buys or not has_1m_wave:
+            if not allow_new_buys or not has_2m_wave:
                 return None
 
-            # 매도 직후 주문 정산 안정화 최소 간격(5초)만 유지, 손실 페널티·시간·등락률·일봉 규제 전면 해제
+            # 매도 직후 주문 정산 안정화 최소 간격(5초)만 유지
             if self.last_sell_time > 0 and (time.time() - self.last_sell_time < 5.0):
                 return None
 
-            if _is_1m_60_120_gc_buy_ready():
-                is_repeat = (self.position.state == StrategyState.PROFIT_TAKEN or self.position.trade_count_today > 0)
-                return _build_buy1_order(qual_prefix="", is_reentry_wave=is_repeat)
+            is_repeat = (self.position.state == StrategyState.PROFIT_TAKEN or self.position.trade_count_today > 0)
+            open_ok, open_prefix, open_type = _is_2m_opening_3m_buy_ready()
+            if open_ok:
+                return _build_buy1_order(
+                    qual_prefix=open_prefix,
+                    is_reentry_wave=is_repeat,
+                    entry_mode_val="2M_OPEN3M",
+                    cross_type_val=open_type,
+                    bar_dedup_key=(m1_gc_60_120_bar_key if "60_120" in open_type else m2_cur_bar_key),
+                )
+
+            # 야간선물 CRASH_LOCK 시 시작 후 3분 이내는 추격 매수 전면 보류
+            if is_opening_3m and effective_open_regime == "CRASH_LOCK":
+                return None
+
+            if _is_2m_60_120_gc_buy_ready():
+                return _build_buy1_order(
+                    qual_prefix="",
+                    is_reentry_wave=is_repeat,
+                    entry_mode_val="2M_TEMA60_120",
+                    cross_type_val="2M_TEMA60_120_GC",
+                    bar_dedup_key=m1_gc_60_120_bar_key,
+                )
             return None
 
         # ─────────────────────────────────────────────────────────────
         # 2. 보유 중 상태 (FIRST_BUY_DONE / FULL_POSITION / REENTRY_HOLDING):
-        #    - 강제 손절(-2.5%), 장마감 청산, 2차 추매 없이 오직 1분봉 데드크로스 일원화 매도만 평가
-        #      (120 >= 240 ➔ TEMA 60-240 DC 매도 / 120 < 240 ➔ TEMA 60-120 DC 매도)
+        #    - 수익 구간(>= 0%): 2분봉 (120 >= 240 ➔ TEMA 60-240 DC / 120 < 240 ➔ TEMA 60-120 DC)
+        #    - 손실 구간(< 0%): 2분봉 TEMA 5-60 데드크로스(TEMA5 < TEMA60) 시 즉시 전량 손절
         # ─────────────────────────────────────────────────────────────
         elif self.position.state in (StrategyState.FIRST_BUY_DONE, StrategyState.FULL_POSITION, StrategyState.REENTRY_HOLDING):
             bot_entry_price = self.position.avg_price if self.position.avg_price > 0 else self.position.first_buy_price
@@ -906,12 +1035,14 @@ class ThemeGate60mStrategy:
             return self._evaluate_exit(
                 timestamp, tick_close, bot_entry_price, profit_rate, holding_sec, s5, s60, is_sma5_60_dead,
                 active_tri_floor=active_tri_floor,
+                m1_t5=m1_t5,
                 m1_t60=m1_t60,
                 m1_t120=m1_t120,
                 m1_t240=m1_t240,
+                is_m1_tema5_60_dead=is_m1_tema5_60_dead,
                 is_m1_tema60_120_dead=is_m1_tema60_120_dead,
                 is_m1_tema60_240_dead=is_m1_tema60_240_dead,
-                has_1m_wave=has_1m_wave,
+                has_2m_wave=has_2m_wave,
             )
 
         return None
@@ -929,53 +1060,78 @@ class ThemeGate60mStrategy:
         **kwargs
     ) -> Optional[TradeOrder]:
         """
-        1분봉 데드크로스 일원화 매도 평가 (강제 손절/강제 청산 전면 삭제):
-          - TEMA 120 >= TEMA 240 구간: TEMA 60 < TEMA 240 (60-240 데드크로스) 시 전량 매도
-          - TEMA 120 <  TEMA 240 구간: TEMA 60 < TEMA 120 (60-120 데드크로스) 시 전량 매도
+        2분봉 데드크로스 매도 평가 (수익/손실 구간 분기):
+          - 매수 후 손실 구간 (profit_rate < 0%): TEMA 5 < TEMA 60 (5-60 데드크로스) 시 즉시 전량 매도
+          - 매수 후 수익 구간 (profit_rate >= 0%, 60>=120 정배열 안착 이후):
+            * TEMA 120 >= TEMA 240 구간: TEMA 60 < TEMA 240 (60-240 데드크로스) 시 전량 매도
+            * TEMA 120 <  TEMA 240 구간: TEMA 60 < TEMA 120 (60-120 데드크로스) 시 전량 매도
         """
         if not self.position.entry_mode or self.position.total_qty <= 0:
             return None
 
-        has_1m_wave = bool(kwargs.get('has_1m_wave', False))
+        has_2m_wave = bool(kwargs.get('has_2m_wave', kwargs.get('has_1m_wave', False)))
+        m1_t5 = float(kwargs.get('m1_t5', np.nan))
         m1_t60 = float(kwargs.get('m1_t60', np.nan))
         m1_t120 = float(kwargs.get('m1_t120', np.nan))
         m1_t240 = float(kwargs.get('m1_t240', np.nan))
+        is_m1_tema5_60_dead = bool(kwargs.get('is_m1_tema5_60_dead', False))
         is_m1_tema60_120_dead = bool(kwargs.get('is_m1_tema60_120_dead', False))
         is_m1_tema60_240_dead = bool(kwargs.get('is_m1_tema60_240_dead', False))
 
+        has_5 = not np.isnan(m1_t5) and m1_t5 > 0
         has_60 = not np.isnan(m1_t60) and m1_t60 > 0
         has_120 = not np.isnan(m1_t120) and m1_t120 > 0
         has_240 = not np.isnan(m1_t240) and m1_t240 > 0
 
-        if has_1m_wave and has_60 and has_120 and m1_t60 >= m1_t120:
+        if has_2m_wave and has_5 and has_60 and m1_t5 >= m1_t60:
+            self.position.m1_tema5_60_armed = True
+        if has_2m_wave and has_60 and has_120 and m1_t60 >= m1_t120:
             self.position.tema60_120_armed = True
+
+        # 기존 60-120 / 1M_TEMA60_120 / 2M_TEMA60_120 진입은 진입 시점부터 이미 60>120 정배열 상태
+        can_use_60_120_exit = bool(
+            self.position.tema60_120_armed
+            or self.position.entry_mode != "2M_OPEN3M"
+            or "60_120" in str(getattr(self.position, 'first_cross_type', ''))
+        )
 
         is_exit = False
         action_type = "TAKE_PROFIT"
         sell_reason = ""
 
-        if has_1m_wave and holding_sec >= 5.0 and has_60 and has_120:
-            if has_240 and m1_t120 >= m1_t240:
-                # 120 >= 240 상승 추세 구간: 60-240 데드크로스 기준 전량 매도
-                if is_m1_tema60_240_dead:
+        if has_2m_wave and holding_sec >= 5.0 and has_60 and has_120:
+            if profit_rate < 0.0 and has_5:
+                # 손실 구간(< 0%): 장기 60-120/240 DC까지 끌려가지 않도록 단기 2분봉 TEMA 5-60 데드크로스로 조기 청산
+                if is_m1_tema5_60_dead:
                     is_exit = True
-                    action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
+                    action_type = "STOP_LOSS"
                     sell_reason = (
-                        f"📉 [1분봉 TEMA 60-240 데드크로스 매도] (120:{m1_t120:,.0f} >= 240:{m1_t240:,.0f}) "
-                        f"TEMA60({m1_t60:,.0f}원) < TEMA240({m1_t240:,.0f}원) 전량 매도 "
+                        f"📉 [2분봉 손실구간 TEMA 5-60 데드크로스 매도] "
+                        f"TEMA5({m1_t5:,.0f}원) < TEMA60({m1_t60:,.0f}원) 전량 매도 "
                         f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
                     )
-            else:
-                # 120 < 240 (또는 240 미산출) 구간: 60-120 데드크로스 기준 전량 매도
-                if is_m1_tema60_120_dead:
-                    is_exit = True
-                    action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
-                    t240_lbl = f"{m1_t240:,.0f}" if has_240 else "N/A"
-                    sell_reason = (
-                        f"📉 [1분봉 TEMA 60-120 데드크로스 매도] (120:{m1_t120:,.0f} < 240:{t240_lbl}) "
-                        f"TEMA60({m1_t60:,.0f}원) < TEMA120({m1_t120:,.0f}원) 전량 매도 "
-                        f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
-                    )
+            elif can_use_60_120_exit:
+                if has_240 and m1_t120 >= m1_t240:
+                    # 수익 구간(>= 0%) & 120 >= 240 상승 추세 구간: 2분봉 60-240 데드크로스 기준 전량 매도
+                    if is_m1_tema60_240_dead:
+                        is_exit = True
+                        action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
+                        sell_reason = (
+                            f"📉 [2분봉 TEMA 60-240 데드크로스 매도] (120:{m1_t120:,.0f} >= 240:{m1_t240:,.0f}) "
+                            f"TEMA60({m1_t60:,.0f}원) < TEMA240({m1_t240:,.0f}원) 전량 매도 "
+                            f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
+                        )
+                else:
+                    # 수익 구간(>= 0%) & 120 < 240 (또는 240 미산출) 구간: 2분봉 60-120 데드크로스 기준 전량 매도
+                    if is_m1_tema60_120_dead:
+                        is_exit = True
+                        action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
+                        t240_lbl = f"{m1_t240:,.0f}" if has_240 else "N/A"
+                        sell_reason = (
+                            f"📉 [2분봉 TEMA 60-120 데드크로스 매도] (120:{m1_t120:,.0f} < 240:{t240_lbl}) "
+                            f"TEMA60({m1_t60:,.0f}원) < TEMA120({m1_t120:,.0f}원) 전량 매도 "
+                            f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
+                        )
 
         if not is_exit:
             return None

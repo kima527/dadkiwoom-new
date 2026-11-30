@@ -760,6 +760,7 @@ class ExecutionStrengthEngine:
         now_ts: Optional[float] = None,
         enforce_min_turnover: bool = True,
         prior_5d_1m_amt: Optional[float] = None,
+        opening_3m_mode: bool = False,
     ) -> Dict[str, Any]:
         """
         Evaluate whether fundamental buying pressure & box breakout energy justify entry.
@@ -770,8 +771,23 @@ class ExecutionStrengthEngine:
         computed_v_ref, today_bars = compute_v_ref_1m(df_1m)
         base_v_ref = computed_v_ref if v_ref_1m is None else float(v_ref_1m)
 
-        range_5m, close_pos_5m = compute_5m_box_metrics(df_1m)
         sess_key, sess_open_ts, _, rho_t = get_session_info(ts, is_nxt=is_nxt)
+        t_eff_est = max(0.0, ts - sess_open_ts) if sess_open_ts > 0.0 else 300.0
+        is_early_3m = bool(opening_3m_mode and sess_open_ts > 0.0 and 0.0 <= t_eff_est < 180.0)
+
+        # 장 시작 직후(0~3분)에는 전일 종가권 분봉이 5분 박스 고저 위치에 섞여 시초 양봉을 차단하지 않도록 당일 세션 봉만 평가
+        df_box = df_1m
+        has_today_box_bars = False
+        if is_early_3m and df_1m is not None and not df_1m.empty and isinstance(df_1m.index, pd.DatetimeIndex):
+            lt_cur = time.localtime(ts)
+            cur_date_str = f"{lt_cur.tm_year:04d}{lt_cur.tm_mon:02d}{lt_cur.tm_mday:02d}"
+            cur_sess_hhmm = "0800" if is_nxt else "0900"
+            today_mask = (df_1m.index.strftime("%Y%m%d") == cur_date_str) & (df_1m.index.strftime("%H%M") >= cur_sess_hhmm)
+            df_today_box = df_1m.loc[today_mask]
+            has_today_box_bars = not df_today_box.empty
+            df_box = df_today_box if has_today_box_bars else df_1m.iloc[0:0]
+
+        range_5m, close_pos_5m = compute_5m_box_metrics(df_box)
 
         with self._lock:
             st = self._states.get(cc)
@@ -797,8 +813,10 @@ class ExecutionStrengthEngine:
                 live_coverage = max(0.0, ts - st.first_tick_ts)
                 tick_count = st.tick_count
 
-            session_ready = (sess_open_ts <= 0.0) or (t_eff >= 30.0)
-            rvp_valid = bool(st is not None and tick_count >= 5 and live_coverage >= 30.0 and session_ready)
+            min_ticks_req = 3 if is_early_3m else 5
+            min_cov_req = 8.0 if is_early_3m else 30.0
+            session_ready = (sess_open_ts <= 0.0) or (t_eff >= min_cov_req)
+            rvp_valid = bool(st is not None and tick_count >= min_ticks_req and live_coverage >= min_cov_req and session_ready)
 
             c0_scale = compute_c0_180_scale(t_eff)
             c0_180 = c0_scale * c0
@@ -826,16 +844,22 @@ class ExecutionStrengthEngine:
         expected_win_turnover = v_ref * (eff_win_sec / 60.0) if v_ref > 0 else 0.0
         activity_3m = (v_3m / expected_win_turnover) if expected_win_turnover > 0 else 1.0
 
-        rvp_60_min = 110.0 if big_order_streak >= 2 else 115.0
-        rvp_180_min = 110.0
+        rvp_60_min = 110.0 if (big_order_streak >= 2 or is_early_3m) else 115.0
+        rvp_180_min = 105.0 if is_early_3m else 110.0
 
         rvp60_ok = rvp_60s >= rvp_60_min
         rvp180_ok = rvp_180s >= rvp_180_min
-        accel_ok = rvp_60s >= (rvp_180s * 0.98)
+        accel_ok = True if is_early_3m else (rvp_60s >= (rvp_180s * 0.98))
 
+        # 시작 후 3분 이내는 누적 경과초 비율로 거래대금 하한을 비례 완화해 45초~90초 시점 진입 가능 보장
+        early_frac = max(0.20, min(1.0, t_eff / 180.0)) if is_early_3m else 1.0
         if enforce_min_turnover:
-            v_3m_min = 150_000_000.0 * s
-            net_buy_min = max(30_000_000.0 * s, 0.15 * expected_win_turnover) if expected_win_turnover > 0 else (30_000_000.0 * s)
+            v_3m_min = (150_000_000.0 * s) * early_frac
+            net_buy_min = (
+                max(30_000_000.0 * s * early_frac, 0.15 * expected_win_turnover)
+                if expected_win_turnover > 0
+                else (30_000_000.0 * s * early_frac)
+            )
             v3m_ok = v_3m >= v_3m_min
             net_buy_ok = net_buy_3m >= net_buy_min
         else:
@@ -844,14 +868,14 @@ class ExecutionStrengthEngine:
             v3m_ok = v_3m > 0
             net_buy_ok = net_buy_3m >= net_buy_min
 
-        activity_ok = True if (today_bars < 5 or v_ref <= 0) else (activity_3m >= 0.80)
-        box_ok = (range_5m >= 0.7) and (close_pos_5m >= 0.60)
+        activity_ok = True if (today_bars < 5 or v_ref <= 0 or is_early_3m) else (activity_3m >= 0.80)
+        box_ok = True if (is_early_3m and len(df_box) <= 2) else ((range_5m >= 0.7) and (close_pos_5m >= 0.60))
 
         passed = bool(rvp_valid and rvp60_ok and rvp180_ok and accel_ok and net_buy_ok and v3m_ok and activity_ok and box_ok)
 
         reasons = []
         if not rvp_valid:
-            reasons.append(f"워밍업미충족({tick_count}/5틱,{live_coverage:.0f}/30s,T_eff:{t_eff:.0f}s)")
+            reasons.append(f"워밍업미충족({tick_count}/{min_ticks_req}틱,{live_coverage:.0f}/{min_cov_req:.0f}s,T_eff:{t_eff:.0f}s)")
         if not rvp60_ok:
             reasons.append(f"RVP60({rvp_60s:.1f}%<{rvp_60_min:.0f}%)")
         if not rvp180_ok:

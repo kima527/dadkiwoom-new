@@ -5,8 +5,8 @@ trading_bot_holdings_only.py - 키움 실시간 조건검색 전용 1종목 집�
 1. 장운영 시간 안전장치: NXT 프리마켓(08:00~08:50) + KRX 정규장(09:00~15:30) + NXT 애프터마켓(15:40~20:00) 3대 세션 자동 연동 (세션 외 및 주말 주문 원천 차단)
 2. 모의/실전 안전 모드: DRY_RUN 플래그로 실제 주문 없이 신호 검증 가능
 3. 매수 대상: 키움 실시간 조건검색식 수신 종목만 신규 매수 (계좌 기존 보유/1주 종목은 매수·매도 대상에서 100% 배제)
-4. 1차 매수 (100%): 일봉 3-5 골든 M/3 기준선 돌파·첫 5분봉 앵커 또는 120틱 관문선 타점 진입
-5. 매도 원칙: 120틱 테마 60-120 데드크로스(정배열 안착 확인 후) 또는 -2.5% 비상 하드 방어선 이탈 시 전량 매도
+4. 1차 매수 (100%): 장 시작 후 3분 이내 야간선물 연동 시가 대응 또는 2분봉 TEMA 60-120 골든크로스 + RVP 체결강도 단일 진입
+5. 매도 원칙: 수익 구간은 2분봉 (120>=240 ? TEMA 60-240 DC : TEMA 60-120 DC), 매수 후 손실 구간은 2분봉 TEMA 5-60 데드크로스 시 전량 매도
 6. 매도 후 원칙: 20초 쿨다운 후 현금화(IDLE 복귀) 및 1종목 슬롯 개방
 """
 
@@ -51,6 +51,7 @@ try:
         calculate_pred_volume_ratio,
         calculate_120t_tema_indicators,
         calculate_1m_tema_indicators,
+        calculate_2m_tema_indicators,
     )
     from execution.strategy import ThemeGate60mStrategy, TradeOrder, StrategyState, PositionTracker
     from execution.overnight_market_radar import get_overnight_market_radar, get_stock_theme_alignment_score
@@ -65,6 +66,7 @@ except ImportError:
         calculate_pred_volume_ratio,
         calculate_120t_tema_indicators,
         calculate_1m_tema_indicators,
+        calculate_2m_tema_indicators,
     )
     from strategy import ThemeGate60mStrategy, TradeOrder, StrategyState, PositionTracker
     from overnight_market_radar import get_overnight_market_radar, get_stock_theme_alignment_score
@@ -297,6 +299,8 @@ class BigOrderStreakTracker:
 
 class SafeHoldingsThemeGateBot:
     BOT_ENTRY_MODES = (
+        "2M_TEMA60_120",
+        "2M_OPEN3M",
         "1M_TEMA60_120",
         "STAGE1_5M_ANCHOR",
         "STAGE1_M3_BREAKOUT",
@@ -350,7 +354,7 @@ class SafeHoldingsThemeGateBot:
             qty_tag = f"고정 {self.fixed_qty}주 실전 매매 (예수금 TR 생략)" if self.fixed_qty > 0 else "예수금 100% 매매"
             logger.info(
                 f" 🚀 [키움 실전 계좌 거래 모드] {qty_tag} + 실시간 조건검색({self.condition_name}) "
-                f"중복 4·3·2순 Top10 엄선 + 무규제 1분봉 TEMA 60-120 GC(RVP 체결강도) 매수 / (120>=240 ? 60-240 DC : 60-120 DC) 반복 매매"
+                f"중복 4·3·2순 Top10 엄선 + 무규제 2분봉 TEMA 60-120 GC·시가 3분(야간선물 연동) 매수 / 수익(120>=240 ? 60-240 DC : 60-120 DC)·손실(TEMA 5-60 DC) 반복 매매"
             )
         else:
             logger.info(" 🧪 [시뮬레이션 모드] 가상 데이터 모드")
@@ -381,6 +385,7 @@ class SafeHoldingsThemeGateBot:
         self._cached_cash: float = 0.0
         self._m60_cache: dict[str, tuple[float, int, pd.DataFrame]] = {}   # 60분봉 단기 캐시 (20초 TTL / 시간 경계 갱신)
         self._m1_cache: dict[str, tuple[float, tuple[int, int], pd.DataFrame]] = {}  # 1분봉 단기 캐시 (1.5~6초 TTL / 분 경계 즉시 갱신)
+        self._m2_cache: dict[str, tuple[float, tuple[int, int], pd.DataFrame]] = {}  # 2분봉 단기 캐시 (1.5~6초 TTL / 2분 경계 즉시 갱신)
         self._m3_cache: dict[str, tuple[float, pd.DataFrame]] = {}          # 3분봉 단기 캐시
         self._daily_cache: dict[str, tuple[float, pd.DataFrame]] = {}       # 일봉 단기 캐시 (60초 TTL)
         self._v_ref_1m_cache: dict[str, float] = {}                         # 1분봉 기준 거래대금(V_ref_1m) 캐시
@@ -578,7 +583,7 @@ class SafeHoldingsThemeGateBot:
         if is_new_stock:
             logger.info(
                 f"🔔 [조건검색 포착·체류검증 시작] [{cached_nm}({clean_code})] ({effective_cond}) "
-                f"➔ {min_stay:.0f}초 연속 유지 + 중복 {min_ov}개↑ 인증 시 Top10 편입 (1분봉 TEMA 60-120 GC 감시)"
+                f"➔ {min_stay:.0f}초 연속 유지 + 중복 {min_ov}개↑ 인증 시 Top10 편입 (2분봉 TEMA 60-120 GC · 시가3분 감시)"
             )
         elif is_reentry_bounce:
             logger.debug(
@@ -833,7 +838,7 @@ class SafeHoldingsThemeGateBot:
             logger.info(
                 f"🔥 [세력 3,000만+ 연속 체결 {streak}연타 포착!] [{name}({code})] "
                 f"단가: {price:,.0f}원 | 순간체결: {amt/10000:,.0f}만 원({qty:,}주) (체결강도: {gangdo:.1f}%) "
-                f"➔ 1분봉 TEMA 60-120 GC & RVP 체결강도 타점 평가"
+                f"➔ 2분봉 TEMA 60-120 GC & RVP 체결강도 타점 평가"
             )
             self.condition_wakeup_event.set()
 
@@ -1211,7 +1216,7 @@ class SafeHoldingsThemeGateBot:
                     'buy_price': 0.0,
                     'current_price': exit_ref,
                     'is_condition_pick': (code in self.condition_picks),
-                    'target_tag': '🔄1분봉 반복대기',
+                    'target_tag': '🔄2분봉 반복대기',
                 }
                 holdings[code] = holds_exit
 
@@ -1250,7 +1255,7 @@ class SafeHoldingsThemeGateBot:
                     strat.position.base_account_qty = 0
                     self._restore_stock_wave_context(code, strat)
                     logger.info(
-                        f"   🔔 [{name}({code})] 조건검색 Top10 후보 편입 ({target_tag} | {strat.position.state.value} 대기 ➔ 1분봉 TEMA 60-120 GC 감시)"
+                        f"   🔔 [{name}({code})] 조건검색 Top10 후보 편입 ({target_tag} | {strat.position.state.value} 대기 ➔ 2분봉 TEMA 60-120 GC · 시가3분 감시)"
                     )
                 else:
                     # 🛡️ [기존 계좌 보유 자산 절대 보호 원칙]
@@ -1352,7 +1357,7 @@ class SafeHoldingsThemeGateBot:
         return df_d
 
     def get_1m_candles(self, code: str, fast_mode: bool = False) -> pd.DataFrame:
-        """실전 1분봉 데이터 조회 (분 경계 즉시 갱신 + 1.5~6초 단기 캐시 · 1분봉 TEMA 5-20 / SMA 40-60 / 5-60 판정용)"""
+        """실전 1분봉 데이터 조회 (분 경계 즉시 갱신 + 1.5~6초 단기 캐시 · RVP 체결강도 및 2분봉 정밀 합성 원천 데이터)"""
         if self.is_real and self.api:
             now_dt = datetime.now()
             now_ts = time.time()
@@ -1377,9 +1382,9 @@ class SafeHoldingsThemeGateBot:
                         return df_1m
                 elif hasattr(self.api, 'real_client') and hasattr(self.api.real_client, 'get_1min_candles'):
                     try:
-                        raw = self.api.real_client.get_1min_candles(code, last_n_days=5, limit=1500)
+                        raw = self.api.real_client.get_1min_candles(code, last_n_days=7, limit=2400)
                     except TypeError:
-                        raw = self.api.real_client.get_1min_candles(code, last_n_days=3)
+                        raw = self.api.real_client.get_1min_candles(code, last_n_days=5)
                     if raw:
                         df_raw = pd.DataFrame(raw)
                         df_raw.columns = [c.lower() for c in df_raw.columns]
@@ -1396,6 +1401,85 @@ class SafeHoldingsThemeGateBot:
                             return df_raw
             except Exception as e:
                 logger.debug(f"1분봉 데이터 조회 에러 ({code}): {e}")
+        return pd.DataFrame()
+
+    @staticmethod
+    def _resample_1m_to_2m(df_1m: Optional[pd.DataFrame]) -> pd.DataFrame:
+        """1분봉 DataFrame을 정확한 2분봉(08:00, 09:00 등 짝수분 경계) OHLCV로 합성"""
+        if df_1m is None or df_1m.empty:
+            return pd.DataFrame()
+        if HAS_REAL_API and 'RealAPIAdapter' in globals() and hasattr(RealAPIAdapter, 'resample_1m_to_2m'):
+            return RealAPIAdapter.resample_1m_to_2m(df_1m)
+        src = df_1m.copy()
+        if not isinstance(src.index, pd.DatetimeIndex):
+            t_col = 'time' if 'time' in src.columns else ('datetime' if 'datetime' in src.columns else None)
+            if t_col is None:
+                return pd.DataFrame()
+            src[t_col] = pd.to_datetime(src[t_col], errors='coerce')
+            src = src.dropna(subset=[t_col]).set_index(t_col)
+        src = src.sort_index()
+        agg_spec = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}
+        if 'volume' in src.columns:
+            agg_spec['volume'] = 'sum'
+        return src.resample('2min').agg(agg_spec).dropna(subset=['close'])
+
+    def get_2m_candles(
+        self,
+        code: str,
+        fast_mode: bool = False,
+        df_1m_preloaded: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """실전 2분봉 데이터 조회 (2분 경계 즉시 갱신 + 1.5~6초 캐시 · 1분봉 정밀 2분 합성 폴백)"""
+        now_dt = datetime.now()
+        now_ts = time.time()
+        cur_bucket = (now_dt.hour, now_dt.minute // 2)
+        ttl_sec = 1.5 if fast_mode else 6.0
+
+        if self.is_real and self.api:
+            if hasattr(self, '_m2_cache') and code in self._m2_cache:
+                c_ts, c_bucket, c_df = self._m2_cache[code]
+                if (
+                    c_bucket == cur_bucket
+                    and (now_ts - c_ts) < ttl_sec
+                    and isinstance(c_df, pd.DataFrame)
+                    and not c_df.empty
+                ):
+                    return c_df.copy()
+            try:
+                df_2m = pd.DataFrame()
+                if hasattr(self.api, 'get_2m_candles'):
+                    try:
+                        df_2m = self.api.get_2m_candles(code, df_1m_preloaded=df_1m_preloaded)
+                    except TypeError:
+                        df_2m = self.api.get_2m_candles(code)
+                    # 어댑터 반환값이 실제로 2분 간격인지 재확인 (1분봉 혼입 원천 차단)
+                    if (
+                        isinstance(df_2m, pd.DataFrame)
+                        and not df_2m.empty
+                        and isinstance(df_2m.index, pd.DatetimeIndex)
+                        and len(df_2m) >= 5
+                    ):
+                        diffs = df_2m.index.to_series().diff().dt.total_seconds().dropna()
+                        if not diffs.empty and float(diffs.median()) < 90.0:
+                            df_2m = self._resample_1m_to_2m(df_2m)
+                if not (isinstance(df_2m, pd.DataFrame) and not df_2m.empty and len(df_2m) >= 10):
+                    src_1m = (
+                        df_1m_preloaded
+                        if (isinstance(df_1m_preloaded, pd.DataFrame) and not df_1m_preloaded.empty)
+                        else self.get_1m_candles(code, fast_mode=fast_mode)
+                    )
+                    if isinstance(src_1m, pd.DataFrame) and not src_1m.empty:
+                        df_2m = self._resample_1m_to_2m(src_1m)
+                if isinstance(df_2m, pd.DataFrame) and not df_2m.empty and len(df_2m) >= 10:
+                    if not hasattr(self, '_m2_cache'):
+                        self._m2_cache = {}
+                    self._m2_cache[code] = (now_ts, cur_bucket, df_2m)
+                    return df_2m
+            except Exception as e:
+                logger.debug(f"2분봉 데이터 조회 에러 ({code}): {e}")
+
+        if isinstance(df_1m_preloaded, pd.DataFrame) and not df_1m_preloaded.empty:
+            return self._resample_1m_to_2m(df_1m_preloaded)
         return pd.DataFrame()
 
     def get_3m_candles(self, code: str) -> pd.DataFrame:
@@ -1891,7 +1975,7 @@ class SafeHoldingsThemeGateBot:
     def get_focused_stock_code(self, exclude_codes: Optional[set[str]] = None) -> str | None:
         """
         현재 보유 또는 미체결 매수 진행 중인 1종목 코드를 반환합니다.
-        무규제 1종목 슬롯 원칙에 따라 전량 매도 완료 시 즉시 해제되어 모든 Top10 종목이 공정하게 다음 1분봉 TEMA 60-120 GC 진입 기회를 가집니다.
+        무규제 1종목 슬롯 원칙에 따라 전량 매도 완료 시 즉시 해제되어 모든 Top10 종목이 공정하게 다음 2분봉 TEMA 60-120 GC · 시가 3분 진입 기회를 가집니다.
         """
         active = self.get_active_stock_code(exclude_codes=exclude_codes)
         if active:
@@ -2085,7 +2169,7 @@ class SafeHoldingsThemeGateBot:
 
         if is_early_nxt or is_early_krx:
             min_val_early = 0.5 if is_early_nxt else 2.0
-            min_prev_early = 50.0
+            min_prev_early = 10.0
             reasons = []
             if intraday_bars < 1:
                 reasons.append(f"당일 {tf_kr} {intraday_bars}봉 < 1봉")
@@ -2383,22 +2467,41 @@ class SafeHoldingsThemeGateBot:
         market_status_str = f"🟢 {session_name} (무규제 전일관 가동)" if is_active else f"🔴 {session_name}"
         logger.info(f"⏱️ 감시 루프 실행 중... [현재 시장 상태: {market_status_str}]")
 
-        # 🌐 [글로벌 선행지수 & 증권플러스 코스피/코스닥 야간선물 2612 기상도 실시간 브리핑]
+        # 🌐 [글로벌 선행지수 & 코스피/코스닥 야간선물 2612 · EWY/NQ 기상도 실시간 브리핑]
+        overnight_radar: dict = {}
+        overnight_regimes: dict = {}
         if cur_t < dtime(9, 30, 0):
             try:
                 g_radar = get_overnight_market_radar()
-                sox_pct = g_radar.get('sox_pct', 0.0)
-                ixic_pct = g_radar.get('ixic_pct', 0.0)
-                kp_pct = g_radar.get('kospi_fut', {}).get('flu_pct', 0.0)
-                kq_pct = g_radar.get('kosdaq_fut', {}).get('flu_pct', 0.0)
-                lead_th = ", ".join(g_radar.get('lead_themes', [])) or "전체"
+                if isinstance(g_radar, dict):
+                    overnight_radar = g_radar
+                    overnight_regimes = g_radar.get('regimes', {}) or {}
+                sox_pct = overnight_radar.get('sox_pct', 0.0)
+                ixic_pct = overnight_radar.get('ixic_pct', 0.0)
+                ewy_pct = overnight_radar.get('ewy_pct', 0.0)
+                nq_pct = overnight_radar.get('nq_fut_pct', 0.0)
+                kp_pct = overnight_radar.get('kospi_fut', {}).get('flu_pct', 0.0)
+                kq_pct = overnight_radar.get('kosdaq_fut', {}).get('flu_pct', 0.0)
+                ov_badge = overnight_radar.get('kospi_fut', {}).get('badge', '')
+                lead_th = ", ".join(overnight_radar.get('lead_themes', [])) or "전체"
                 logger.info(
-                    f"🌐 [증권플러스 연동 2612 야간선물 & 글로벌 기상도] "
+                    f"🌐 [야간선물·글로벌 기상도 {ov_badge}] "
                     f"코스피200(2612): {kp_pct:+.2f}% | 코스닥150(2612): {kq_pct:+.2f}% | "
-                    f"필반(SOX): {sox_pct:+.2f}% | 나스닥: {ixic_pct:+.2f}% | 주도섹터: [{lead_th}]"
+                    f"EWY: {ewy_pct:+.2f}% | NQ선물: {nq_pct:+.2f}% | 필반(SOX): {sox_pct:+.2f}% | 나스닥: {ixic_pct:+.2f}% | 주도: [{lead_th}]"
                 )
             except Exception as e:
                 logger.debug(f"글로벌 기상도 브리핑 예외: {e}")
+
+        is_opening_3m = (
+            (dtime(8, 0, 5) <= cur_t < dtime(8, 3, 0) and exchange_hint == "NXT")
+            or (dtime(9, 0, 5) <= cur_t < dtime(9, 3, 0) and exchange_hint == "KRX")
+        )
+        if is_opening_3m:
+            ov_overall = str(overnight_radar.get('overall_regime', 'NORMAL_BULL'))
+            logger.info(
+                f"⏱️ [장 시작 3분 시가 대응 윈도우 가동] ({exchange_hint} {cur_t.strftime('%H:%M:%S')}) "
+                f"➔ 야간선물 레짐 [{ov_overall}] 기반 2분봉 시가 3분 대장주 타점 점검!"
+            )
 
         # 🌡️ [코스피200선물 & 코스닥150선물 실시간 1:1 시장 온도계 점검]
         futures_regimes = self.get_futures_market_regime()
@@ -2410,9 +2513,9 @@ class SafeHoldingsThemeGateBot:
             f"코스닥150선물: {kq_fut.get('badge', '🟢정상')} (시가대비 {kq_fut.get('intraday_chg_pct', 0.0):+.2f}%, 고점대비 -{kq_fut.get('drawdown_from_high_pct', 0.0):.2f}%p)"
         )
         if kp_fut.get('regime') == "CRASH_LOCK":
-            logger.warning(f"   🚨 [코스피 서킷브레이커 알림] {kp_fut.get('reason')} (지수 참고 모니터링 — 개별 주도주는 시가지지 기반 독립 매매)")
+            logger.warning(f"   🚨 [코스피 서킷브레이커 알림] {kp_fut.get('reason')} (시가 3분 추격 차단 · 개별 2분봉 정석 돌파만 허용)")
         if kq_fut.get('regime') == "CRASH_LOCK":
-            logger.warning(f"   🚨 [코스닥 서킷브레이커 알림] {kq_fut.get('reason')} (지수 참고 모니터링 — 개별 주도주는 시가지지 기반 독립 매매)")
+            logger.warning(f"   🚨 [코스닥 서킷브레이커 알림] {kq_fut.get('reason')} (시가 3분 추격 차단 · 개별 2분봉 정석 돌파만 허용)")
 
         active_code = self.get_active_stock_code()
         focus_code = self.get_focused_stock_code()
@@ -2423,20 +2526,21 @@ class SafeHoldingsThemeGateBot:
             act_state = act_pos.state.value
             logger.info(
                 f"🔒 [1종목 순환매매 슬롯 1/1 점유] 봇 운용 종목: [{act_name}({active_code})] 상태: {act_state}(W{act_pos.wave_no}) "
-                f"➔ 1분봉 (120>=240 ? TEMA 60-240 DC : TEMA 60-120 DC) 전량매도 감시 중 (강제손절·규제 없음)"
+                f"➔ 2분봉 (수익: 120>=240 ? TEMA 60-240 DC : TEMA 60-120 DC / 손실: TEMA 5-60 DC) 전량매도 감시 중"
             )
         elif focus_code:
             f_name = self.get_stock_name(focus_code)
             f_pos = self.strategies[focus_code].position
             logger.info(
                 f"🎯 [1종목 주문 체결 대기중] [{f_name}({focus_code})] 상태: {f_pos.state.value}(W{f_pos.wave_no}) "
-                f"➔ 미체결 확인 및 1분봉 DC 취소 감시 중"
+                f"➔ 미체결 확인 및 2분봉 DC 취소 감시 중"
             )
         else:
             lock_note = "09:30 Top10 확정" if getattr(self, 'top10_locked', False) else "09:30까지 4·3·2중복 Top10 엄선 중"
+            open3m_tag = " · ⚡시가3분 대응 가동" if is_opening_3m else ""
             logger.info(
-                f"🔓 [1종목 순환매매 슬롯 0/1 비어있음] 봇 운용·집중 종목 없음 ({lock_note}) "
-                "➔ 1분봉 TEMA 60-120 GC + RVP 체결강도 진입 대기"
+                f"🔓 [1종목 순환매매 슬롯 0/1 비어있음] 봇 운용·집중 종목 없음 ({lock_note}{open3m_tag}) "
+                "➔ 2분봉 TEMA 60-120 GC + 시가3분(야간선물 연동) · RVP 체결강도 진입 대기"
             )
 
         buy_candidates = []
@@ -2503,13 +2607,19 @@ class SafeHoldingsThemeGateBot:
                 need_3m = False
                 df_3m = pd.DataFrame()
                 need_1m = True
+                is_fast_stock = bool(code == focus_code or strat.position.state != StrategyState.IDLE)
                 df_1m = (
                     self.get_1m_candles(
                         code,
-                        fast_mode=bool(code == focus_code or strat.position.state != StrategyState.IDLE),
+                        fast_mode=is_fast_stock,
                     )
                     if need_1m
                     else pd.DataFrame()
+                )
+                df_2m = self.get_2m_candles(
+                    code,
+                    fast_mode=is_fast_stock,
+                    df_1m_preloaded=df_1m,
                 )
                 bar_fetch_ts = 0.0
                 if need_120t and self.is_real and self.api:
@@ -2518,22 +2628,27 @@ class SafeHoldingsThemeGateBot:
                     elif hasattr(self.api, 'get_last_minute_fetch_ts'):
                         bar_fetch_ts = float(self.api.get_last_minute_fetch_ts(code) or 0.0)
                 if (
-                    isinstance(df_1m, pd.DataFrame)
-                    and not df_1m.empty
+                    ((isinstance(df_2m, pd.DataFrame) and not df_2m.empty) or (isinstance(df_1m, pd.DataFrame) and not df_1m.empty))
                     and self.is_real
                     and self.api
                     and hasattr(self.api, 'get_last_minute_fetch_ts')
                 ):
-                    try:
-                        m1_ts = float(self.api.get_last_minute_fetch_ts(code, tic_scope="1") or 0.0)
-                        if m1_ts > bar_fetch_ts:
-                            bar_fetch_ts = m1_ts
-                    except Exception:
-                        pass
+                    for scope_chk in ("2", "1"):
+                        try:
+                            m_ts = float(self.api.get_last_minute_fetch_ts(code, tic_scope=scope_chk) or 0.0)
+                            if m_ts > bar_fetch_ts:
+                                bar_fetch_ts = m_ts
+                        except Exception:
+                            pass
 
                 candle_120t_close = (
                     float(df_120t.iloc[-1]['close'])
                     if (df_120t is not None and not df_120t.empty and 'close' in df_120t.columns)
+                    else 0.0
+                )
+                candle_2m_close = (
+                    float(df_2m.iloc[-1]['close'])
+                    if (isinstance(df_2m, pd.DataFrame) and not df_2m.empty and 'close' in df_2m.columns)
                     else 0.0
                 )
                 candle_1m_close = (
@@ -2556,6 +2671,8 @@ class SafeHoldingsThemeGateBot:
                     tick_close = candle_120t_close
                 elif candle_1m_close > 0:
                     tick_close = candle_1m_close
+                elif candle_2m_close > 0:
+                    tick_close = candle_2m_close
                 elif exchange_hint == "NXT" and candle_close > 0:
                     tick_close = candle_close
                 elif acc_price > 0:
@@ -2616,11 +2733,34 @@ class SafeHoldingsThemeGateBot:
                 fut_badge = str(matched_fut.get('badge', '🟢정상'))
                 fut_flu_rt = float(matched_fut.get('flu_rt', 0.0) or 0.0)
                 fut_intraday_chg = float(matched_fut.get('intraday_chg_pct', 0.0) or 0.0)
+                ov_matched = overnight_regimes.get(stock_market, {}) if isinstance(overnight_regimes, dict) else {}
+                ov_regime = str(ov_matched.get('regime', fut_regime) or fut_regime)
+                ov_flu_rt = float(ov_matched.get('flu_rt', 0.0) or 0.0)
+                effective_fut_flu_rt = fut_flu_rt if abs(fut_flu_rt) > 1e-6 else ov_flu_rt
+
+                today_str_cur = datetime.now().strftime("%Y%m%d")
+                last_daily_dt = ""
+                if not df_daily.empty:
+                    raw_dt = last_daily.get('date', '') if hasattr(last_daily, 'get') else ''
+                    last_daily_dt = str(raw_dt or df_daily.index[-1]).replace('-', '').replace('/', '').strip()[:8]
+                if last_daily_dt == today_str_cur and float(last_daily.get('open', 0.0) or 0.0) > 0:
+                    day_open = float(last_daily['open'])
+                else:
+                    day_open = 0.0
+                    for _df_o in (df_2m, df_1m, df_60m):
+                        if isinstance(_df_o, pd.DataFrame) and not _df_o.empty:
+                            _t_rows = self._extract_today_rows(_df_o, today_str_cur)
+                            if not _t_rows.empty and 'open' in _t_rows.columns:
+                                _cand_o = float(_t_rows.iloc[0]['open'] or 0.0)
+                                if _cand_o > 0:
+                                    day_open = _cand_o
+                                    break
+                    if day_open <= 0:
+                        day_open = float(last_daily.get('open', last_60m.get('open', tick_close)) or tick_close)
 
                 day_ret_pct = ((tick_close - pred1) / pred1 * 100.0) if pred1 > 0 else 0.0
-                day_open = float(last_daily.get('open', last_60m.get('open', tick_close)) or tick_close)
                 stock_intraday_chg = ((tick_close - day_open) / day_open * 100.0) if day_open > 0 else 0.0
-                day_alpha = day_ret_pct - fut_flu_rt
+                day_alpha = day_ret_pct - effective_fut_flu_rt
                 intraday_alpha = stock_intraday_chg - fut_intraday_chg
 
                 # 🛡️ evaluate_bar 호출 전 포지션/예수금 원자적 스냅샷 보존
@@ -2648,19 +2788,29 @@ class SafeHoldingsThemeGateBot:
                     v_ref_1m=v_ref_1m,
                     big_order_streak=b_streak,
                     is_nxt=(exchange_hint == "NXT"),
+                    opening_3m_mode=is_opening_3m,
                 ) if hasattr(self, 'strength_engine') else {'passed': True}
 
-                # 🛡️ [미체결 매수 주문 조기 취소 방어]: 체결 전 1분봉 데드크로스(60-240 / 60-120) 확정 시 미체결 매수 즉시 취소
-                if code in self.pending_buy_orders and isinstance(df_1m, pd.DataFrame) and len(df_1m) >= 20:
+                # 🛡️ [미체결 매수 주문 조기 취소 방어]: 체결 전 2분봉 데드크로스(5-60 / 60-240 / 60-120) 확정 시 미체결 매수 즉시 취소
+                df_2m_guard = df_2m if (isinstance(df_2m, pd.DataFrame) and len(df_2m) >= 20) else pd.DataFrame()
+                if code in self.pending_buy_orders and not df_2m_guard.empty:
                     try:
-                        df1m_pend = calculate_1m_tema_indicators(df_1m, current_price=tick_close)
-                        if not df1m_pend.empty:
-                            lp = df1m_pend.iloc[-1]
+                        df2m_pend = calculate_2m_tema_indicators(df_2m_guard, current_price=tick_close)
+                        if not df2m_pend.empty:
+                            lp = df2m_pend.iloc[-1]
+                            p_t5 = float(lp.get('tema5', np.nan))
                             p_t60 = float(lp.get('tema60', np.nan))
                             p_t120 = float(lp.get('tema120', np.nan))
                             p_t240 = float(lp.get('tema240', np.nan))
                             if not np.isnan(p_t60) and not np.isnan(p_t120) and p_t120 > 0:
-                                is_dc_now = (p_t60 < p_t240) if (not np.isnan(p_t240) and p_t240 > 0 and p_t120 >= p_t240) else (p_t60 < p_t120)
+                                if (
+                                    getattr(strat.position, 'entry_mode', '') == "2M_OPEN3M"
+                                    and not getattr(strat.position, 'tema60_120_armed', False)
+                                    and not np.isnan(p_t5)
+                                ):
+                                    is_dc_now = (p_t5 < p_t60)
+                                else:
+                                    is_dc_now = (p_t60 < p_t240) if (not np.isnan(p_t240) and p_t240 > 0 and p_t120 >= p_t240) else (p_t60 < p_t120)
                                 if is_dc_now:
                                     p_pend = self.pending_buy_orders.get(code, {})
                                     ord_no_b = str(p_pend.get('order_no', ''))
@@ -2669,7 +2819,7 @@ class SafeHoldingsThemeGateBot:
                                         self.api.cancel_order(ord_no_b, code, qty_b)
                                     self._rollback_strategy_state(strat, p_pend.get('order'), p_pend.get('prev_pos'), p_pend.get('prev_cash'))
                                     self.pending_buy_orders.pop(code, None)
-                                    logger.warning(f"🚫 [미체결 중 1분봉 DC 발생 ➔ 매수 취소] [{name}({code})] 주문번호:{ord_no_b}")
+                                    logger.warning(f"🚫 [미체결 중 2분봉 DC 발생 ➔ 매수 취소] [{name}({code})] 주문번호:{ord_no_b}")
                                     continue
                     except Exception:
                         pass
@@ -2690,6 +2840,7 @@ class SafeHoldingsThemeGateBot:
                         day3_m_line=day3_m_line,
                         current_price=tick_close,
                         df_120t=df_120t,
+                        df_2m=df_2m,
                         df_1m=df_1m,
                         df_3m=df_3m,
                         is_condition_pick=is_cond_pick,
@@ -2704,6 +2855,9 @@ class SafeHoldingsThemeGateBot:
                         is_replacement_mode=is_replacement_mode,
                         allow_new_buys=allow_new_buys,
                         strength_metrics=strength_metrics,
+                        is_opening_3m=is_opening_3m,
+                        fut_regime=fut_regime,
+                        overnight_regime=ov_regime,
                     )
                 else:
                     order = None
@@ -2825,11 +2979,23 @@ class SafeHoldingsThemeGateBot:
                     except Exception:
                         pass
 
-                df_liq_intraday = (
-                    df_120t
-                    if (isinstance(df_120t, pd.DataFrame) and not df_120t.empty)
-                    else (df_1m if (isinstance(df_1m, pd.DataFrame) and not df_1m.empty) else df_120t)
+                has_t120_today = (
+                    isinstance(df_120t, pd.DataFrame)
+                    and not df_120t.empty
+                    and not self._extract_today_rows(df_120t, today_str_cur).empty
                 )
+                if has_t120_today:
+                    df_liq_intraday = df_120t
+                elif isinstance(df_1m, pd.DataFrame) and not df_1m.empty and not self._extract_today_rows(df_1m, today_str_cur).empty:
+                    df_liq_intraday = df_1m
+                elif isinstance(df_2m, pd.DataFrame) and not df_2m.empty and not self._extract_today_rows(df_2m, today_str_cur).empty:
+                    df_liq_intraday = df_2m
+                else:
+                    df_liq_intraday = (
+                        df_120t
+                        if (isinstance(df_120t, pd.DataFrame) and not df_120t.empty)
+                        else (df_2m if (isinstance(df_2m, pd.DataFrame) and not df_2m.empty) else df_1m)
+                    )
                 liq_metrics = self._compute_liquidity_metrics(
                     tick_close, df_daily=df_daily, df_60m=df_60m, df_120t=df_liq_intraday
                 )
@@ -2844,21 +3010,24 @@ class SafeHoldingsThemeGateBot:
                     else f"거래: {liq_metrics['today_val_eok']:,.1f}억(전일 {liq_metrics['prev_day_val_eok']:,.1f}억)"
                 )
 
-                m1_str = "산출대기"
-                if isinstance(df_1m, pd.DataFrame) and not df_1m.empty and len(df_1m) >= 20 and 'close' in df_1m:
+                m2_str = "산출대기"
+                df_2m_view_src = df_2m if (isinstance(df_2m, pd.DataFrame) and len(df_2m) >= 20) else pd.DataFrame()
+                if not df_2m_view_src.empty and 'close' in df_2m_view_src:
                     try:
-                        df1m_view = calculate_1m_tema_indicators(df_1m, current_price=tick_close)
-                        if not df1m_view.empty:
-                            l1m = df1m_view.iloc[-1]
-                            t60_1m = float(l1m.get('tema60', np.nan))
-                            t120_1m = float(l1m.get('tema120', np.nan))
-                            t240_1m = float(l1m.get('tema240', np.nan))
-                            bs_60_120 = float(l1m.get('bars_since_tema60_120_gc', np.nan))
-                            if not np.isnan(t60_1m) and not np.isnan(t120_1m):
-                                gc_tag = f"60-120GC({int(bs_60_120)}봉)" if (t60_1m > t120_1m and not np.isnan(bs_60_120)) else ("60>120" if t60_1m > t120_1m else "60<=120")
-                                reg_tag = "120>=240(60-240DC)" if (not np.isnan(t240_1m) and t240_1m > 0 and t120_1m >= t240_1m) else "120<240(60-120DC)"
-                                t240_txt = f"{t240_1m:,.0f}" if not np.isnan(t240_1m) else "N/A"
-                                m1_str = f"{gc_tag}·{reg_tag} [60:{t60_1m:,.0f}/120:{t120_1m:,.0f}/240:{t240_txt}]"
+                        df2m_view = calculate_2m_tema_indicators(df_2m_view_src, current_price=tick_close)
+                        if not df2m_view.empty:
+                            l2m = df2m_view.iloc[-1]
+                            t5_2m = float(l2m.get('tema5', np.nan))
+                            t60_2m = float(l2m.get('tema60', np.nan))
+                            t120_2m = float(l2m.get('tema120', np.nan))
+                            t240_2m = float(l2m.get('tema240', np.nan))
+                            bs_60_120 = float(l2m.get('bars_since_tema60_120_gc', np.nan))
+                            if not np.isnan(t60_2m) and not np.isnan(t120_2m):
+                                gc_tag = f"60-120GC({int(bs_60_120)}봉)" if (t60_2m > t120_2m and not np.isnan(bs_60_120)) else ("60>120" if t60_2m > t120_2m else "60<=120")
+                                reg_tag = "120>=240(60-240DC)" if (not np.isnan(t240_2m) and t240_2m > 0 and t120_2m >= t240_2m) else "120<240(60-120DC)"
+                                t5_txt = f"{t5_2m:,.0f}" if not np.isnan(t5_2m) else "N/A"
+                                t240_txt = f"{t240_2m:,.0f}" if not np.isnan(t240_2m) else "N/A"
+                                m2_str = f"{gc_tag}·{reg_tag} [5:{t5_txt}/60:{t60_2m:,.0f}/120:{t120_2m:,.0f}/240:{t240_txt}]"
                     except Exception:
                         pass
 
@@ -2873,7 +3042,7 @@ class SafeHoldingsThemeGateBot:
 
                 logger.info(
                     f"📊 {source_badge}[{name}]{mkt_tag} 상태: {state_display}{bep_tag}{profit_tag} | 현재가: {tick_close:,.0f}({day_ret_pct:+.2f}%) | "
-                    f"1분: {m1_str} | 체결강도: {strength_str} | {liq_tag}"
+                    f"2분: {m2_str} | 체결강도: {strength_str} | {liq_tag}"
                 )
 
                 eff_qty = cur_qty if (self.is_real and not self.dry_run) else max(
@@ -2968,7 +3137,7 @@ class SafeHoldingsThemeGateBot:
                         if not is_liq_ok:
                             logger.info(
                                 f"   🚫 [유동성·체결량 미달 차단] [{name}({code})] {liq_reason} "
-                                f"➔ 120틱 이평 타점이 떠도 거래 미형성 종목 1/1 슬롯 점유 원천 차단"
+                                f"➔ 2분봉 TEMA 타점이 떠도 거래 미형성 종목 1/1 슬롯 점유 원천 차단"
                             )
                             self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                             continue
@@ -2976,6 +3145,8 @@ class SafeHoldingsThemeGateBot:
                         p_score, p_details = self.calculate_priority_score(
                             code, name, tick_close, last_60m, last_daily, df_60m, pre_day_close=pred1, df_daily=df_daily, df_120t=df_120t
                         )
+                        p_details['day_val_eok'] = max(float(p_details.get('day_val_eok', 0.0) or 0.0), float(liq_metrics.get('today_val_eok', 0.0) or 0.0))
+                        p_details['t120_today_bars'] = max(int(p_details.get('t120_today_bars', 0) or 0), int(liq_metrics.get('t120_today_bars', 0) or 0))
                         # 🏆 [1) 금일 지수 대비 초과강도(RS Alpha) 가산점 (+4~+10점) & 실시간 조건검색 중복 포착 가산점]
                         rs_alpha_bonus = 0.0
                         if day_alpha >= 3.5 and intraday_alpha >= 1.5:
@@ -3014,6 +3185,7 @@ class SafeHoldingsThemeGateBot:
                             'cond_overlap': cond_overlap,
                             'is_cond_pick': is_cond_pick,
                             'fut_regime': fut_regime,
+                            'overnight_regime': ov_regime,
                             'fut_label': fut_label,
                             'fut_badge': fut_badge,
                             'order': order,
@@ -3079,7 +3251,11 @@ class SafeHoldingsThemeGateBot:
                 w_fut_badge = winner.get('fut_badge', '🟢정상')
                 w_d = winner['details']
 
-                mode_tag = f"{w_fut_label} {w_fut_badge} 무규제 1분봉 TEMA 60-120 GC·RVP 체결강도"
+                w_entry_mode = str(getattr(w_strat.position, 'entry_mode', '') or '')
+                if w_entry_mode == "2M_OPEN3M":
+                    mode_tag = f"{w_fut_label} {w_fut_badge} 시가3분 야간선물({winner.get('overnight_regime', w_fut_label)})·2분봉 RVP"
+                else:
+                    mode_tag = f"{w_fut_label} {w_fut_badge} 무규제 2분봉 TEMA 60-120 GC·RVP 체결강도"
 
                 streak_tag = f", 🔥세력3천만+: {w_d.get('big_order_streak')}연타(+{w_d.get('score_big_streak', 0.0):.0f}점)" if w_d.get('big_order_streak', 0) > 0 else ""
                 logger.info(
@@ -3107,10 +3283,10 @@ class SafeHoldingsThemeGateBot:
                     self._rollback_strategy_state(other['strat'], other['order'], other['prev_pos'], other['prev_cash'])
 
     def start_loop(self, interval_sec: int = 5):
-        """실시간 반복 감시 시작 (무규제 1분봉 TEMA 60-120 GC + RVP 체결강도 매수 / 120>=240 ? 60-240 DC : 60-120 DC 매도 일원화)"""
+        """실시간 반복 감시 시작 (무규제 2분봉 TEMA 60-120 GC · 시가 3분 야간선물 대응 매수 / 수익 60-240·60-120 DC · 손실 5-60 DC 매도)"""
         logger.info(
             f"🔄 실시간 조건검색({self.condition_name}) 중복 4·3·2순 Top10 엄선 & "
-            f"무규제 1분봉 TEMA 60-120 GC(RVP 체결강도) 매수 / (120>=240 ? 60-240 DC : 60-120 DC) 반복 매매 감시를 시작합니다 (대기 {interval_sec}초, 보유중 2초)."
+            f"무규제 2분봉 TEMA 60-120 GC·시가 3분 야간선물 연동 매수 / 수익(120>=240 ? 60-240 DC : 60-120 DC)·손실(TEMA 5-60 DC) 반복 매매 감시를 시작합니다 (대기 {interval_sec}초, 보유중 2초)."
         )
         try:
             while True:
@@ -3123,7 +3299,7 @@ class SafeHoldingsThemeGateBot:
                 woke_early = self.condition_wakeup_event.wait(timeout=wait_sec)
                 if woke_early:
                     self.condition_wakeup_event.clear()
-                    logger.info("⚡ [실시간 후보/수급 갱신] Top10 후보 등록 및 1분봉 TEMA 60-120 GC · RVP 체결강도 타점 점검!")
+                    logger.info("⚡ [실시간 후보/수급 갱신] Top10 후보 등록 및 2분봉 TEMA 60-120 GC · 시가 3분 야간선물 타점 점검!")
         except KeyboardInterrupt:
             logger.info("🛑 사용자에 의해 감시 루프가 정상 종료되었습니다.")
 

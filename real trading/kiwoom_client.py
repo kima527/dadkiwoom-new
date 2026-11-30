@@ -80,6 +80,8 @@ class KiwoomRealClient:
         self._tick_cache = {}
         self._minute_cache_lock = threading.Lock()
         self._minute_cache = {}
+        self._last_holdings_ok = False
+        self._last_filled_orders_ok = False
 
         # 💡 [Patch] kiwoom_rest_api 라이브러리가 acnt_no를 누락하는 문제를 해결하기 위해
         # 계좌 관련 및 주문 API의 _execute_request에 config.KIWOOM_ACCOUNT_NUM을 강제 주입
@@ -374,48 +376,60 @@ class KiwoomRealClient:
 
     def get_holdings(self) -> list:
         """
-        실전 계좌의 보유 주식 현황을 조회합니다.
+        실전 계좌의 보유 주식 현황을 조회합니다. (일시적 502/통신 장애 시 1회 재시도 후 실패 시 None 반환)
         """
         logger.debug(f"Fetching real account holdings...")
-        try:
-            result = self.account_api.account_evaluation_balance_detail_request_kt00018(
-                query_type="1",
-                domestic_exchange_type="KRX"
-            )
-            if not result or result.get("return_code", 0) != 0:
-                err_msg = result.get("return_msg", "Unknown API Error") if result else "No Response"
-                logger.error(f"Error in get_holdings API: {err_msg}")
+        self._last_holdings_ok = False
+        for attempt in range(2):
+            try:
+                result = self.account_api.account_evaluation_balance_detail_request_kt00018(
+                    query_type="1",
+                    domestic_exchange_type="KRX"
+                )
+                if not result or result.get("return_code", 0) != 0:
+                    err_msg = result.get("return_msg", "Unknown API Error") if result else "No Response"
+                    if attempt == 0:
+                        logger.warning(f"Retry get_holdings after transient API error: {err_msg}")
+                        time.sleep(0.4)
+                        continue
+                    logger.error(f"Error in get_holdings API: {err_msg}")
+                    return None
+
+                positions_raw = result.get("acnt_evlt_remn_indv_tot") or []
+                holdings = []
+
+                for item in positions_raw:
+                    raw_code = str(item.get("stk_cd", "") or "").strip()
+                    code = self._sanitize_code(raw_code) if raw_code else ""
+                    name = str(item.get("stk_nm", "") or "").strip()
+
+                    try:
+                        qty = int(item.get("rmnd_qty", 0))
+                        buy_price = float(item.get("pur_pric", 0.0))
+                        cur_price = float(item.get("cur_prc", 0.0))
+                    except (ValueError, TypeError):
+                        qty = 0
+                        buy_price = 0.0
+                        cur_price = 0.0
+
+                    if qty > 0 and code:
+                        holdings.append({
+                            "code": code,
+                            "name": name,
+                            "quantity": qty,
+                            "buy_price": buy_price,
+                            "current_price": cur_price
+                        })
+                self._last_holdings_ok = True
+                return holdings
+            except Exception as e:
+                if attempt == 0:
+                    logger.warning(f"Retry get_holdings after transient exception: {e}")
+                    time.sleep(0.4)
+                    continue
+                logger.error(f"Error fetching holdings: {e}")
                 return None
-                
-            positions_raw = result.get("acnt_evlt_remn_indv_tot", [])
-            holdings = []
-            
-            for item in positions_raw:
-                raw_code = item.get("stk_cd", "").strip()
-                code = raw_code[1:] if raw_code.startswith("A") else raw_code
-                name = item.get("stk_nm", "").strip()
-                
-                try:
-                    qty = int(item.get("rmnd_qty", 0))
-                    buy_price = float(item.get("pur_pric", 0.0))
-                    cur_price = float(item.get("cur_prc", 0.0))
-                except (ValueError, TypeError):
-                    qty = 0
-                    buy_price = 0.0
-                    cur_price = 0.0
-                    
-                if qty > 0 and code:
-                    holdings.append({
-                        "code": code,
-                        "name": name,
-                        "quantity": qty,
-                        "buy_price": buy_price,
-                        "current_price": cur_price
-                    })
-            return holdings
-        except Exception as e:
-            logger.error(f"Error fetching holdings: {e}")
-            return []
+        return None
 
     def get_cash_balance(self) -> float:
         """
@@ -470,30 +484,37 @@ class KiwoomRealClient:
         """
         실전 계좌의 당일 전체 체결 내역을 조회합니다.
         """
+        self._last_filled_orders_ok = False
         try:
             result = self.account_api.filled_orders_request_ka10076(
                 qry_tp="0",
                 sell_tp="0",
                 stex_tp="0"
             )
-            if not result:
+            if not result or result.get("return_code", 0) != 0:
                 return []
-                
-            raw_orders = result.get("flled_ord_qry", [])
+
+            raw_orders = result.get("flled_ord_qry")
+            if raw_orders is None:
+                raw_orders = result.get("cntr") or result.get("ccld_qry") or []
             orders = []
             for item in raw_orders:
-                stk_nm = item.get("stk_nm", "").strip()
-                if not stk_nm:
+                stk_nm = str(item.get("stk_nm", "") or "").strip()
+                raw_cd = str(item.get("stk_cd", "") or "").strip()
+                if not stk_nm and not raw_cd:
                     continue
+                qty_raw = item.get("flled_qty") or item.get("cntr_qty") or item.get("ccld_qty") or 0
+                px_raw = item.get("flled_uv") or item.get("cntr_uv") or item.get("cntr_pric") or item.get("ccld_pric") or 0
                 orders.append({
-                    "order_no": item.get("ord_no", ""),
-                    "code": item.get("stk_cd", "").replace("A", ""),
+                    "order_no": str(item.get("ord_no", "") or "").strip(),
+                    "code": self._sanitize_code(raw_cd) if raw_cd else "",
                     "name": stk_nm,
-                    "side": item.get("sell_buy_tp_nm", ""), # 매수/매도
-                    "filled_qty": int(item.get("flled_qty", 0) or 0),
-                    "filled_price": float(item.get("flled_uv", 0) or 0),
-                    "order_time": item.get("ord_tm", "")
+                    "side": str(item.get("sell_buy_tp_nm") or item.get("io_tp_nm") or "").strip(), # 매수/매도
+                    "filled_qty": int(float(str(qty_raw).replace(",", "").lstrip("+-") or 0)),
+                    "filled_price": float(str(px_raw).replace(",", "").lstrip("+-") or 0),
+                    "order_time": str(item.get("ord_tm") or item.get("cntr_tm") or "").strip()
                 })
+            self._last_filled_orders_ok = True
             return orders
         except Exception as e:
             logger.error(f"Error fetching today filled orders: {e}")
@@ -658,16 +679,42 @@ class KiwoomRealClient:
             logger.error(f"Error placing sell order: {e}")
             return None
 
-    def get_1min_candles(self, stock_code: str, last_n_days: int = 3, limit: Optional[int] = 1500) -> list:
-        """주식 종목의 1분봉 차트 데이터를 조회합니다. (TEMA/SMA 연속조회 및 1페이지 캐시 병합 지원)"""
+    def get_1min_candles(self, stock_code: str, last_n_days: int = 5, limit: Optional[int] = 2400) -> list:
+        """주식 종목의 1분봉 차트 데이터를 조회합니다. (TEMA/SMA 및 2분봉 리샘플링 수렴용 연속조회 지원)"""
         return self._fetch_minute_candles(stock_code, tic_scope="1", last_n_days=last_n_days, limit=limit)
 
-    def get_2min_candles(self, stock_code: str, last_n_days: int = 2) -> list:
-        """주식 종목의 2분봉 차트 데이터를 조회합니다."""
-        candles = self._fetch_minute_candles(stock_code, tic_scope="2", last_n_days=last_n_days)
-        if not candles:
-            # 2분봉 API 미지원 시 1분봉 fallback
-            candles = self.get_1min_candles(stock_code, last_n_days=last_n_days)
+    def get_2min_candles(self, stock_code: str, last_n_days: int = 7, limit: Optional[int] = 1500) -> list:
+        """주식 종목의 2분봉 차트 데이터를 조회합니다. (ka10080 tic_scope='2' 미지원 시 1분봉 오인 반환 방지)"""
+        if getattr(self, "_tic2_supported", None) is False:
+            return []
+        candles = self._fetch_minute_candles(stock_code, tic_scope="2", last_n_days=last_n_days, limit=limit)
+        if not candles or len(candles) < 3:
+            self._tic2_supported = False
+            return []
+        # 실제로 2분 간격(90초 이상)인지 검증해 1분봉과 혼입되는 현상을 원천 차단
+        try:
+            def _parse_ts(raw_t: str) -> Optional[datetime]:
+                s = str(raw_t or "").strip()
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y%m%d%H%M%S", "%Y-%m-%d %H:%M"):
+                    try:
+                        return datetime.strptime(s, fmt)
+                    except ValueError:
+                        continue
+                return None
+
+            dts = [dt for c in candles[-10:] if (dt := _parse_ts(c.get("time", ""))) is not None]
+            deltas = sorted(
+                (dts[i] - dts[i - 1]).total_seconds()
+                for i in range(1, len(dts))
+                if (dts[i] - dts[i - 1]).total_seconds() > 0
+            )
+            if not deltas or deltas[len(deltas) // 2] < 90.0:
+                self._tic2_supported = False
+                return []
+        except Exception:
+            self._tic2_supported = False
+            return []
+        self._tic2_supported = True
         return candles
 
     def get_3min_candles(self, stock_code: str, last_n_days: int = 30, limit: Optional[int] = 2400) -> list:

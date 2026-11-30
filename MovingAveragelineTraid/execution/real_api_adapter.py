@@ -39,6 +39,8 @@ class RealAPIAdapter:
         logger.info(" ⚠️ [실전 연동 완료] 진짜 계좌로 매매가 전송됩니다 ⚠️")
         logger.info("==================================================")
         self.real_client = KiwoomRealClient()
+        self.last_holdings_fetch_ok: bool = False
+        self.last_filled_orders_fetch_ok: bool = False
         connected = False
         for attempt in range(1, 5):
             if self.real_client.test_connection():
@@ -72,44 +74,61 @@ class RealAPIAdapter:
             logger.error(f"예수금 조회 에러: {e}")
             return 0.0
 
-    def get_1m_candles(self, stock_code: str) -> pd.DataFrame:
-        """실전 1분봉 데이터를 가져와서 trading_bot이 쓰는 Pandas DataFrame으로 변환 (연속조회·캐시 정합)"""
+    def get_1m_candles(self, stock_code: str, last_n_days: int = 7, limit: int = 2400) -> pd.DataFrame:
+        """실전 1분봉 데이터를 가져와서 Pandas DataFrame으로 변환 (2분봉 합성 및 TEMA 240 수렴용 최대 2400봉)"""
         try:
             raw_candles = []
             if hasattr(self.real_client, 'get_1min_candles'):
                 try:
-                    raw_candles = self.real_client.get_1min_candles(stock_code, last_n_days=5, limit=1500)
+                    raw_candles = self.real_client.get_1min_candles(stock_code, last_n_days=last_n_days, limit=limit)
                 except TypeError:
-                    raw_candles = self.real_client.get_1min_candles(stock_code, last_n_days=3)
+                    raw_candles = self.real_client.get_1min_candles(stock_code, last_n_days=min(5, last_n_days))
             elif hasattr(self.real_client, '_fetch_minute_candles'):
-                raw_candles = self.real_client._fetch_minute_candles(stock_code, tic_scope="1", last_n_days=5, limit=1500)
+                raw_candles = self.real_client._fetch_minute_candles(stock_code, tic_scope="1", last_n_days=last_n_days, limit=limit)
             return self._convert_raw_candles_to_df(raw_candles, stock_code, "1분봉")
         except Exception as e:
             logger.error(f"1분봉 변환 에러 ({stock_code}): {e}")
             return pd.DataFrame()
 
-    def get_2m_candles(self, stock_code: str) -> pd.DataFrame:
-        """실전 2분봉 데이터를 가져와서 trading_bot이 쓰는 Pandas DataFrame으로 변환"""
-        try:
-            raw_candles = []
-            if hasattr(self.real_client, 'get_2min_candles'):
-                raw_candles = self.real_client.get_2min_candles(stock_code, last_n_days=4)
-            elif hasattr(self.real_client, '_fetch_minute_candles'):
-                raw_candles = self.real_client._fetch_minute_candles(stock_code, tic_scope="2", last_n_days=4)
+    @staticmethod
+    def resample_1m_to_2m(df_1m: Optional[pd.DataFrame]) -> pd.DataFrame:
+        """1분봉 DataFrame을 정확한 짝수분 경계(08:00, 09:00, 15:40 기준) 2분봉 OHLCV로 합성"""
+        if df_1m is None or df_1m.empty:
+            return pd.DataFrame()
+        src = df_1m.copy()
+        if not isinstance(src.index, pd.DatetimeIndex):
+            t_col = 'time' if 'time' in src.columns else ('datetime' if 'datetime' in src.columns else None)
+            if t_col is None:
+                return pd.DataFrame()
+            src[t_col] = pd.to_datetime(src[t_col], errors='coerce')
+            src = src.dropna(subset=[t_col]).set_index(t_col)
+        src = src.sort_index()
+        agg_spec = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}
+        if 'volume' in src.columns:
+            agg_spec['volume'] = 'sum'
+        return src.resample('2min').agg(agg_spec).dropna(subset=['close'])
 
-            df = self._convert_raw_candles_to_df(raw_candles, stock_code, "2분봉") if raw_candles else pd.DataFrame()
-            
-            # 2분봉 직접 조회가 부족할 경우 1분봉 데이터를 2분봉으로 리샘플링하여 합성
+    def get_2m_candles(self, stock_code: str, df_1m_preloaded: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        """실전 2분봉 데이터를 반환합니다. (2분봉 직접 지원 불가·부족 시 1분봉 2400봉 ➔ 1200개 2분봉 정확 합성)"""
+        try:
+            df = pd.DataFrame()
+            if getattr(self.real_client, "_tic2_supported", None) is not False:
+                raw_candles = []
+                if hasattr(self.real_client, 'get_2min_candles'):
+                    try:
+                        raw_candles = self.real_client.get_2min_candles(stock_code, last_n_days=7, limit=1500)
+                    except TypeError:
+                        raw_candles = self.real_client.get_2min_candles(stock_code, last_n_days=4)
+                df_raw2 = self._convert_raw_candles_to_df(raw_candles, stock_code, "2분봉") if raw_candles else pd.DataFrame()
+                if not df_raw2.empty and len(df_raw2) >= 20 and isinstance(df_raw2.index, pd.DatetimeIndex):
+                    diffs = df_raw2.index.to_series().diff().dt.total_seconds().dropna()
+                    if not diffs.empty and float(diffs.median()) >= 100.0:
+                        df = df_raw2
+
             if df.empty or len(df) < 20:
-                df_1m = self.get_1m_candles(stock_code)
-                if not df_1m.empty and len(df_1m) >= 2:
-                    df = df_1m.resample('2min').agg({
-                        'open': 'first',
-                        'high': 'max',
-                        'low': 'min',
-                        'close': 'last',
-                        'volume': 'sum'
-                    }).dropna()
+                df_1m = df_1m_preloaded if (isinstance(df_1m_preloaded, pd.DataFrame) and not df_1m_preloaded.empty) else self.get_1m_candles(stock_code)
+                if isinstance(df_1m, pd.DataFrame) and not df_1m.empty:
+                    df = self.resample_1m_to_2m(df_1m)
             return df
         except Exception as e:
             logger.error(f"2분봉 변환 에러 ({stock_code}): {e}")
@@ -432,12 +451,18 @@ class RealAPIAdapter:
         return self.extract_order_no(result)
 
     def get_account_holdings(self) -> dict:
-        """실전 계좌 잔고 리스트를 봇이 원하는 dict 형태로 변환"""
+        """실전 계좌 잔고 리스트를 봇이 원하는 dict 형태로 변환 (API 실패 시 last_holdings_fetch_ok=False 유지)"""
         holdings_dict = {}
+        self.last_holdings_fetch_ok = False
         try:
             holdings = self.real_client.get_holdings()
-            for h in (holdings or []):
-                code = h.get('code', '').lstrip('A')
+            client_ok = getattr(self.real_client, "_last_holdings_ok", True)
+            if holdings is None or not client_ok:
+                logger.error("잔고 조회 실패 (API 오류/502 등) — 빈 잔고(0주) 오인 방지를 위해 실패 상태 유지")
+                return {}
+            for h in holdings:
+                raw_c = str(h.get('code', '') or '').replace('_AL', '').replace('_NX', '').lstrip('A').strip()
+                code = raw_c.zfill(6) if raw_c.isdigit() and len(raw_c) < 6 else raw_c
                 if code:
                     holdings_dict[code] = {
                         'name': str(h.get('name', '')).strip(),
@@ -446,9 +471,24 @@ class RealAPIAdapter:
                         'current_price': float(h.get('current_price', 0)),
                         'return_rate': float(h.get('return_rate', 0.0))
                     }
+            self.last_holdings_fetch_ok = True
         except Exception as e:
             logger.error(f"잔고 조회 에러: {e}")
         return holdings_dict
+
+    def get_today_filled_orders(self) -> list:
+        """실전 계좌의 당일 전체 체결 내역 조회"""
+        self.last_filled_orders_fetch_ok = False
+        try:
+            if hasattr(self.real_client, "get_today_filled_orders"):
+                orders = self.real_client.get_today_filled_orders()
+                client_ok = getattr(self.real_client, "_last_filled_orders_ok", orders is not None)
+                if orders is not None and client_ok:
+                    self.last_filled_orders_fetch_ok = True
+                    return orders
+        except Exception as e:
+            logger.error(f"당일 체결 내역 조회 에러: {e}")
+        return []
 
     def get_unexecuted_orders(self) -> list:
         """실전 미체결 주문 목록 조회"""

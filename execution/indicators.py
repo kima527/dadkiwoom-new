@@ -367,6 +367,7 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
 
 
 calculate_1m_tema_indicators = calculate_120t_tema_indicators
+calculate_2m_tema_indicators = calculate_120t_tema_indicators
 calculate_3m_tema_indicators = calculate_120t_tema_indicators
 calculate_10m_tema_indicators = calculate_120t_tema_indicators
 
@@ -719,6 +720,316 @@ def calculate_daily_seryek_gijun_lines(
         "prev5_tv_eok": prev5_tv_m / 100.0,
         "tv_ratio_pct": tv_ratio_pct,
         "today_tv_is_live": has_today_bar,
+    }
+
+
+def evaluate_daily_gate_high_supply_setup(
+    df_daily: Optional[pd.DataFrame],
+    current_price: Optional[float] = None,
+    gate_dist_min_pct: float = -5.0,
+    gate_dist_max_pct: float = 5.0,
+    min_supply_eok: float = 20.0,
+    body_tail_ratio: float = 1.2,
+    prev2_surge_mult: float = 3.0,
+) -> dict:
+    """
+    일봉 급등관문고가선(TEMA 5-20 CrossUp 시점 고가) -5%~+5% 구간 + 당일 일봉 수급폭발 양봉 판별:
+      - 수급 = (H + L + O + C) / 4 * V / 100_000_000 (억원)
+      - 수급 >= 20
+      - O < C
+      - (C - O) > (H - C) * 1.2
+      - 수급 >= (수급(1) + 수급(2)) / 2 * 3
+      - 급등관문고가선 대비 현재가(종가) 이격 -5.0% ~ +5.0%
+    """
+    empty = {
+        "passed": False,
+        "reason": "일봉데이터부족",
+        "bar_date": "",
+        "open": 0.0,
+        "high": 0.0,
+        "low": 0.0,
+        "close": 0.0,
+        "day_ret_pct": 0.0,
+        "volume": 0.0,
+        "supply_eok": 0.0,
+        "supply_prev1_eok": 0.0,
+        "supply_prev2_eok": 0.0,
+        "prev2_supply_avg_eok": 0.0,
+        "supply_surge_mult": 0.0,
+        "gate_high": 0.0,
+        "dist_gate_high_pct": 999.0,
+        "gate_cross_date": "",
+        "is_today_cross": False,
+        "body_to_tail": 0.0,
+    }
+    if df_daily is None or len(df_daily) < 25:
+        return empty
+
+    df = df_daily.copy()
+    df.columns = [str(col).lower() for col in df.columns]
+    for req_col in ("open", "high", "low", "close", "volume"):
+        if req_col not in df.columns:
+            empty["reason"] = f"필수컬럼누락:{req_col}"
+            return empty
+
+    if "date" in df.columns:
+        df["date"] = df["date"].astype(str).str.replace("-", "", regex=False).str.replace("/", "", regex=False).str.strip().str[:8]
+        df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    else:
+        df = df.reset_index(drop=True)
+
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close", "volume"]).reset_index(drop=True)
+    df = df[(df["close"] > 0) & (df["open"] > 0)].reset_index(drop=True)
+    if len(df) < 25:
+        return empty
+
+    if current_price is not None and float(current_price) > 0:
+        cp = float(current_price)
+        last_i = len(df) - 1
+        df.at[last_i, "close"] = cp
+        if cp > float(df.at[last_i, "high"]):
+            df.at[last_i, "high"] = cp
+        if cp < float(df.at[last_i, "low"]):
+            df.at[last_i, "low"] = cp
+
+    df = calculate_theme_gate_high(df, p1=5, p2=20)
+    if "date" in df.columns:
+        cross_dates = np.where(df["gate_cross_up"].fillna(False), df["date"], np.nan)
+        gate_cross_date_s = pd.Series(cross_dates, index=df.index).ffill()
+        cross_date_val = str(gate_cross_date_s.iloc[-1]) if pd.notna(gate_cross_date_s.iloc[-1]) else ""
+        bar_date_val = str(df["date"].iloc[-1])
+    else:
+        cross_date_val = ""
+        bar_date_val = ""
+
+    supply = ((df["high"] + df["low"] + df["open"] + df["close"]) / 4.0) * df["volume"] / 100_000_000.0
+    o = float(df["open"].iloc[-1])
+    h = float(df["high"].iloc[-1])
+    l = float(df["low"].iloc[-1])
+    c = float(df["close"].iloc[-1])
+    v = float(df["volume"].iloc[-1])
+    prev_c = float(df["close"].iloc[-2]) if len(df) >= 2 else o
+    day_ret_pct = ((c - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
+
+    s0 = float(supply.iloc[-1]) if pd.notna(supply.iloc[-1]) else 0.0
+    s1 = float(supply.iloc[-2]) if len(supply) >= 2 and pd.notna(supply.iloc[-2]) else 0.0
+    s2 = float(supply.iloc[-3]) if len(supply) >= 3 and pd.notna(supply.iloc[-3]) else 0.0
+    avg_prev2 = (s1 + s2) / 2.0
+    surge_mult = (s0 / avg_prev2) if avg_prev2 > 0 else 0.0
+
+    gate_high_raw = df["theme_gate_high"].iloc[-1]
+    gate_high = float(gate_high_raw) if pd.notna(gate_high_raw) else 0.0
+    dist_gate = ((c - gate_high) / gate_high * 100.0) if gate_high > 0 else 999.0
+    is_today_cross = bool(df["gate_cross_up"].iloc[-1])
+
+    body = c - o
+    upper_tail = max(0.0, h - c)
+    body_to_tail = (body / upper_tail) if upper_tail > 0 else (99.0 if body > 0 else 0.0)
+
+    cond_gate = bool(gate_high > 0 and (float(gate_dist_min_pct) <= dist_gate <= float(gate_dist_max_pct)))
+    cond_supply = bool(s0 >= float(min_supply_eok))
+    cond_bull = bool(o < c)
+    cond_body = bool(cond_bull and (body > upper_tail * float(body_tail_ratio)))
+    cond_surge = bool(avg_prev2 > 0 and (s0 >= avg_prev2 * float(prev2_surge_mult)))
+
+    passed = bool(cond_gate and cond_supply and cond_bull and cond_body and cond_surge)
+    fails = []
+    if not cond_gate:
+        fails.append("관문고가선없음" if gate_high <= 0 else f"고가선이격({dist_gate:+.2f}%)")
+    if not cond_supply:
+        fails.append(f"수급부족({s0:.1f}억)")
+    if not cond_bull:
+        fails.append("음봉/도지")
+    elif not cond_body:
+        fails.append(f"몸통비율({body_to_tail:.2f}x<={body_tail_ratio}x)")
+    if not cond_surge:
+        fails.append(f"2일수급폭증미달({surge_mult:.2f}x<{prev2_surge_mult}x)")
+
+    return {
+        "passed": passed,
+        "reason": "통과" if passed else ", ".join(fails),
+        "bar_date": bar_date_val,
+        "open": o,
+        "high": h,
+        "low": l,
+        "close": c,
+        "day_ret_pct": round(day_ret_pct, 2),
+        "volume": v,
+        "supply_eok": round(s0, 2),
+        "supply_prev1_eok": round(s1, 2),
+        "supply_prev2_eok": round(s2, 2),
+        "prev2_supply_avg_eok": round(avg_prev2, 2),
+        "supply_surge_mult": round(surge_mult, 2),
+        "gate_high": round(gate_high, 2),
+        "dist_gate_high_pct": round(dist_gate, 2),
+        "gate_cross_date": cross_date_val,
+        "is_today_cross": is_today_cross,
+        "body_to_tail": round(body_to_tail, 2),
+    }
+
+
+def evaluate_daily_gate_to_gijun_setup(
+    df_daily: Optional[pd.DataFrame],
+    current_price: Optional[float] = None,
+    min_vol_ratio_pct: float = 150.0,
+    min_supply_eok: float = 20.0,
+    body_tail_ratio: float = 1.2,
+    require_bull: bool = True,
+) -> dict:
+    """
+    일봉 기준 [급등관문고가선 돌파(종가 > 관문고가선) ~ 기준선 돌파전(종가 < 기준선)] +
+    직전 5일 평균 거래량 대비 150% 이상 종목 판별
+    """
+    empty = {
+        "passed": False,
+        "passed_no_body": False,
+        "reason": "일봉데이터부족",
+        "bar_date": "",
+        "open": 0.0,
+        "high": 0.0,
+        "low": 0.0,
+        "close": 0.0,
+        "day_ret_pct": 0.0,
+        "volume": 0.0,
+        "prev5_vol_avg": 0.0,
+        "vol_ratio_5d_pct": 0.0,
+        "supply_eok": 0.0,
+        "gate_high": 0.0,
+        "prev_gate_high": 0.0,
+        "dist_gate_high_pct": 999.0,
+        "gate_cross_date": "",
+        "is_today_cross": False,
+        "broke_gate_today": False,
+        "gijun": 0.0,
+        "dist_gijun_pct": 999.0,
+        "body_to_tail": 0.0,
+    }
+    if df_daily is None or len(df_daily) < 25:
+        return empty
+
+    df = df_daily.copy()
+    df.columns = [str(col).lower() for col in df.columns]
+    for req_col in ("open", "high", "low", "close", "volume"):
+        if req_col not in df.columns:
+            empty["reason"] = f"필수컬럼누락:{req_col}"
+            return empty
+
+    if "date" in df.columns:
+        df["date"] = df["date"].astype(str).str.replace("-", "", regex=False).str.replace("/", "", regex=False).str.strip().str[:8]
+        df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    else:
+        df = df.reset_index(drop=True)
+
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close", "volume"]).reset_index(drop=True)
+    df = df[(df["close"] > 0) & (df["open"] > 0)].reset_index(drop=True)
+    if len(df) < 25:
+        return empty
+
+    if current_price is not None and float(current_price) > 0:
+        cp = float(current_price)
+        last_i = len(df) - 1
+        df.at[last_i, "close"] = cp
+        if cp > float(df.at[last_i, "high"]):
+            df.at[last_i, "high"] = cp
+        if cp < float(df.at[last_i, "low"]):
+            df.at[last_i, "low"] = cp
+
+    df = calculate_theme_gate_high(df, p1=5, p2=20)
+    df = calculate_theme_gijun_line(df, p_fast=5, p_mid=20, p_slow=60)
+
+    if "date" in df.columns:
+        cross_dates = np.where(df["gate_cross_up"].fillna(False), df["date"], np.nan)
+        gate_cross_date_s = pd.Series(cross_dates, index=df.index).ffill()
+        cross_date_val = str(gate_cross_date_s.iloc[-1]) if pd.notna(gate_cross_date_s.iloc[-1]) else ""
+        bar_date_val = str(df["date"].iloc[-1])
+    else:
+        cross_date_val = ""
+        bar_date_val = ""
+
+    o = float(df["open"].iloc[-1])
+    h = float(df["high"].iloc[-1])
+    l = float(df["low"].iloc[-1])
+    c = float(df["close"].iloc[-1])
+    v = float(df["volume"].iloc[-1])
+    prev_c = float(df["close"].iloc[-2]) if len(df) >= 2 else o
+    day_ret_pct = ((c - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
+
+    supply_eok = ((h + l + o + c) / 4.0) * v / 100_000_000.0
+    prev_vols = df["volume"].iloc[-6:-1]
+    prev5_vol_avg = float(prev_vols.mean()) if len(prev_vols) >= 1 else 0.0
+    vol_ratio_5d_pct = (v / prev5_vol_avg * 100.0) if prev5_vol_avg > 0 else 0.0
+
+    gate_high_raw = df["theme_gate_high"].iloc[-1]
+    prev_gate_raw = df["theme_gate_high"].iloc[-2] if len(df) >= 2 else np.nan
+    gate_high = float(gate_high_raw) if pd.notna(gate_high_raw) else 0.0
+    prev_gate_high = float(prev_gate_raw) if pd.notna(prev_gate_raw) else 0.0
+    gijun_raw = df["theme_gijun"].iloc[-1]
+    gijun = float(gijun_raw) if pd.notna(gijun_raw) else 0.0
+
+    dist_gate = ((c - gate_high) / gate_high * 100.0) if gate_high > 0 else 999.0
+    dist_gijun = ((c - gijun) / gijun * 100.0) if gijun > 0 else 999.0
+    is_today_cross = bool(df["gate_cross_up"].iloc[-1])
+    broke_gate_today = bool(gate_high > 0 and prev_gate_high > 0 and prev_c <= prev_gate_high and c > gate_high)
+
+    body = c - o
+    upper_tail = max(0.0, h - c)
+    body_to_tail = (body / upper_tail) if upper_tail > 0 else (99.0 if body > 0 else 0.0)
+
+    cond_gate = bool(gate_high > 0 and c > gate_high)
+    cond_gijun = bool(gijun > 0 and c < gijun)
+    cond_vol = bool(prev5_vol_avg > 0 and vol_ratio_5d_pct >= float(min_vol_ratio_pct))
+    cond_supply = bool(supply_eok >= float(min_supply_eok))
+    cond_bull = bool((not require_bull) or (o < c))
+    cond_body = bool(body_tail_ratio <= 0 or (o < c and body > upper_tail * float(body_tail_ratio)))
+
+    passed_no_body = bool(cond_gate and cond_gijun and cond_vol and cond_supply and cond_bull)
+    passed = bool(passed_no_body and cond_body)
+
+    fails = []
+    if gate_high <= 0:
+        fails.append("관문고가선없음")
+    elif not cond_gate:
+        fails.append(f"고가선미돌파({dist_gate:+.2f}%)")
+    if gijun <= 0:
+        fails.append("기준선없음")
+    elif not cond_gijun:
+        fails.append(f"기준선이미돌파({dist_gijun:+.2f}%)")
+    if not cond_vol:
+        fails.append(f"5일거래량비부족({vol_ratio_5d_pct:.0f}%<{min_vol_ratio_pct:.0f}%)")
+    if not cond_supply:
+        fails.append(f"수급부족({supply_eok:.1f}억)")
+    if not cond_bull:
+        fails.append("음봉/도지")
+    elif not cond_body:
+        fails.append(f"몸통비율({body_to_tail:.2f}x<={body_tail_ratio}x)")
+
+    return {
+        "passed": passed,
+        "passed_no_body": passed_no_body,
+        "reason": "통과" if passed else ", ".join(fails),
+        "bar_date": bar_date_val,
+        "open": o,
+        "high": h,
+        "low": l,
+        "close": c,
+        "day_ret_pct": round(day_ret_pct, 2),
+        "volume": v,
+        "prev5_vol_avg": round(prev5_vol_avg, 1),
+        "vol_ratio_5d_pct": round(vol_ratio_5d_pct, 1),
+        "supply_eok": round(supply_eok, 2),
+        "gate_high": round(gate_high, 2),
+        "prev_gate_high": round(prev_gate_high, 2),
+        "dist_gate_high_pct": round(dist_gate, 2),
+        "gate_cross_date": cross_date_val,
+        "is_today_cross": is_today_cross,
+        "broke_gate_today": broke_gate_today,
+        "gijun": round(gijun, 2),
+        "dist_gijun_pct": round(dist_gijun, 2),
+        "body_to_tail": round(body_to_tail, 2),
     }
 
 
