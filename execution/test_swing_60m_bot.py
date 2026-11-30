@@ -165,7 +165,22 @@ def test_60m_tema_gc_and_live_injection():
     sig = evaluate_60m_signals(df, current_price=9050.0, now_dt=next_hour)
     assert sig["valid"] and sig["is_gc_bull"] and sig["is_entry_gc_ready"], f"Expected fresh 60m GC: {sig}"
     sig_chased = evaluate_60m_signals(df, current_price=9250.0, now_dt=next_hour)
-    assert sig_chased["is_gc_bull"] and not sig_chased["is_entry_gc_ready"], "Over-chased +3.7% GC must be blocked"
+    assert sig_chased["is_gc_bull"] and not sig_chased["is_entry_gc_ready"], "Over-chased +3% GC must be blocked"
+
+    # 프리마켓/장초반에서 직전봉(8,920) 대비 +3.3%(9,215) 부근에서야 비로소 TEMA5>TEMA20 교차하는 깊은 역배열 반등 재현:
+    # P_cross 기준 과추격 판정으로 교차 직후(+0.5% past cross)는 정상 진입, 교차점 대비 +3.5% 급등 스파이크는 차단!
+    closes_deep = [10000.0] * 30 + [9900, 9750, 9550, 9320, 9080, 8860, 8700, 8620, 8640, 8680]
+    df_deep = _make_60m_df(closes_deep, start_dt=base_time)
+    next_deep = df_deep.index[-1].to_pydatetime() + timedelta(hours=1, minutes=5)
+    # 8,680 -> ~9,020(+3.9%) 근처에서 교차 발생: 9,060은 교차 직후라 진입 허용되어야 함
+    sig_deep_ok = evaluate_60m_signals(df_deep, current_price=9060.0, now_dt=next_deep)
+    assert sig_deep_ok["is_gc_bull"] and sig_deep_ok["gc_bars_ago"] == 0 and sig_deep_ok["is_entry_gc_ready"], (
+        f"Premarket crossover at +3.9% over prior close (but <+1% past exact P_cross) must NOT be branded GC지남: {sig_deep_ok}"
+    )
+    sig_deep_spike = evaluate_60m_signals(df_deep, current_price=9450.0, now_dt=next_deep)
+    assert sig_deep_spike["is_gc_bull"] and not sig_deep_spike["is_entry_gc_ready"], (
+        f"Over-chased +4%+ above exact P_cross must still be blocked: {sig_deep_spike}"
+    )
     print("PASS test_60m_tema_gc_and_live_injection")
 
 
