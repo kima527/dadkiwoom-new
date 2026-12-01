@@ -13,11 +13,14 @@ swing_60m_bot.py 가 target_date 도래 시(또는 --watchlist 지정 시) 무�
 """
 
 import os
+import re
 import sys
 import csv
+import glob
 import json
 import time
 import logging
+import configparser
 import importlib.util
 from datetime import datetime, timedelta, time as dtime
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,6 +44,7 @@ if os.path.exists(_real_cfg_path):
     _real_spec.loader.exec_module(_real_cfg_mod)
 
 from execution.indicators import (
+    evaluate_60m_seryek_breakout_setup,
     evaluate_daily_gate_high_supply_setup,
     evaluate_daily_gate_to_gijun_setup,
 )
@@ -53,6 +57,7 @@ except ImportError:
 
 TOMORROW_WATCHLIST_PATH = os.path.join(CURRENT_DIR, "tomorrow_watchlist.json")
 SWING_WATCHLIST_PATH = os.path.join(CURRENT_DIR, "swing_60m_watchlist.json")
+HTS_PORTFOLIO_GLOB = r"C:\KiwoomHero*\user\*\Portfolio.dat"
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s")
 logger = logging.getLogger("TomorrowWatchlistScanner")
@@ -302,92 +307,476 @@ def detect_venue(client: RealAPIAdapter, code: str, known_venues: Dict[str, str]
     return "KRX"
 
 
+def _clean_signed_num(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    s = str(val).replace(",", "").strip()
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_hts_portfolio_path(explicit_path: Optional[str] = None) -> str:
+    """키움 영웅문 HTS Portfolio.dat 경로 탐색."""
+    candidate_path = explicit_path or os.environ.get("HTS_PORTFOLIO_PATH", "").strip() or None
+    if candidate_path:
+        expanded = os.path.expanduser(candidate_path)
+        if os.path.exists(expanded):
+            return expanded
+        raise FileNotFoundError(f"지정한 HTS 관심종목 파일을 찾을 수 없습니다: {candidate_path}")
+
+    candidates = glob.glob(HTS_PORTFOLIO_GLOB)
+    if candidates:
+        candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return candidates[0]
+
+    raise FileNotFoundError(
+        f"키움 HTS 관심종목 파일(Portfolio.dat)을 찾을 수 없습니다. 탐색 경로: {HTS_PORTFOLIO_GLOB}"
+    )
+
+
+def _date_group_sort_key(name: str, ref_month: Optional[int] = None) -> Tuple[int, int]:
+    """MM-DD 형식 그룹명을 최신 날짜 순(내림차순)으로 정렬하기 위한 키."""
+    mm_str, dd_str = name.split("-", 1)
+    mm, dd = int(mm_str), int(dd_str)
+    cur_mm = ref_month if ref_month is not None else datetime.now().month
+    # 연초(1~3월)에 전년 말(10~12월) 그룹이 섞인 경우 연도 경계 보정
+    adj_mm = mm - 12 if (cur_mm <= 3 and mm >= 10) else mm
+    return (adj_mm, dd)
+
+
+def load_hts_portfolio_groups(
+    portfolio_path: Optional[str] = None,
+    group_names: Optional[List[str]] = None,
+    date_groups_only: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
+    """
+    키움 HTS Portfolio.dat(CP949 INI)에서 관심종목 그룹 및 종목코드 목록 로드.
+
+    Returns:
+        (groups_meta, code_to_groups)
+        - groups_meta: [{"section", "gcode", "name", "codes", "count"}, ...]
+        - code_to_groups: {normalized_6digit_code: [group_name, ...]}
+    """
+    resolved = resolve_hts_portfolio_path(portfolio_path)
+    parser = configparser.RawConfigParser()
+    parser.optionxform = str
+    with open(resolved, "r", encoding="cp949", errors="replace") as f:
+        parser.read_file(f)
+
+    target_names = {g.strip() for g in (group_names or []) if g and g.strip()}
+    raw_groups: List[Dict[str, Any]] = []
+
+    for section in parser.sections():
+        if section.lower() == "version":
+            continue
+        sec_map = dict(parser.items(section))
+        gname = str(sec_map.get("GName", "") or "").strip()
+        gcode = str(sec_map.get("GCode", "") or "").strip()
+        if not gname:
+            continue
+
+        is_date_group = bool(re.fullmatch(r"\d{2}-\d{2}", gname))
+        if date_groups_only and not is_date_group:
+            continue
+        if target_names and gname not in target_names:
+            continue
+
+        codes: List[str] = []
+        seen_in_group = set()
+        for key, raw_val in parser.items(section):
+            if key in ("GName", "GCode", "ItemCnt"):
+                continue
+            token = str(raw_val or "").split(";", 1)[0].strip()
+            if not token or token.upper() == "BLANK":
+                continue
+            code = normalize_code(token)
+            if len(code) != 6 or not code.isalnum():
+                continue
+            if code not in seen_in_group:
+                seen_in_group.add(code)
+                codes.append(code)
+
+        raw_groups.append({
+            "section": section,
+            "gcode": gcode,
+            "name": gname,
+            "is_date_group": is_date_group,
+            "codes": codes,
+            "count": len(codes),
+        })
+
+    if date_groups_only:
+        raw_groups.sort(key=lambda g: _date_group_sort_key(g["name"]), reverse=True)
+
+    code_to_groups: Dict[str, List[str]] = {}
+    for grp in raw_groups:
+        gname = grp["name"]
+        for code in grp["codes"]:
+            lst = code_to_groups.setdefault(code, [])
+            if gname not in lst:
+                lst.append(gname)
+
+    return raw_groups, code_to_groups
+
+
+def _fetch_ka10095_quotes(client: RealAPIAdapter, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    """ka10095 50종목 일괄 시세 조회로 현재가/거래대금 보강."""
+    quotes: Dict[str, Dict[str, Any]] = {}
+    stock_info_api = getattr(getattr(client, "real_client", None), "stock_info_api", None)
+    if stock_info_api is None or not hasattr(stock_info_api, "watchlist_stock_information_request_ka10095"):
+        return quotes
+
+    chunk_size = 50
+    for idx in range(0, len(codes), chunk_size):
+        chunk = codes[idx: idx + chunk_size]
+        try:
+            res = stock_info_api.watchlist_stock_information_request_ka10095(stock_code="|".join(chunk))
+            if not res or res.get("return_code", 0) != 0:
+                continue
+            for item in (res.get("atn_stk_infr") or []):
+                cc = normalize_code(item.get("stk_cd", ""))
+                if not cc:
+                    continue
+                cur_prc = _clean_num(item.get("cur_prc") or item.get("clos_prc"))
+                open_prc = _clean_num(item.get("open_pric") or item.get("open_prc") or item.get("opn_prc"))
+                high_prc = _clean_num(item.get("high_pric") or item.get("high_prc") or item.get("hg_prc"))
+                low_prc = _clean_num(item.get("low_pric") or item.get("low_prc") or item.get("lw_prc"))
+                vol = _clean_num(item.get("trde_qty"))
+                trde_prica_m = _clean_num(item.get("trde_prica"))
+                est_supply = ((high_prc + low_prc + open_prc + cur_prc) / 4.0) * vol / 1e8 if (cur_prc > 0 and vol > 0 and high_prc > 0) else 0.0
+                supply_eok = max(est_supply, trde_prica_m / 100.0)
+                flu_rt = _clean_signed_num(item.get("flu_rt"))
+                quotes[cc] = {
+                    "name": str(item.get("stk_nm", "") or "").strip(),
+                    "close": cur_prc,
+                    "day_ret_pct": flu_rt,
+                    "supply_eok": round(supply_eok, 1),
+                }
+        except Exception as e:
+            logger.debug(f"ka10095 시세 보강 chunk({idx}) 예외: {e}")
+    return quotes
+
+
+def _extract_prev_day_ret_pct(df_60m: pd.DataFrame, close_price: float) -> float:
+    """60분봉 인덱스에서 직전 거래일 종가 대비 당일 등락률(%) 계산."""
+    if df_60m is None or df_60m.empty or close_price <= 0:
+        return 0.0
+    try:
+        dates = [str(idx)[:10] for idx in df_60m.index]
+        latest_date = dates[-1]
+        for pos in range(len(dates) - 2, -1, -1):
+            if dates[pos] != latest_date:
+                prev_close = float(df_60m["close"].iloc[pos] or 0)
+                if prev_close > 0:
+                    return round(((close_price / prev_close) - 1.0) * 100.0, 2)
+                break
+    except Exception:
+        pass
+    return 0.0
+
+
+_CSV_COLUMNS_BY_MODE = {
+    "60m-seryek": [
+        ("순위", lambda r, m: r),
+        ("신호유형", lambda _, m: "돌파" if m.get("signal_type") == "BREAKOUT" else "임박"),
+        ("HTS그룹", lambda _, m: ",".join(m.get("hts_groups") or [])),
+        ("종목코드", lambda _, m: m.get("code", "")),
+        ("종목명", lambda _, m: m.get("name", "")),
+        ("시장구분", lambda _, m: m.get("market", "")),
+        ("거래소", lambda _, m: m.get("venue", "")),
+        ("기준봉시각", lambda _, m: m.get("bar_time", m.get("bar_date", ""))),
+        ("현재가", lambda _, m: int(round(float(m.get("close", 0) or 0)))),
+        ("등락률(%)", lambda _, m: m.get("day_ret_pct", 0.0)),
+        ("60m급등관문선", lambda _, m: round(float(m.get("gate_60m", 0) or 0), 2)),
+        ("60m기준선", lambda _, m: round(float(m.get("gijun_60m", 0) or 0), 2)),
+        ("60m세력선", lambda _, m: round(float(m.get("seryek_60m", 0) or 0), 2)),
+        ("세력선이격(%)", lambda _, m: m.get("dist_seryek_pct", 0.0)),
+        ("관문·기준상회", lambda _, m: "Y" if m.get("is_above_gate_gijun") else "N"),
+        ("TEMA정배열", lambda _, m: "Y" if m.get("is_gc_bull") else "N"),
+        ("돌파경과봉", lambda _, m: m.get("seryek_breakout_bars_ago", "") if m.get("signal_type") == "BREAKOUT" else ""),
+        ("당일거래대금(억)", lambda _, m: m.get("supply_eok", 0.0)),
+    ],
+    "gate-to-gijun": [
+        ("순위", lambda r, m: r),
+        ("종목코드", lambda _, m: m.get("code", "")),
+        ("종목명", lambda _, m: m.get("name", "")),
+        ("시장구분", lambda _, m: m.get("market", "")),
+        ("거래소", lambda _, m: m.get("venue", "")),
+        ("기준일", lambda _, m: m.get("bar_date", "")),
+        ("현재가", lambda _, m: int(round(float(m.get("close", 0) or 0)))),
+        ("등락률(%)", lambda _, m: m.get("day_ret_pct", 0.0)),
+        ("급등관문고가선", lambda _, m: round(float(m.get("gate_high", 0) or 0), 2)),
+        ("고가선이격(%)", lambda _, m: m.get("dist_gate_high_pct", 0.0)),
+        ("기준선", lambda _, m: round(float(m.get("gijun", 0) or 0), 2)),
+        ("기준선이격(%)", lambda _, m: m.get("dist_gijun_pct", 0.0)),
+        ("당일고가선돌파", lambda _, m: "Y" if m.get("broke_gate_today") else "N"),
+        ("관문돌파일", lambda _, m: m.get("gate_cross_date", "")),
+        ("5일평균거래량비(%)", lambda _, m: m.get("vol_ratio_5d_pct", 0.0)),
+        ("오늘수급(억)", lambda _, m: m.get("supply_eok", 0.0)),
+        ("몸통/윗꼬리(배)", lambda _, m: m.get("body_to_tail", 0.0)),
+    ],
+    "gate-range": [
+        ("순위", lambda r, m: r),
+        ("종목코드", lambda _, m: m.get("code", "")),
+        ("종목명", lambda _, m: m.get("name", "")),
+        ("시장구분", lambda _, m: m.get("market", "")),
+        ("거래소", lambda _, m: m.get("venue", "")),
+        ("기준일", lambda _, m: m.get("bar_date", "")),
+        ("현재가", lambda _, m: int(round(float(m.get("close", 0) or 0)))),
+        ("등락률(%)", lambda _, m: m.get("day_ret_pct", 0.0)),
+        ("급등관문고가선", lambda _, m: round(float(m.get("gate_high", 0) or 0), 2)),
+        ("고가선이격(%)", lambda _, m: m.get("dist_gate_high_pct", 0.0)),
+        ("관문돌파일", lambda _, m: m.get("gate_cross_date", "")),
+        ("오늘수급(억)", lambda _, m: m.get("supply_eok", 0.0)),
+        ("전2일평균수급(억)", lambda _, m: m.get("prev2_supply_avg_eok", 0.0)),
+        ("수급폭증(배)", lambda _, m: m.get("supply_surge_mult", 0.0)),
+        ("몸통/윗꼬리(배)", lambda _, m: m.get("body_to_tail", 0.0)),
+    ],
+}
+
+
 def export_candidates_csv(matched: List[Dict[str, Any]], csv_path: str, mode: str = "gate-to-gijun") -> None:
     """스캔 결과를 엑셀 호환(utf-8-sig) CSV 파일로 저장"""
     parent_dir = os.path.dirname(os.path.abspath(csv_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
-    if mode == "gate-to-gijun":
-        headers = [
-            "순위",
-            "종목코드",
-            "종목명",
-            "시장구분",
-            "거래소",
-            "기준일",
-            "현재가",
-            "등락률(%)",
-            "급등관문고가선",
-            "고가선이격(%)",
-            "기준선",
-            "기준선이격(%)",
-            "당일고가선돌파",
-            "관문돌파일",
-            "5일평균거래량비(%)",
-            "오늘수급(억)",
-            "몸통/윗꼬리(배)",
-        ]
-    else:
-        headers = [
-            "순위",
-            "종목코드",
-            "종목명",
-            "시장구분",
-            "거래소",
-            "기준일",
-            "현재가",
-            "등락률(%)",
-            "급등관문고가선",
-            "고가선이격(%)",
-            "관문돌파일",
-            "오늘수급(억)",
-            "전2일평균수급(억)",
-            "수급폭증(배)",
-            "몸통/윗꼬리(배)",
-        ]
+    cols = _CSV_COLUMNS_BY_MODE.get(mode, _CSV_COLUMNS_BY_MODE["gate-range"])
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(headers)
-        for rank, m in enumerate(matched, start=1):
-            if mode == "gate-to-gijun":
-                writer.writerow([
-                    rank,
-                    m.get("code", ""),
-                    m.get("name", ""),
-                    m.get("market", ""),
-                    m.get("venue", ""),
-                    m.get("bar_date", ""),
-                    int(round(float(m.get("close", 0) or 0))),
-                    m.get("day_ret_pct", 0.0),
-                    round(float(m.get("gate_high", 0) or 0), 2),
-                    m.get("dist_gate_high_pct", 0.0),
-                    round(float(m.get("gijun", 0) or 0), 2),
-                    m.get("dist_gijun_pct", 0.0),
-                    "Y" if m.get("broke_gate_today") else "N",
-                    m.get("gate_cross_date", ""),
-                    m.get("vol_ratio_5d_pct", 0.0),
-                    m.get("supply_eok", 0.0),
-                    m.get("body_to_tail", 0.0),
-                ])
-            else:
-                writer.writerow([
-                    rank,
-                    m.get("code", ""),
-                    m.get("name", ""),
-                    m.get("market", ""),
-                    m.get("venue", ""),
-                    m.get("bar_date", ""),
-                    int(round(float(m.get("close", 0) or 0))),
-                    m.get("day_ret_pct", 0.0),
-                    round(float(m.get("gate_high", 0) or 0), 2),
-                    m.get("dist_gate_high_pct", 0.0),
-                    m.get("gate_cross_date", ""),
-                    m.get("supply_eok", 0.0),
-                    m.get("prev2_supply_avg_eok", 0.0),
-                    m.get("supply_surge_mult", 0.0),
-                    m.get("body_to_tail", 0.0),
-                ])
+        writer.writerow([header for header, _ in cols])
+        for rank, item in enumerate(matched, start=1):
+            writer.writerow([getter(rank, item) for _, getter in cols])
     logger.info(f"📄 CSV 저장 완료: {csv_path} ({len(matched)}종목)")
+
+
+def _save_watchlist_outputs(
+    payload: Dict[str, Any],
+    matched: List[Dict[str, Any]],
+    mode: str,
+    output_path: str,
+    csv_path: Optional[str],
+    dry_run: bool,
+    start_ts: float,
+) -> None:
+    if not dry_run:
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        logger.info(f"💾 저장 완료: {output_path} ({len(matched)}종목, 소요 {time.time() - start_ts:.1f}초)")
+    else:
+        logger.info(f"💻 DRY-RUN 완료 (JSON 미저장, 소요 {time.time() - start_ts:.1f}초)")
+
+    if csv_path:
+        export_candidates_csv(matched, csv_path, mode=mode)
+
+
+def _run_60m_seryek_scan(
+    client: RealAPIAdapter,
+    stocks: Dict[str, Dict[str, Any]],
+    known_venues: Dict[str, str],
+    now_dt: datetime,
+    target_date: str,
+    start_ts: float,
+    hts_date_groups: bool = False,
+    hts_groups: Optional[List[str]] = None,
+    hts_portfolio_path: Optional[str] = None,
+    near_min_pct: float = -3.5,
+    seryek_max_bars: int = 1,
+    min_supply_eok: float = 20.0,
+    dry_run: bool = False,
+    output_path: str = TOMORROW_WATCHLIST_PATH,
+    csv_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """60분봉 세력선 돌파(BREAKOUT) / 임박(IMMINENT) 전종목 스캔."""
+    groups_meta: List[Dict[str, Any]] = []
+    code_to_groups: Dict[str, List[str]] = {}
+    source_tag = "market_prescreen"
+
+    if hts_date_groups or hts_groups:
+        date_only = bool(hts_date_groups and not hts_groups)
+        groups_meta, code_to_groups = load_hts_portfolio_groups(
+            portfolio_path=hts_portfolio_path,
+            group_names=hts_groups,
+            date_groups_only=date_only,
+        )
+        source_tag = "hts_date_groups" if date_only else "hts_groups"
+        raw_codes = list(code_to_groups.keys())
+        if stocks:
+            sorted_candidates = [c for c in raw_codes if c in stocks]
+        else:
+            sorted_candidates = raw_codes
+        skipped_non_common = len(raw_codes) - len(sorted_candidates)
+        logger.info(
+            f"📁 HTS 관심그룹 로드({len(groups_meta)}개 그룹): 원본 {len(raw_codes)}종목 "
+            f"➔ 보통주 스캔대상 {len(sorted_candidates)}종목 (제외 {skipped_non_common}개)"
+        )
+    else:
+        supply_buf = max(5.0, min_supply_eok * 0.5) if min_supply_eok > 0 else 5.0
+        shortlist, _ = _prescreen_with_ka10095(client, stocks, min_supply_buffer_eok=supply_buf)
+        rank_picks = _collect_rank_candidates(client, stocks)
+        shortlist.update(rank_picks)
+        sorted_candidates = sorted(shortlist)
+        logger.info(f"⚡ 1차 전종목 활성 스크리닝 통과: {len(sorted_candidates)}종목 ➔ 60분봉 정밀 검증 시작")
+
+    quotes = _fetch_ka10095_quotes(client, sorted_candidates) if sorted_candidates else {}
+
+    matched: List[Dict[str, Any]] = []
+    fail_counts: Dict[str, int] = {}
+    latest_bar_date = ""
+    latest_bar_time = ""
+
+    for idx, code in enumerate(sorted_candidates, start=1):
+        meta = stocks.get(code) or {}
+        quote = quotes.get(code) or {}
+        name = meta.get("name") or quote.get("name") or code
+        market = meta.get("market") or "KOSPI/KOSDAQ"
+        live_px = float(quote.get("close", 0.0) or 0.0)
+
+        try:
+            df_60m = client.get_60m_candles(code)
+            res = evaluate_60m_seryek_breakout_setup(
+                df_60m,
+                current_price=live_px if live_px > 0 else None,
+                near_min_pct=near_min_pct,
+                max_bars_ago=seryek_max_bars,
+            )
+
+            bar_time = str(df_60m.index[-1])[:16] if df_60m is not None and not df_60m.empty else ""
+            bar_date = bar_time[:10]
+            if bar_time and bar_time > latest_bar_time:
+                latest_bar_time = bar_time
+            if bar_date and bar_date > latest_bar_date:
+                latest_bar_date = bar_date
+
+            if res["passed"]:
+                venue = detect_venue(client, code, known_venues)
+                q_ret = quote.get("day_ret_pct")
+                day_ret_pct = float(q_ret) if q_ret is not None else _extract_prev_day_ret_pct(df_60m, res["close"])
+                item = {
+                    "code": code,
+                    "name": name,
+                    "venue": venue,
+                    "market": market,
+                    "signal_type": res["signal_type"],
+                    "hts_groups": code_to_groups.get(code, []),
+                    "bar_date": bar_date,
+                    "bar_time": bar_time,
+                    "close": res["close"],
+                    "day_ret_pct": round(day_ret_pct, 2),
+                    "gate_60m": res["gate_60m"],
+                    "gijun_60m": res["gijun_60m"],
+                    "seryek_60m": res["seryek_60m"],
+                    "dist_seryek_pct": res["dist_seryek_pct"],
+                    "dist_gijun_pct": res["dist_gijun_pct"],
+                    "dist_gate_pct": res["dist_gate_pct"],
+                    "is_gc_bull": res["is_gc_bull"],
+                    "is_above_gate_gijun": res["is_above_gate_gijun"],
+                    "seryek_breakout_now": res["seryek_breakout_now"],
+                    "seryek_breakout_bars_ago": res["seryek_breakout_bars_ago"],
+                    "supply_eok": float(quote.get("supply_eok", 0.0) or 0.0),
+                    "reason": res["reason"],
+                }
+                matched.append(item)
+                tag = "🚀돌파" if res["signal_type"] == "BREAKOUT" else "⏳임박"
+                grp_lbl = ",".join(item["hts_groups"][:3]) if item["hts_groups"] else "-"
+                logger.info(
+                    f"  ✅ [{tag}] [{name}({code})][{venue}][그룹:{grp_lbl}] "
+                    f"현재가:{res['close']:,.0f}({item['day_ret_pct']:+.2f}%) | "
+                    f"세력:{res['seryek_60m']:,.0f}({res['dist_seryek_pct']:+.2f}%) | "
+                    f"관문:{res['gate_60m']:,.0f} | 기준:{res['gijun_60m']:,.0f}"
+                )
+            else:
+                reason = str(res.get("reason", "unknown"))
+                fail_counts[reason] = fail_counts.get(reason, 0) + 1
+        except Exception as e:
+            logger.debug(f"[{name}({code})] 60분봉 스캔 예외: {e}")
+
+        if idx % 50 == 0 or idx == len(sorted_candidates):
+            b_cnt = sum(1 for m in matched if m["signal_type"] == "BREAKOUT")
+            i_cnt = sum(1 for m in matched if m["signal_type"] == "IMMINENT")
+            logger.info(
+                f"  ⏳ 60분봉 스캔 진행: [{idx}/{len(sorted_candidates)}] | "
+                f"돌파 {b_cnt} / 임박 {i_cnt}"
+            )
+
+    matched.sort(
+        key=lambda x: (
+            0 if x.get("signal_type") == "BREAKOUT" else 1,
+            int(x.get("seryek_breakout_bars_ago", 999)) if x.get("signal_type") == "BREAKOUT" else 0,
+            -int(bool(x.get("is_above_gate_gijun"))) if x.get("signal_type") == "IMMINENT" else 0,
+            -int(bool(x.get("is_gc_bull"))) if x.get("signal_type") == "IMMINENT" else 0,
+            abs(float(x.get("dist_seryek_pct", 999.0))),
+        )
+    )
+
+    krx_only_codes = {m["code"]: m["name"] for m in matched if m["venue"] == "KRX"}
+    nxt_codes = {m["code"]: m["name"] for m in matched if m["venue"] == "NXT"}
+    breakout_codes = {m["code"]: m["name"] for m in matched if m["signal_type"] == "BREAKOUT"}
+    imminent_codes = {m["code"]: m["name"] for m in matched if m["signal_type"] == "IMMINENT"}
+
+    payload = {
+        "description": (
+            f"60분봉 방식 A(급등관문선·기준선 위 세력선 돌파 <= {seryek_max_bars}봉) "
+            f"및 돌파 임박({near_min_pct:+.1f}%~0.0%) [{source_tag}]"
+        ),
+        "scanned_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "bar_date": latest_bar_date,
+        "bar_time": latest_bar_time,
+        "target_date": target_date,
+        "mode": "60m-seryek",
+        "source": source_tag,
+        "hts_group_summary": [{"name": g["name"], "count": g["count"]} for g in groups_meta],
+        "criteria": {
+            "near_min_pct": near_min_pct,
+            "max_bars_ago": seryek_max_bars,
+            "hts_date_groups": hts_date_groups,
+            "hts_groups": hts_groups or [],
+        },
+        "summary": {
+            "scanned_count": len(sorted_candidates),
+            "total_matched": len(matched),
+            "breakout_count": len(breakout_codes),
+            "imminent_count": len(imminent_codes),
+            "nxt_count": len(nxt_codes),
+            "krx_count": len(krx_only_codes),
+        },
+        "krx_only_codes": krx_only_codes,
+        "nxt_codes": nxt_codes,
+        "breakout_codes": breakout_codes,
+        "imminent_codes": imminent_codes,
+        "candidates": matched,
+    }
+
+    if fail_counts:
+        logger.info(f"📊 60분봉 탈락 분포: {dict(sorted(fail_counts.items(), key=lambda kv: kv[1], reverse=True))}")
+
+    print("\n" + "=" * 116)
+    print(
+        f" 🏆 [60분봉 세력선 돌파/임박 스캔 ({source_tag})] 기준봉: {latest_bar_time or 'N/A'} | "
+        f"적용일: {target_date} | 대상 {len(sorted_candidates)}종목 ➔ 포착 {len(matched)}종목 "
+        f"(돌파 {len(breakout_codes)} / 임박 {len(imminent_codes)} | NXT {len(nxt_codes)} / KRX {len(krx_only_codes)})"
+    )
+    print("-" * 116)
+    for rank, m in enumerate(matched, start=1):
+        sig_lbl = f"돌파({m['seryek_breakout_bars_ago']}봉)" if m["signal_type"] == "BREAKOUT" else "돌파임박 "
+        grp_lbl = ",".join(m.get("hts_groups") or []) or "-"
+        if len(grp_lbl) > 14:
+            grp_lbl = grp_lbl[:12] + ".."
+        up_tag = "O" if m.get("is_above_gate_gijun") else "X"
+        print(
+            f" {rank:>2}. [{sig_lbl}] [{m['name']}({m['code']})][{m['venue']}][{grp_lbl:<14}] "
+            f"현재가:{m['close']:>8,.0f}({m['day_ret_pct']:+5.2f}%) | "
+            f"세력선:{m['seryek_60m']:>8,.0f}({m['dist_seryek_pct']:+5.2f}%) | "
+            f"관문:{m['gate_60m']:>8,.0f} | 기준:{m['gijun_60m']:>8,.0f} | 관문기준상회:{up_tag}"
+        )
+    print("=" * 116 + "\n")
+
+    _save_watchlist_outputs(payload, matched, "60m-seryek", output_path, csv_path, dry_run, start_ts)
+    return payload
 
 
 def run_scan(
@@ -403,13 +792,24 @@ def run_scan(
     full_yf: bool = False,
     output_path: str = TOMORROW_WATCHLIST_PATH,
     csv_path: Optional[str] = None,
+    hts_date_groups: bool = False,
+    hts_groups: Optional[List[str]] = None,
+    hts_portfolio_path: Optional[str] = None,
+    near_min_pct: float = -3.5,
+    seryek_max_bars: int = 1,
 ) -> Dict[str, Any]:
     start_ts = time.time()
     now_dt = datetime.now()
     target_date = resolve_target_date(now_dt, force_today=force_today)
 
     logger.info("=" * 75)
-    if mode == "gate-to-gijun":
+    if mode == "60m-seryek":
+        src_desc = "HTS 날짜별그룹" if hts_date_groups else ("HTS 지정그룹" if hts_groups else "전종목")
+        logger.info(
+            f" 🔎 [60분봉 세력선 돌파/임박 스캐너 ({src_desc})] "
+            f"방식 A 돌파(최근 {seryek_max_bars}봉 이내) + 임박({near_min_pct:+.1f}%~0.0%)"
+        )
+    elif mode == "gate-to-gijun":
         logger.info(
             f" 🔎 [내일 공략주 스캐너(고가선돌파~기준선전)] 관문고가선<종가<기준선 + "
             f"5일평균거래량 {min_vol_ratio_pct:.0f}%+ (수급 {min_supply_eok:.0f}억+ / 몸통비율>{body_tail_ratio}x)"
@@ -426,6 +826,25 @@ def run_scan(
     known_venues = _load_known_venues()
     stocks = collect_market_stocks(client)
     logger.info(f"📋 코스피/코스닥 일반 종목 유니버스 수집 완료: {len(stocks)}개")
+
+    if mode == "60m-seryek":
+        return _run_60m_seryek_scan(
+            client=client,
+            stocks=stocks,
+            known_venues=known_venues,
+            now_dt=now_dt,
+            target_date=target_date,
+            start_ts=start_ts,
+            hts_date_groups=hts_date_groups,
+            hts_groups=hts_groups,
+            hts_portfolio_path=hts_portfolio_path,
+            near_min_pct=near_min_pct,
+            seryek_max_bars=seryek_max_bars,
+            min_supply_eok=min_supply_eok,
+            dry_run=dry_run,
+            output_path=output_path,
+            csv_path=csv_path,
+        )
 
     # 1단계: 고속 후보군 축소 (수급 >= 15억 버퍼 + 양봉)
     supply_buf = max(10.0, min_supply_eok * 0.75)
@@ -694,20 +1113,37 @@ def run_scan(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="일봉 급등관문고가선 + 수급/거래량 내일 공략주 스캐너")
-    parser.add_argument("--mode", type=str, default="gate-to-gijun", choices=("gate-to-gijun", "gate-range"), help="스캔 모드 (gate-to-gijun: 관문고가선 돌파~기준선전+5일거래량, gate-range: 관문고가선±이격+2일수급폭증)")
+    parser = argparse.ArgumentParser(description="일봉 급등관문고가선 / 60분봉 세력선 돌파·임박 공략주 스캐너")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="gate-to-gijun",
+        choices=("gate-to-gijun", "gate-range", "60m-seryek"),
+        help="스캔 모드 (gate-to-gijun / gate-range / 60m-seryek: 60분봉 방식 A 세력선 돌파·임박)",
+    )
     parser.add_argument("--gate-min", type=float, default=-5.0, help="급등관문고가선 하한 이격 %% (gate-range 모드용, 기본 -5.0)")
     parser.add_argument("--gate-max", type=float, default=5.0, help="급등관문고가선 상한 이격 %% (gate-range 모드용, 기본 +5.0)")
     parser.add_argument("--min-supply", type=float, default=20.0, help="당일 최소 수급(억원, 기본 20.0)")
     parser.add_argument("--body-ratio", type=float, default=1.2, help="양봉 몸통 / 윗꼬리 최소 배수 (기본 1.2, 0이면 미적용)")
     parser.add_argument("--surge-mult", type=float, default=3.0, help="직전 2거래일 평균 수급 대비 최소 배수 (gate-range 모드용, 기본 3.0)")
     parser.add_argument("--min-vol-ratio", type=float, default=150.0, help="직전 5일 평균 거래량 대비 최소 %% (gate-to-gijun 모드용, 기본 150.0)")
+    parser.add_argument("--hts-date-groups", action="store_true", help="키움 HTS Portfolio.dat 내 날짜별 그룹(MM-DD) 전종목 대상 스캔")
+    parser.add_argument("--hts-groups", type=str, default=None, help="키움 HTS 관심그룹명 직접 지정 (쉼표 구분, 예: 11-30,11-27)")
+    parser.add_argument("--hts-portfolio", type=str, default=None, help="키움 HTS Portfolio.dat 파일 경로 직접 지정")
+    parser.add_argument("--near-min", type=float, default=-3.5, help="60분봉 세력선 돌파 임박 하한 이격 %% (60m-seryek 모드용, 기본 -3.5)")
+    parser.add_argument("--seryek-max-bars", type=int, default=1, help="60분봉 세력선 돌파 허용 최근 경과 봉 수 (60m-seryek 모드용, 기본 1)")
     parser.add_argument("--today", action="store_true", help="적용 예정일을 오늘로 설정해 즉시 60m 봇에 반영")
     parser.add_argument("--dry-run", action="store_true", help="JSON 파일을 덮어쓰지 않고 콘솔 출력만 수행")
     parser.add_argument("--full-yf", action="store_true", help="ka10095 외에 yfinance 전종목 병행 스캔 강제")
     parser.add_argument("--output", type=str, default=TOMORROW_WATCHLIST_PATH, help="저장할 JSON 경로")
     parser.add_argument("--csv", type=str, default=None, help="추가로 저장할 CSV 파일 경로")
     args = parser.parse_args()
+
+    parsed_hts_groups = (
+        [g.strip() for g in args.hts_groups.split(",") if g.strip()]
+        if args.hts_groups
+        else None
+    )
 
     run_scan(
         mode=args.mode,
@@ -722,4 +1158,9 @@ if __name__ == "__main__":
         full_yf=args.full_yf,
         output_path=args.output,
         csv_path=args.csv,
+        hts_date_groups=args.hts_date_groups,
+        hts_groups=parsed_hts_groups,
+        hts_portfolio_path=args.hts_portfolio,
+        near_min_pct=args.near_min,
+        seryek_max_bars=args.seryek_max_bars,
     )

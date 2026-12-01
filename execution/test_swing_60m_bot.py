@@ -15,7 +15,10 @@ sys.path.insert(0, PROJECT_ROOT)
 sys.path.insert(0, CURRENT_DIR)
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "real trading"))
 
-from execution.indicators import calculate_daily_seryek_gijun_lines
+from execution.indicators import (
+    calculate_daily_seryek_gijun_lines,
+    calculate_all_60m_indicators,
+)
 from execution.order_flow import (
     ExecutionStrengthEngine,
     classify_tick_direction,
@@ -230,6 +233,17 @@ def test_9stock_leader_ranking():
     print(f"PASS test_9stock_leader_ranking (leader={s1['total']}, laggard={s2['total']})")
 
 
+def _make_seryek_gc_60m_closes():
+    """60m 급등관문선·기준선 위 + 세력선 돌파 + TEMA5>20(직전 51,200 실시간봉에서 세력선 돌파 완성) 테스트용 60분봉 시계열"""
+    return (
+        [42000.0 + i * 110.0 for i in range(60)]  # 0..59: 42,000 -> 48,490 (5>20>60 정배열 형성)
+        + [48900.0, 49200.0, 48600.0]             # 60..62: 피크 49,200 -> 기준선=49,200
+        + [47500.0, 46500.0, 46000.0, 46200.0, 47000.0, 48200.0, 48900.0, 49000.0, 49100.0, 49150.0]
+        # 63..72(73봉): TEMA5<TEMA20 눌림 후 49,150 회복 (SMA5=48,870 <= 기준선 49,200),
+        # 다음 실시간 봉(cur_px=51,200)에서 SMA5=49,470 > 49,200으로 세력선(49,470) 생성 & 종가 상향 돌파!
+    )
+
+
 class _FakeAPI:
     def __init__(self):
         self.holdings = {
@@ -245,10 +259,10 @@ class _FakeAPI:
         base_d = [40000 + i * 100 for i in range(65)] + [48000, 49000, 48500, 47000, 46000] + [45500, 46500, 48000, 50500, 52000]
         self.daily_df = _make_daily_df(base_d)
 
-        # 60m GC turnaround for 태성(323280) and 라온시큐어(042510); accelerating drop DC for NHN
-        gc_closes = [55000.0] * 30 + [54500, 53800, 52900, 51900, 50900, 50100, 49600, 49500, 50100, 50900]
+        # 60m 급등관문선·기준선 위 세력선 돌파 + TEMA5>20(태성/라온시큐어) vs 하락 DC(NHN)
+        gc_closes = _make_seryek_gc_60m_closes()
         dc_closes = [50000.0] * 30 + [50800, 51900, 53200, 54500, 55000, 54200, 53100, 51800, 50500, 49500]
-        self.m60_gc = _make_60m_df(gc_closes, start_dt=datetime(2026, 11, 24, 9, 0))
+        self.m60_gc = _make_60m_df(gc_closes, start_dt=datetime(2026, 11, 20, 9, 0))
         self.m60_dc = _make_60m_df(dc_closes, start_dt=datetime(2026, 11, 24, 9, 0))
 
     def get_account_holdings(self):
@@ -1033,6 +1047,67 @@ def test_pre_profit_tema_5_60_stop_loss():
     print("PASS test_pre_profit_tema_5_60_stop_loss")
 
 
+def test_mode_a_60m_seryek_breakout():
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+
+    # 1) 지표 정합성: 급등관문선·기준선·세력선 & 최초 세력선 돌파(prev_seryek NaN) 비누락 검증
+    closes_s = _make_seryek_gc_60m_closes() + [51200.0]
+    df_ind = calculate_all_60m_indicators(_make_60m_df(closes_s, start_dt=datetime(2026, 11, 20, 9, 0)))
+    assert abs(float(df_ind["theme_gijun"].iloc[-1]) - 49200.0) < 1e-6
+    assert abs(float(df_ind["theme_seryek"].iloc[-1]) - 49470.0) < 1e-6
+    assert bool(df_ind["seryek_breakout_signal"].iloc[-1]) is True
+
+    # 2) 방식 A 차단 검증: TEMA 5-20 GC는 발생했지만 60m 세력선이 미형성(40봉)이면 방식 A에서는 매수 차단!
+    class _FakePureGCOnlyAPI(_FakeAPI):
+        def __init__(self):
+            super().__init__()
+            pure_gc = [55000.0] * 30 + [54500, 53800, 52900, 51900, 50900, 50100, 49600, 49500, 50100, 50900]
+            self.m60_gc = _make_60m_df(pure_gc, start_dt=datetime(2026, 11, 24, 9, 0))
+
+    api_block = _FakePureGCOnlyAPI()
+    bot_a = Swing60mBot(dry_run=False, enable_ws=False, api=api_block, condition_name="")
+    bot_a._clear_active_position()
+    dt_0830 = datetime(2026, 11, 26, 8, 30, 0)
+    now_ep = _t.time()
+    bot_a.live_ticks["323280"] = {"price": 51200.0, "ts": now_ep}
+    bot_a.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": now_ep}
+    _warmup_rvp(bot_a, "323280", dt_0830, is_nxt=True, price=51200.0)
+    bot_a.run_cycle(now_dt=dt_0830)
+    assert len(api_block.orders) == 0, f"Mode A must block pure GC without 60m seryek breakout: {api_block.orders}"
+
+    # 3) --no-seryek-breakout(require_seryek_breakout=False) 전환 시 기존 순수 GC 단독 모드 정상 동작
+    bot_legacy = Swing60mBot(
+        dry_run=False, enable_ws=False, api=api_block, condition_name="", require_seryek_breakout=False
+    )
+    bot_legacy._clear_active_position()
+    bot_legacy.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
+    bot_legacy.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot_legacy, "323280", dt_0830, is_nxt=True, price=51200.0)
+    bot_legacy.run_cycle(now_dt=dt_0830)
+    assert len(api_block.orders) == 1 and api_block.orders[0][1] == "323280"
+
+    # 4) 상한선(+2.5%) 미적용 검증: 장초반 세력선(49,470원) 대비 +6.5% 강한 돌파(52,700원)도 방식 A로 즉시 매수
+    api_gap = _FakeAPI()
+    bot_gap = Swing60mBot(dry_run=False, enable_ws=False, api=api_gap, condition_name="")
+    bot_gap._clear_active_position()
+    bot_gap.live_ticks["323280"] = {"price": 52700.0, "ts": _t.time()}
+    bot_gap.live_orderbooks["323280"] = {"ask1": 52700.0, "bid1": 52700.0, "ts": _t.time()}
+    _warmup_rvp(bot_gap, "323280", dt_0830, is_nxt=True, price=52700.0)
+    bot_gap.run_cycle(now_dt=dt_0830)
+    assert len(api_gap.orders) == 1 and api_gap.orders[0][:2] == ("BUY", "323280"), (
+        f"Mode A without seryek upper chase cap must allow strong +6.5% breakout: {api_gap.orders}"
+    )
+
+    # 5) 세력선 위 돌파 후 실패해 다시 기준선 아래로 내려가면(48,800 < 49,200) 진입 차단
+    sig_fail = evaluate_60m_signals(api_gap.m60_gc, current_price=48800.0, now_dt=dt_0830)
+    assert sig_fail["valid"] and not sig_fail["is_seryek_entry_ready"]
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print("PASS test_mode_a_60m_seryek_breakout")
+
+
 if __name__ == "__main__":
     test_venue_session_rules()
     test_daily_seryek_gijun_formula()
@@ -1049,4 +1124,5 @@ if __name__ == "__main__":
     test_60m_gijun_upward_inflection_take_profit()
     test_same_day_rebuy_ban_and_next_day_reset()
     test_pre_profit_tema_5_60_stop_loss()
-    print("\nALL 15 SWING_60M TESTS PASSED!")
+    test_mode_a_60m_seryek_breakout()
+    print("\nALL 16 SWING_60M TESTS PASSED!")

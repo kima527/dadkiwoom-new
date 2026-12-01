@@ -436,9 +436,10 @@ def evaluate_60m_signals(
     now_dt: Optional[datetime] = None,
     max_gc_bars_ago: int = 2,
     max_chase_pct: float = 2.5,
+    max_seryek_bars_ago: int = 1,
 ) -> Dict[str, Any]:
     """
-    60분봉 TEMA 5-20 / 5-60 크로스 및 60분봉 기준선(theme_gijun) 산출
+    60분봉 TEMA 5-20 / 5-60 크로스 및 60분봉 급등관문선·기준선(theme_gijun)·세력선(theme_seryek) 산출
     """
     empty = {
         "valid": False,
@@ -452,7 +453,14 @@ def evaluate_60m_signals(
         "t5_slope": 0.0,
         "gap_pct": 0.0,
         "gap_5_60_pct": 0.0,
+        "gate_60m": 0.0,
         "gijun_60m": 0.0,
+        "seryek_60m": 0.0,
+        "dist_seryek_60m_pct": 0.0,
+        "is_above_gate_gijun_60m": False,
+        "seryek_breakout_now": False,
+        "seryek_breakout_bars_ago": None,
+        "is_seryek_entry_ready": False,
         "is_gc_bull": False,
         "is_5_60_bull": False,
         "cross_dn_5_60_recent": False,
@@ -489,9 +497,42 @@ def evaluate_60m_signals(
     if any(np.isnan(v) for v in (t5_cur, t20_cur, t5_prev, t20_prev, price_cur)) or t20_cur <= 0:
         return empty
 
+    gate_val = 0.0
+    if "theme_gate" in df_ind.columns and pd.notna(df_ind["theme_gate"].iloc[-1]):
+        gate_val = float(df_ind["theme_gate"].iloc[-1])
+
     gijun_val = 0.0
     if "theme_gijun" in df_ind.columns and pd.notna(df_ind["theme_gijun"].iloc[-1]):
         gijun_val = float(df_ind["theme_gijun"].iloc[-1])
+
+    seryek_val = 0.0
+    if "theme_seryek" in df_ind.columns and pd.notna(df_ind["theme_seryek"].iloc[-1]):
+        seryek_val = float(df_ind["theme_seryek"].iloc[-1])
+
+    is_above_gate_gijun_60m = bool(
+        gate_val > 0 and gijun_val > 0 and price_cur > gate_val and price_cur > gijun_val
+    )
+    dist_seryek_60m_pct = ((price_cur - seryek_val) / seryek_val * 100.0) if seryek_val > 0 else 0.0
+
+    seryek_breakout_s = (
+        df_ind["seryek_breakout_signal"].fillna(False)
+        if "seryek_breakout_signal" in df_ind.columns
+        else pd.Series(False, index=df_ind.index)
+    )
+    seryek_breakout_now = bool(seryek_breakout_s.iloc[-1])
+    seryek_breakout_bars_ago = None
+    for idx in range(len(df_ind) - 1, 0, -1):
+        if bool(seryek_breakout_s.iloc[idx]):
+            seryek_breakout_bars_ago = (len(df_ind) - 1) - idx
+            break
+
+    is_seryek_entry_ready = bool(
+        is_above_gate_gijun_60m
+        and seryek_val > 0
+        and price_cur > seryek_val
+        and seryek_breakout_bars_ago is not None
+        and seryek_breakout_bars_ago <= max_seryek_bars_ago
+    )
 
     gap_pct = (t5_cur - t20_cur) / t20_cur * 100.0
     t5_slope = t5_cur - t5_prev
@@ -573,7 +614,14 @@ def evaluate_60m_signals(
         "t5_slope": t5_slope,
         "gap_pct": gap_pct,
         "gap_5_60_pct": gap_5_60_pct,
+        "gate_60m": gate_val,
         "gijun_60m": gijun_val,
+        "seryek_60m": seryek_val,
+        "dist_seryek_60m_pct": dist_seryek_60m_pct,
+        "is_above_gate_gijun_60m": is_above_gate_gijun_60m,
+        "seryek_breakout_now": seryek_breakout_now,
+        "seryek_breakout_bars_ago": seryek_breakout_bars_ago,
+        "is_seryek_entry_ready": is_seryek_entry_ready,
         "is_gc_bull": is_gc_bull,
         "is_5_60_bull": is_5_60_bull,
         "cross_dn_5_60_recent": cross_dn_5_60_recent,
@@ -844,6 +892,7 @@ class Swing60mBot:
         api: Optional[Any] = None,
         watchlist_path: Optional[str] = None,
         only_watchlist: bool = False,
+        require_seryek_breakout: bool = True,
     ):
         if not HAS_REAL_API and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_REAL_API_ERR}")
@@ -858,6 +907,7 @@ class Swing60mBot:
         self.strict_condition = bool(strict_condition)
         self._explicit_watchlist_path = watchlist_path
         self.only_watchlist = bool(only_watchlist)
+        self.require_seryek_breakout = bool(require_seryek_breakout)
 
         self.api = api if api is not None else RealAPIAdapter()
         self._active_watchlist_path = resolve_active_watchlist_path(self._explicit_watchlist_path)
@@ -1860,11 +1910,35 @@ class Swing60mBot:
             }
             scores = score_60m_entry_candidate(day_ret_pct, d_metrics, sig60, rvp_info=rvp_info, now_dt=now)
 
-            gc_tag = (
-                f"🔥60m GC({sig60['gc_bars_ago']}봉·+{sig60['price_vs_gc_pct']:.2f}%)"
-                if sig60["is_entry_gc_ready"]
-                else (f"GC지남({sig60['gc_bars_ago']}봉)" if sig60["is_gc_bull"] else f"60m DC({sig60['gap_pct']:+.2f}%)")
-            )
+            if self.require_seryek_breakout:
+                entry_sig_ready = bool(
+                    sig60["is_gc_bull"]
+                    and not sig60["dc_sell_signal"]
+                    and sig60["is_seryek_entry_ready"]
+                )
+                entry_sig_label = "60m 세력선 돌파"
+                if entry_sig_ready:
+                    gc_tag = (
+                        f"🔥60m 세력선돌파({sig60['seryek_breakout_bars_ago']}봉·"
+                        f"세력:{sig60['seryek_60m']:,.0f}/{sig60['dist_seryek_60m_pct']:+.2f}%·TEMA5>20)"
+                    )
+                elif not sig60["is_gc_bull"]:
+                    gc_tag = f"60m DC({sig60['gap_pct']:+.2f}%)"
+                elif sig60["seryek_60m"] <= 0 or sig60["gijun_60m"] <= 0 or sig60["gate_60m"] <= 0:
+                    gc_tag = f"세력선미형성(TEMA5>20·{sig60['gc_bars_ago']}봉)"
+                elif not sig60["is_above_gate_gijun_60m"]:
+                    gc_tag = f"관문/기준미돌파(기준:{sig60['gijun_60m']:,.0f}·세력:{sig60['seryek_60m']:,.0f})"
+                else:
+                    gc_tag = f"세력선대기(세력:{sig60['seryek_60m']:,.0f}·{sig60['dist_seryek_60m_pct']:+.2f}%)"
+            else:
+                entry_sig_ready = bool(sig60["is_entry_gc_ready"])
+                entry_sig_label = "60m GC"
+                gc_tag = (
+                    f"🔥60m GC({sig60['gc_bars_ago']}봉·+{sig60['price_vs_gc_pct']:.2f}%)"
+                    if sig60["is_entry_gc_ready"]
+                    else (f"GC지남({sig60['gc_bars_ago']}봉)" if sig60["is_gc_bull"] else f"60m DC({sig60['gap_pct']:+.2f}%)")
+                )
+
             rvp_str = (
                 f"RVP:{rvp60:.0f}%({live_ticks_cnt}t/{live_cov_sec:.0f}s·{activity_3m*100:.0f}%활동)"
                 if rvp_valid
@@ -1879,23 +1953,23 @@ class Swing60mBot:
                 f"{gc_tag} | {rvp_str}"
             )
 
-            # 매수 자격: 당일 재매수 금지 + 거래 가능 + 조건검색 + 60m TEMA 5-20 GC + 장초반 안정화 + RVP Hard Gate + 시간대별 RVP/순환매 허들 + 감속 차단
+            # 매수 자격: 당일 재매수 금지 + 거래 가능 + 조건검색 + 60m 세력선 돌파(TEMA5>20) + 장초반 안정화 + RVP Hard Gate + 시간대별 RVP/순환매 허들 + 감속 차단
             if is_sold_today:
-                if sig60["is_entry_gc_ready"] and cond_ok and tradable:
-                    logger.info(f"    ⛔ [{name}] 60m GC 발생했으나 금일 1회 매도 이력으로 당일 재매수 금지")
+                if entry_sig_ready and cond_ok and tradable:
+                    logger.info(f"    ⛔ [{name}] {entry_sig_label} 발생했으나 금일 1회 매도 이력으로 당일 재매수 금지")
                 continue
 
-            if not tradable or not cond_ok or not sig60["is_entry_gc_ready"]:
+            if not tradable or not cond_ok or not entry_sig_ready:
                 continue
 
             stab_blocked, stab_reason = get_open_stabilization_block(now, venue)
             if stab_blocked:
-                logger.info(f"    ⏭️ [{name}] 60m GC 대기 ({stab_reason})")
+                logger.info(f"    ⏭️ [{name}] {entry_sig_label} 대기 ({stab_reason})")
                 continue
 
             if not rvp_valid:
                 logger.info(
-                    f"    ⏭️ [{name}] 60m GC 발생했으나 RVP 워밍업 미충족"
+                    f"    ⏭️ [{name}] {entry_sig_label} 발생했으나 RVP 워밍업 미충족"
                     f"({live_ticks_cnt}/5틱 · {live_cov_sec:.0f}/30s) — Hard Gate 대기"
                 )
                 continue
@@ -1915,7 +1989,7 @@ class Swing60mBot:
 
             if fail_msgs:
                 logger.info(
-                    f"    ⏭️ [{name}] 60m GC 발생했으나 시간대 수급허들[{rvp_req['label']}] 미달"
+                    f"    ⏭️ [{name}] {entry_sig_label} 발생했으나 시간대 수급허들[{rvp_req['label']}] 미달"
                     f"({', '.join(fail_msgs)})로 관망"
                 )
                 continue
@@ -1999,8 +2073,9 @@ class Swing60mBot:
             cond_disp += "(엄격)"
         wl_name = os.path.basename(self._active_watchlist_path)
         wl_mode = "·전용" if self.only_watchlist else ""
+        entry_mode = "방식A:60m세력선돌파(TEMA5>20)" if self.require_seryek_breakout else "TEMA 5-20 GC"
         logger.info(
-            f"🚀 [60분봉 TEMA 5-20 전용 스윙 봇 가동] 주기: {interval_sec}초 | 감시:{wl_name}{wl_mode} | {cond_disp} | "
+            f"🚀 [60분봉 스윙 봇 가동 ({entry_mode})] 주기: {interval_sec}초 | 감시:{wl_name}{wl_mode} | {cond_disp} | "
             f"NXT(08:00~20:00) / KRX(09:00~15:19:30 + 15:40~20:00 애프터 SOR) | 1종목 현금 {self.max_budget_pct:.1f}% 풀매수"
         )
         try:
@@ -2032,6 +2107,7 @@ if __name__ == "__main__":
     parser.add_argument("--strict-condition", action="store_true", help="프리/애프터 포함 전 시간 HTS 조건식 편입 종목만 진입 허용")
     parser.add_argument("--watchlist", type=str, default=None, help="감시종목 JSON 경로 (미지정 시 tomorrow_watchlist.json 활성 시 자동 우선 사용)")
     parser.add_argument("--only-watchlist", action="store_true", help="계좌 내 기존 1주 마커 종목은 감시에서 제외하고 워치리스트 파일 종목만 매매")
+    parser.add_argument("--no-seryek-breakout", action="store_true", help="방식 A(60m 급등관문·기준선 위 세력선 돌파 필수) 해제하고 기존 TEMA 5-20 GC 단독 모드 사용")
     args = parser.parse_args()
 
     _lock_fp = None
@@ -2064,6 +2140,7 @@ if __name__ == "__main__":
         strict_condition=args.strict_condition,
         watchlist_path=args.watchlist,
         only_watchlist=args.only_watchlist,
+        require_seryek_breakout=(not args.no_seryek_breakout),
     )
     if args.once:
         bot.run_cycle()

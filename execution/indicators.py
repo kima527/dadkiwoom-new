@@ -10,6 +10,8 @@ def calculate_tema(series: pd.Series, period: int) -> pd.Series:
     """
     if series is None or len(series) == 0:
         return pd.Series(dtype=float)
+    if period <= 0:
+        return pd.Series(np.nan, index=series.index, dtype=float)
         
     ema1 = series.ewm(span=period, adjust=False).mean()
     ema2 = ema1.ewm(span=period, adjust=False).mean()
@@ -113,6 +115,47 @@ def calculate_theme_gijun_line(df: pd.DataFrame, p_fast: int = 5, p_mid: int = 2
     
     return df
 
+def calculate_theme_seryek_line(
+    df: pd.DataFrame,
+    p_fast: int = 5,
+    p_mid: int = 20,
+    p_slow: int = 60,
+    gate_p1: int = 5,
+    gate_p2: int = 20,
+) -> pd.DataFrame:
+    """
+    수식 4: 세력선 & 60분봉 돌파 신호 (테마급등관문선·기준선 위 + 세력선 상향 돌파)
+      a = avg(c, 5)
+      M = 테마기준선(theme_gijun)
+      세력선 = ValueWhen(1, CrossUp(a, M), a)
+      breakout_signal = (C > 급등관문선) & (C > 기준선) & CrossUp(C, 세력선)
+    """
+    df = df.copy()
+    if 'theme_gate' not in df.columns:
+        df = calculate_theme_gate_line(df, gate_p1, gate_p2)
+    if 'sma5' not in df.columns or 'theme_gijun' not in df.columns:
+        df = calculate_theme_gijun_line(df, p_fast, p_mid, p_slow)
+
+    closes = pd.to_numeric(df['close'], errors='coerce').astype(float)
+    a = pd.to_numeric(df['sma5'], errors='coerce').astype(float)
+    gijun = pd.to_numeric(df['theme_gijun'], errors='coerce').astype(float)
+    gate = pd.to_numeric(df['theme_gate'], errors='coerce').astype(float)
+
+    cross_force = (a.shift(1) <= gijun.shift(1)) & (a > gijun)
+    df['seryek_cross_up'] = cross_force.fillna(False)
+
+    seryek_vals = np.where(cross_force, a, np.nan)
+    seryek_s = pd.Series(seryek_vals, index=df.index).ffill()
+    df['theme_seryek'] = seryek_s
+
+    # 세력선이 최초 생성되는 봉에서는 직전 봉 seryek(shift(1))가 NaN이므로 현 봉 세력선으로 보완해 첫 돌파 누락 방지
+    prev_seryek = seryek_s.shift(1).where(seryek_s.shift(1).notna(), seryek_s)
+    above_base = (closes > gate) & (closes > gijun)
+    cross_price_force = (closes.shift(1) <= prev_seryek) & (closes > seryek_s)
+    df['seryek_breakout_signal'] = (above_base & cross_price_force).fillna(False)
+
+    return df
+
 def detect_gate_inflection(df: pd.DataFrame) -> pd.DataFrame:
     """
     하락변곡을 하던 테마급등관문선이 상승변곡을 시작할 때 감지:
@@ -187,9 +230,167 @@ def calculate_all_60m_indicators(df_60m: pd.DataFrame, p1: int = 5, p2: int = 20
     df = calculate_theme_gate_line(df, p1, p2)
     df = calculate_theme_gate_high(df, p1, p2)
     df = calculate_theme_gijun_line(df, p1, p2, p_slow)
+    df = calculate_theme_seryek_line(df, p_fast=p1, p_mid=p2, p_slow=p_slow, gate_p1=p1, gate_p2=p2)
     df['tema60'] = calculate_tema(df['close'], p_slow)
     df = detect_gate_inflection(df)
     return df
+
+
+def _finite_pos(val: Any) -> float:
+    """NaN/Inf/음수 방어용 양수 float 변환 헬퍼."""
+    try:
+        num = float(val)
+        return num if np.isfinite(num) and num > 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def evaluate_60m_seryek_breakout_setup(
+    df_60m: pd.DataFrame,
+    current_price: Optional[float] = None,
+    near_min_pct: float = -3.5,
+    max_bars_ago: int = 1,
+    p1: int = 5,
+    p2: int = 20,
+    p_slow: int = 60,
+    min_bars: int = 65,
+) -> Dict[str, Any]:
+    """
+    60분봉 방식 A(급등관문선·기준선 위 세력선 돌파) 및 돌파 임박 종목 판별.
+
+    Returns:
+        signal_type: 'BREAKOUT' (최근 max_bars_ago봉 이내 세력선 상향 돌파 + 관문/기준 위 + TEMA 정배열)
+                     'IMMINENT' (세력선 직전 [near_min_pct%, 0%] 이격 + 관문/기준 근접·상회 + 추세/턴어라운드)
+                     ''         (미충족)
+    """
+    empty: Dict[str, Any] = {
+        "passed": False,
+        "signal_type": "",
+        "reason": "insufficient_60m_bars",
+        "close": 0.0,
+        "gate_60m": 0.0,
+        "gijun_60m": 0.0,
+        "seryek_60m": 0.0,
+        "dist_seryek_pct": -999.0,
+        "dist_gijun_pct": -999.0,
+        "dist_gate_pct": -999.0,
+        "tema_fast": 0.0,
+        "tema_slow": 0.0,
+        "is_gc_bull": False,
+        "is_above_gate_gijun": False,
+        "seryek_breakout_now": False,
+        "seryek_breakout_bars_ago": 999,
+        "bars": 0 if df_60m is None else int(len(df_60m)),
+    }
+    if df_60m is None or df_60m.empty or len(df_60m) < min_bars or "close" not in df_60m.columns:
+        return empty
+
+    work = df_60m.sort_index().copy()
+    for col in ("open", "high", "low", "close", "volume"):
+        if col in work.columns:
+            work[col] = pd.to_numeric(work[col], errors="coerce")
+    work = work.dropna(subset=["close"])
+    if len(work) < min_bars:
+        empty["bars"] = int(len(work))
+        return empty
+
+    live_px = _finite_pos(current_price)
+    if live_px > 0:
+        last_idx = work.index[-1]
+        work.loc[last_idx, "close"] = live_px
+        if "high" in work.columns and pd.notna(work.loc[last_idx, "high"]):
+            work.loc[last_idx, "high"] = max(float(work.loc[last_idx, "high"]), live_px)
+        if "low" in work.columns and pd.notna(work.loc[last_idx, "low"]):
+            work.loc[last_idx, "low"] = min(float(work.loc[last_idx, "low"]), live_px)
+
+    ind = calculate_all_60m_indicators(work, p1=p1, p2=p2, p_slow=p_slow)
+    curr = ind.iloc[-1]
+    prev = ind.iloc[-2]
+
+    close = _finite_pos(curr["close"])
+    prev_close = _finite_pos(prev["close"])
+    gate_60m = _finite_pos(curr.get("theme_gate"))
+    gijun_60m = _finite_pos(curr.get("theme_gijun"))
+    seryek_60m = _finite_pos(curr.get("theme_seryek"))
+    tema_fast = float(curr.get("tema_fast", 0.0) or 0.0)
+    prev_tema_fast = float(prev.get("tema_fast", 0.0) or 0.0)
+    tema_slow = float(curr.get("tema_slow", 0.0) or 0.0)
+
+    is_gc_bull = bool(tema_fast > tema_slow)
+    tema_fast_slope = tema_fast - prev_tema_fast
+    is_above_gate_gijun = bool(gate_60m > 0 and gijun_60m > 0 and close > gate_60m and close > gijun_60m)
+
+    dist_seryek_pct = ((close / seryek_60m) - 1.0) * 100.0 if seryek_60m > 0 else -999.0
+    dist_gijun_pct = ((close / gijun_60m) - 1.0) * 100.0 if gijun_60m > 0 else -999.0
+    dist_gate_pct = ((close / gate_60m) - 1.0) * 100.0 if gate_60m > 0 else -999.0
+
+    prev_seryek = _finite_pos(prev.get("theme_seryek"))
+    cross_now = bool(
+        seryek_60m > 0
+        and prev_seryek > 0
+        and prev_close <= prev_seryek
+        and close > seryek_60m
+    )
+
+    lookback = min(len(ind) - 1, max(10, int(max_bars_ago) + 3))
+    breakout_bars_ago = 999
+    if "seryek_breakout_signal" in ind.columns:
+        sig_col = ind["seryek_breakout_signal"]
+        for offset in range(lookback + 1):
+            if bool(sig_col.iloc[-1 - offset]):
+                breakout_bars_ago = offset
+                break
+    elif is_above_gate_gijun and cross_now:
+        breakout_bars_ago = 0
+
+    lines_ready = gate_60m > 0 and gijun_60m > 0 and seryek_60m > 0
+    is_breakout = bool(
+        lines_ready
+        and is_gc_bull
+        and is_above_gate_gijun
+        and close > seryek_60m
+        and breakout_bars_ago <= max(0, int(max_bars_ago))
+    )
+
+    is_imminent = bool(
+        not is_breakout
+        and lines_ready
+        and float(near_min_pct) <= dist_seryek_pct <= 0.0
+        and dist_gijun_pct >= float(near_min_pct)
+        and dist_gate_pct >= float(near_min_pct)
+        and (is_gc_bull or tema_fast_slope > 0)
+    )
+
+    signal_type = "BREAKOUT" if is_breakout else ("IMMINENT" if is_imminent else "")
+    reason = (
+        f"breakout_{breakout_bars_ago}bar"
+        if is_breakout
+        else (
+            f"imminent_{dist_seryek_pct:+.2f}%"
+            if is_imminent
+            else ("lines_not_ready" if not lines_ready else "out_of_setup")
+        )
+    )
+
+    return {
+        "passed": bool(signal_type),
+        "signal_type": signal_type,
+        "reason": reason,
+        "close": round(close, 2),
+        "gate_60m": round(gate_60m, 2),
+        "gijun_60m": round(gijun_60m, 2),
+        "seryek_60m": round(seryek_60m, 2),
+        "dist_seryek_pct": round(dist_seryek_pct, 2),
+        "dist_gijun_pct": round(dist_gijun_pct, 2),
+        "dist_gate_pct": round(dist_gate_pct, 2),
+        "tema_fast": round(tema_fast, 2),
+        "tema_slow": round(tema_slow, 2),
+        "is_gc_bull": is_gc_bull,
+        "is_above_gate_gijun": is_above_gate_gijun,
+        "seryek_breakout_now": bool(is_breakout and (breakout_bars_ago == 0 or cross_now)),
+        "seryek_breakout_bars_ago": int(breakout_bars_ago),
+        "bars": int(len(ind)),
+    }
 
 def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optional[float] = None) -> pd.DataFrame:
     """
