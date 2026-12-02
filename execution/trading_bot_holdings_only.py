@@ -121,10 +121,11 @@ def get_market_session() -> tuple[bool, str, str]:
     """
     현재 시장 운영 세션 반환: (is_active, session_name, exchange_hint)
     
-    세션 정의:
-    1. NXT 프리마켓:  평일 08:00 ~ 08:50 (거래소: NXT, 지정가 전용)
-    2. KRX 정규장:    평일 09:00 ~ 15:30 (거래소: KRX, 시장가/지정가)
-    3. NXT 애프터마켓: 평일 15:40 ~ 20:00 (거래소: NXT, 지정가 전용)
+    세션 정의 (2026년 9월 KRX 애프터마켓 도입 반영):
+    1. NXT 프리마켓:    평일 08:00 ~ 08:50 (거래소: NXT, 지정가 전용)
+    2. KRX 정규장:      평일 09:00 ~ 15:30 (거래소: KRX, 시장가/지정가)
+    3. NXT 애프터마켓:  평일 15:40 ~ 16:00 (거래소: NXT, 지정가 전용)
+    4. 통합 애프터마켓: 평일 16:00 ~ 20:00 (KRX·NXT 구분 없이 보통주 실시간 접속매매, 지정가 전용)
     
     비운영/준비 시간:
     - 08:50 ~ 09:00: 정규장 개장 준비시간 (주문 차단)
@@ -146,9 +147,13 @@ def get_market_session() -> tuple[bool, str, str]:
     if dtime(9, 0, 0) <= cur_t <= dtime(15, 30, 0):
         return True, "KRX 정규장(09:00~15:30)", "KRX"
         
-    # 3. NXT 애프터마켓 (15:40 ~ 20:00)
-    if dtime(15, 40, 0) <= cur_t < dtime(20, 0, 0):
-        return True, "NXT 애프터마켓(15:40~20:00)", "NXT"
+    # 3. NXT 조기 애프터마켓 (15:40 ~ 16:00)
+    if dtime(15, 40, 0) <= cur_t < dtime(16, 0, 0):
+        return True, "NXT 애프터마켓(15:40~16:00)", "NXT"
+
+    # 4. 통합 애프터마켓 (16:00 ~ 20:00 — KRX·NXT 구분 없이 실시간 접속매매)
+    if dtime(16, 0, 0) <= cur_t < dtime(20, 0, 0):
+        return True, "통합 애프터마켓(16:00~20:00)", "AFTER"
         
     # 준비 및 차단 시간대
     if dtime(8, 50, 0) <= cur_t < dtime(9, 0, 0):
@@ -168,13 +173,16 @@ def get_session_volume_target() -> tuple[float, str]:
     ⚡ [세션별 차등 거래량 기준]:
     - NXT 프리마켓 (08:00 ~ 08:50): 전일 대비 1.5%
     - KRX 정규장   (09:00 ~ 15:30): 전일 대비 3.0%
-    - NXT 애프터마켓 (15:40 ~ 20:00): 전일 대비 1.0%
+    - 조기 애프터  (15:40 ~ 16:00): 전일 대비 1.0% (NXT)
+    - 통합 애프터  (16:00 ~ 20:00): 전일 대비 1.0% (KRX+NXT 통합)
     """
     cur_t = datetime.now().time()
     if dtime(8, 0, 0) <= cur_t < dtime(8, 50, 0):
         return 1.5, "NXT 프리마켓(1.5%)"
-    elif dtime(15, 40, 0) <= cur_t < dtime(20, 0, 0):
-        return 1.0, "NXT 애프터마켓(1.0%)"
+    elif dtime(15, 40, 0) <= cur_t < dtime(16, 0, 0):
+        return 1.0, "NXT 조기애프터(1.0%)"
+    elif dtime(16, 0, 0) <= cur_t < dtime(20, 0, 0):
+        return 1.0, "통합 애프터마켓(1.0%)"
     else:
         return 3.0, "KRX 정규장(3.0%)"
 
@@ -327,6 +335,7 @@ class SafeHoldingsThemeGateBot:
         min_cond_stay_sec: float = 30.0,
         watchlist_file: str = "",
         watchlist_codes: Optional[list[str]] = None,
+        auto_top5_upgrade: bool = True,
     ):
         """
         is_real: 키움 실전 API 연동 여부
@@ -338,6 +347,7 @@ class SafeHoldingsThemeGateBot:
         min_cond_stay_sec: 조건식 최소 연속 체류 인증 시간(초, 기본 30초 — 1~5초 휩소 들락날락 차단)
         watchlist_file: 조건검색 대신 감시할 관심종목 JSON/CSV 경로 (예: execution/top5_volatile_watchlist.json)
         watchlist_codes: 직접 지정할 관심종목 코드 리스트 (최대 5개)
+        auto_top5_upgrade: 평일 정규장 마감 후(15:32+) 자동으로 Top 5 관심종목 업그레이드 실행 여부
         """
         self.dry_run = dry_run
         self.condition_name = condition_name or ""
@@ -348,6 +358,10 @@ class SafeHoldingsThemeGateBot:
         self._watchlist_mtime: float = 0.0
         self.watchlist_picks: dict[str, dict] = {}
         self.is_watchlist_mode: bool = bool(self.watchlist_file or self._explicit_watchlist_codes)
+        self.auto_top5_upgrade: bool = bool(auto_top5_upgrade)
+        self._auto_top5_upgrade_time: dtime = dtime(15, 32, 0)
+        self._last_top5_auto_upgrade_date = None
+        self._last_top5_upgrade_attempt_ts: float = 0.0
         # 조건식 중복 포착 집계: 4개 조건식 체류 인증 중복 4·3·2 순으로 나열하여 09:30 기준 Top10 엄선
         self.condition_total = max(1, len({n.strip() for n in str(self.condition_name).split(',') if n.strip()}))
         self.min_overlap = max(1, min(int(min_overlap), self.condition_total))
@@ -847,7 +861,7 @@ class SafeHoldingsThemeGateBot:
             try:
                 _, _, ex_hint = get_market_session()
                 v_ref = getattr(self, '_v_ref_1m_cache', {}).get(code, 0.0)
-                self.strength_engine.on_tick(tick_data, v_ref_1m=v_ref, is_nxt=(ex_hint == "NXT"))
+                self.strength_engine.on_tick(tick_data, v_ref_1m=v_ref, is_nxt=(ex_hint in ("NXT", "AFTER")))
             except Exception as se_err:
                 logger.debug(f"체결강도 엔진 틱 반영 예외 ({code}): {se_err}")
 
@@ -949,6 +963,85 @@ class SafeHoldingsThemeGateBot:
                     logger.warning(f"⚠️ 관심종목 파일을 찾을 수 없습니다: {cand_path}")
         if picks:
             self.watchlist_picks = dict(list(picks.items())[:5])
+        self._sync_auto_upgrade_date_from_file()
+
+    def _sync_auto_upgrade_date_from_file(self):
+        """오늘 정규장 마감(15:32) 이후 이미 Top 5 업그레이드 파일이 생성됐는지 확인해 불필요한 재스캔 방지"""
+        if self._last_top5_auto_upgrade_date is not None:
+            return
+        target_path = self.watchlist_file or os.path.join(CURRENT_DIR, "top5_volatile_watchlist.json")
+        if not os.path.isabs(target_path):
+            abs_p = os.path.join(PROJECT_ROOT, target_path)
+            if os.path.exists(abs_p):
+                target_path = abs_p
+        if not os.path.exists(target_path) or not target_path.lower().endswith(".json"):
+            return
+        try:
+            with open(target_path, "r", encoding="utf-8") as jf:
+                data = json.load(jf)
+            raw_ts = str(data.get("scanned_at", "") or "").strip()
+            if not raw_ts:
+                return
+            scanned_dt = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now()
+            if (
+                scanned_dt.date() == now_dt.date()
+                and scanned_dt.time() >= self._auto_top5_upgrade_time
+                and len(data.get("candidates") or []) >= 1
+            ):
+                self._last_top5_auto_upgrade_date = now_dt.date()
+        except Exception:
+            pass
+
+    def maybe_auto_upgrade_top5(self, now_dt: Optional[datetime] = None) -> bool:
+        """
+        매일 평일 정규장 마감 후(15:32+) 기존 봇의 self.api 세션을 그대로 재사용해
+        Top 5 관심종목을 자동 업그레이드합니다 (토큰 중복 발급 및 8005 충돌 원천 차단).
+        """
+        if not getattr(self, 'auto_top5_upgrade', True):
+            return False
+        if not (self.is_real and self.api):
+            return False
+        cur_dt = now_dt or datetime.now()
+        if cur_dt.weekday() >= 5:
+            return False
+        if cur_dt.time() < self._auto_top5_upgrade_time:
+            return False
+        today_d = cur_dt.date()
+        if self._last_top5_auto_upgrade_date == today_d:
+            return False
+        if getattr(self, 'pending_buy_orders', None):
+            return False
+        now_ts = time.time()
+        if (now_ts - float(getattr(self, '_last_top5_upgrade_attempt_ts', 0.0) or 0.0)) < 60.0:
+            return False
+
+        self._last_top5_upgrade_attempt_ts = now_ts
+        try:
+            try:
+                from execution.find_top5_volatile_stocks import run_find_top5
+            except ImportError:
+                from find_top5_volatile_stocks import run_find_top5
+            logger.info("🔄 [정규장 마감 후 자동 Top 5 업그레이드 시작] 기존 API 세션을 재사용해 상하이격도 Top 5를 갱신합니다...")
+            payload = run_find_top5(
+                top_n=5,
+                include_hts_groups=True,
+                dry_run=False,
+                client=self.api,
+            )
+            cands = (payload or {}).get("candidates") or []
+            if cands:
+                self._last_top5_auto_upgrade_date = today_d
+                self._watchlist_mtime = 0.0
+                if self.is_watchlist_mode:
+                    self._reload_watchlist(force=True)
+                top_summary = ", ".join(f"{m.get('name', '')}({m.get('code', '')}:{float(m.get('score', 0)):.1f})" for m in cands[:5])
+                logger.info(f"✅ [정규장 마감 후 Top 5 자동 업그레이드 완료] {top_summary}")
+                return True
+            logger.warning("⚠️ [Top 5 자동 업그레이드] 통과 종목 0개 — 기존 관심종목 유지 후 60초 뒤 재시도")
+        except Exception as upg_err:
+            logger.warning(f"⚠️ [Top 5 자동 업그레이드 예외] {upg_err} (기존 풀 유지 · 60초 후 재시도)")
+        return False
 
     def _start_condition_ws_daemon(self):
         """백그라운드 데몬 스레드에서 KiwoomWebSocketClient 실시간 조건검색 / 시세전용(0B/0D) 수신 루프 구동"""
@@ -1965,12 +2058,12 @@ class SafeHoldingsThemeGateBot:
                     logger.info(f"   🌗 [{name}({code})] 모의 50% 분할 익절 완료 ➔ 잔여 코어 {rem_q}주 홀딩 & 재불타기 감시(REENTRY_HOLDING)")
                 return
 
-            if exchange_hint == "NXT":
-                sell_order_type = "00"  # NXT 지정가 필수
+            if exchange_hint in ("NXT", "AFTER"):
+                sell_order_type = "00"  # 애프터·프리마켓 지정가 필수 (2026 통합 애프터마켓 포함)
                 best_bid = self.strength_engine.get_state(code).bid1 if hasattr(self, 'strength_engine') else 0.0
                 nxt_sell_price = get_smart_sell_price(sell_price, best_bid=best_bid) or sell_price
                 exec_sell_price = nxt_sell_price
-                logger.info(f"🚨 [실전 매도 발송(NXT 지정가)] [{name}({code})] {order.action} | 세션: {session_name} | 수량: {final_sell_qty}주 (봇 매수분 한정) | 지정가: {exec_sell_price:,.0f}원 | 사유: {order.reason}")
+                logger.info(f"🚨 [실전 매도 발송({exchange_hint} 지정가)] [{name}({code})] {order.action} | 세션: {session_name} | 수량: {final_sell_qty}주 (봇 매수분 한정) | 지정가: {exec_sell_price:,.0f}원 | 사유: {order.reason}")
             else:
                 sell_order_type = "03"  # KRX 정규장 시장가
                 exec_sell_price = sell_price
@@ -1983,7 +2076,7 @@ class SafeHoldingsThemeGateBot:
                     self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                     return
                 logger.info(f"   ✅ [{'50% 분할 익절' if is_partial else '전량 매도'} 접수 완료] 주문번호: {order_no}")
-                if exchange_hint == "NXT" and not self.dry_run and hasattr(self, 'pending_sell_orders'):
+                if exchange_hint in ("NXT", "AFTER") and not self.dry_run and hasattr(self, 'pending_sell_orders'):
                     self.pending_sell_orders[code] = {
                         'order_no': str(order_no),
                         'qty': final_sell_qty,
@@ -2082,7 +2175,7 @@ class SafeHoldingsThemeGateBot:
                         _, _, ex_hint = get_market_session()
                         v_ref = getattr(self, '_v_ref_1m_cache', {}).get(c_code, 0.0)
                         self.strength_engine.seed_from_ka10003(
-                            c_code, ticks, v_ref_1m=v_ref, is_nxt=(ex_hint == "NXT")
+                            c_code, ticks, v_ref_1m=v_ref, is_nxt=(ex_hint in ("NXT", "AFTER"))
                         )
                 except Exception:
                     pass
@@ -2610,6 +2703,7 @@ class SafeHoldingsThemeGateBot:
             )
             self.current_trading_date = today_date
 
+        self.maybe_auto_upgrade_top5()
         self.refresh_holdings()
 
         if not self.strategies:
@@ -2830,7 +2924,7 @@ class SafeHoldingsThemeGateBot:
                     tick_close = candle_1m_close
                 elif candle_2m_close > 0:
                     tick_close = candle_2m_close
-                elif exchange_hint == "NXT" and candle_close > 0:
+                elif exchange_hint in ("NXT", "AFTER") and candle_close > 0:
                     tick_close = candle_close
                 elif acc_price > 0:
                     tick_close = acc_price
@@ -2944,7 +3038,7 @@ class SafeHoldingsThemeGateBot:
                     df_1m,
                     v_ref_1m=v_ref_1m,
                     big_order_streak=b_streak,
-                    is_nxt=(exchange_hint == "NXT"),
+                    is_nxt=(exchange_hint in ("NXT", "AFTER")),
                     opening_3m_mode=is_opening_3m,
                 ) if hasattr(self, 'strength_engine') else {'passed': True}
 
@@ -3341,7 +3435,7 @@ class SafeHoldingsThemeGateBot:
                                 if q_ts > 0 and (time.time() - q_ts) <= 15.0:
                                     mid_q = 0.5 * (ob_st.ask1 + ob_st.bid1)
                                     spread_q = (ob_st.ask1 - ob_st.bid1) / max(mid_q, 1.0)
-                                    max_spread = 0.006 if exchange_hint == "NXT" else 0.005
+                                    max_spread = 0.006 if exchange_hint in ("NXT", "AFTER") else 0.005
                                     if spread_q > max_spread:
                                         logger.info(f"   🚫 [호가 스프레드 과대 차단] [{name}({code})] 스프레드 {spread_q*100:.2f}% > {max_spread*100:.1f}%")
                                         self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
@@ -3542,6 +3636,8 @@ if __name__ == '__main__':
     parser.add_argument("--fixed-qty", type=int, default=2,
                         help="고정 매수 수량 (기본값: 2주, 계좌 예수금 조회 TR 생략)")
     parser.add_argument("--no-ws", action="store_true", help="실시간 조건검색 웹소켓 비활성화")
+    parser.add_argument("--no-auto-top5-upgrade", action="store_true",
+                        help="정규장 마감 후(15:32+) Top 5 관심종목 자동 업그레이드 비활성화")
 
     args = parser.parse_args()
 
@@ -3589,6 +3685,7 @@ if __name__ == '__main__':
         min_cond_stay_sec=args.min_stay_sec,
         watchlist_file=args.watchlist_file,
         watchlist_codes=explicit_wl_codes,
+        auto_top5_upgrade=(not args.no_auto_top5_upgrade),
     )
 
     if args.once:

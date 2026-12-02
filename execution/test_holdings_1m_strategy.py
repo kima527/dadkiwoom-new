@@ -617,6 +617,82 @@ class TestHoldings1mStrategy(unittest.TestCase):
             if os.path.exists(wl_path):
                 os.unlink(wl_path)
 
+    def test_07_aftermarket_session_and_auto_daily_top5_upgrade(self):
+        from datetime import datetime as real_dt
+        from execution.trading_bot_holdings_only import get_market_session
+        import importlib
+        kc_mod = importlib.import_module("kiwoom_client")
+
+        # 1) 2026 통합 애프터마켓 (16:00~20:00): KRX/NXT 모두 실시간 접속매매 (지정가 필수)
+        fake_1605 = real_dt(2026, 12, 2, 16, 5, 0)
+        with patch("execution.trading_bot_holdings_only.datetime") as mock_dt:
+            mock_dt.now.return_value = fake_1605
+            active, name, ex_hint = get_market_session()
+            self.assertTrue(active)
+            self.assertEqual(ex_hint, "AFTER")
+            self.assertIn("통합 애프터마켓", name)
+
+        # KiwoomRealClient routing at 16:05: NXT-enabled -> SOR, KRX-only -> KRX, both forced to limit ("00")
+        rc = kc_mod.KiwoomRealClient.__new__(kc_mod.KiwoomRealClient)
+        rc._nxt_enable_cache = {"005930": True, "104620": False}
+        fake_dt_utc_aware = fake_1605
+        with patch("datetime.datetime") as mock_kc_dt:
+            mock_kc_dt.now.return_value = fake_dt_utc_aware
+            mock_kc_dt.time = kc_mod.datetime.time if hasattr(kc_mod, "datetime") else None
+            ex_nxt, tp_nxt, px_nxt = rc._determine_exchange_and_order_type("03", 70000, stock_code="005930")
+            ex_krx, tp_krx, px_krx = rc._determine_exchange_and_order_type("03", 4830, stock_code="104620")
+            self.assertEqual((ex_nxt, tp_nxt, px_nxt), ("SOR", "00", 70000))
+            self.assertEqual((ex_krx, tp_krx, px_krx), ("KRX", "00", 4830))
+
+        # 2) 평일 정규장 마감 후(15:32+) 자동 Top 5 업그레이드: 봇의 self.api 세션을 재사용하며 1일 1회만 실행
+        api = _MockKiwoomApi()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump({"scanned_at": "2026-12-01 15:35:00", "candidates": [{"code": "999999", "name": "기존주", "score": 50.0}]}, tf)
+            wl_path = tf.name
+
+        try:
+            with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+                bot = SafeHoldingsThemeGateBot(
+                    is_real=True,
+                    dry_run=False,
+                    condition_name="",
+                    enable_ws=False,
+                    fixed_qty=2,
+                    watchlist_file=wl_path,
+                    auto_top5_upgrade=True,
+                )
+            self.assertIsNone(bot._last_top5_auto_upgrade_date)
+
+            # Before 15:32 -> must NOT trigger
+            ran_early = bot.maybe_auto_upgrade_top5(now_dt=real_dt(2026, 12, 2, 15, 29, 0))
+            self.assertFalse(ran_early)
+
+            # After 15:32 -> MUST call run_find_top5 with client=bot.api and reload watchlist_picks cleanly
+            upgraded_payload = {
+                "scanned_at": "2026-12-02 15:32:10",
+                "candidates": [{"code": "104620", "name": "노랑풍선", "score": 82.5}],
+            }
+
+            def _fake_find_top5(**kwargs):
+                self.assertIs(kwargs.get("client"), api)
+                with open(wl_path, "w", encoding="utf-8") as wf:
+                    json.dump(upgraded_payload, wf, ensure_ascii=False)
+                return upgraded_payload
+
+            with patch("execution.find_top5_volatile_stocks.run_find_top5", side_effect=_fake_find_top5) as mock_scan:
+                ran_ok = bot.maybe_auto_upgrade_top5(now_dt=real_dt(2026, 12, 2, 15, 33, 0))
+                self.assertTrue(ran_ok)
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertIn("104620", bot.watchlist_picks)
+                self.assertNotIn("999999", bot.watchlist_picks)
+                # Calling again same day -> must NOT duplicate
+                ran_again = bot.maybe_auto_upgrade_top5(now_dt=real_dt(2026, 12, 2, 16, 10, 0))
+                self.assertFalse(ran_again)
+                self.assertEqual(mock_scan.call_count, 1)
+        finally:
+            if os.path.exists(wl_path):
+                os.unlink(wl_path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

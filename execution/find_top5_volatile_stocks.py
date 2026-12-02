@@ -529,13 +529,60 @@ def _prescreen_stage2_ka10095(
     return quotes
 
 
+def _detect_venue_info(client: RealAPIAdapter, code: str) -> Tuple[str, bool, str]:
+    """2026 통합 애프터마켓 체제 반영 거래가능 세션 및 NXT 지원 여부 판정 (ka10100 글로벌 리미터 경유)"""
+    nxt_ok = False
+    try:
+        rc = getattr(client, "real_client", None)
+        if rc is not None and hasattr(rc, "is_nxt_enabled"):
+            nxt_ok = bool(rc.is_nxt_enabled(code))
+        elif rc is not None and hasattr(rc, "stock_info_api"):
+            res = rc.stock_info_api.stock_information_inquiry_request_ka10100(stock_code=code)
+            if isinstance(res, dict):
+                nxt_ok = str(res.get("nxtEnable", "") or "").strip().upper() == "Y"
+    except Exception:
+        nxt_ok = False
+    if nxt_ok:
+        return "NXT+KRX", True, "08:00~20:00(NXT+KRX통합)"
+    return "KRX", False, "09:00~15:30+16:00~20:00(KRX애프터)"
+
+
+def _was_updated_after_close_today(json_path: str = TOP5_JSON_PATH) -> bool:
+    """오늘 정규장 마감(15:30) 이후 이미 Top 5 파일이 업그레이드되었는지 확인."""
+    if not os.path.exists(json_path):
+        return False
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_ts = str(data.get("scanned_at", "") or "").strip()
+        if not raw_ts:
+            return False
+        scanned_dt = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M:%S")
+        now_dt = datetime.now()
+        return (
+            scanned_dt.date() == now_dt.date()
+            and scanned_dt.time() >= datetime.strptime("15:30:00", "%H:%M:%S").time()
+            and len(data.get("candidates") or []) >= 1
+        )
+    except Exception:
+        return False
+
+
 def run_find_top5(
     top_n: int = 5,
     deep_limit: int = 25,
     include_hts_groups: bool = True,
     dry_run: bool = False,
+    client: Optional[RealAPIAdapter] = None,
+    skip_if_updated_today: bool = False,
 ) -> Dict[str, Any]:
-    client = RealAPIAdapter()
+    if skip_if_updated_today and _was_updated_after_close_today():
+        logger.info("⏭️ 오늘 정규장 마감 이후 Top 5 업그레이드가 이미 완료되어 재실행을 스킵합니다 (토큰 보호).")
+        with open(TOP5_JSON_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    if client is None:
+        client = RealAPIAdapter()
 
     # 계좌 기존 보유/관심 1주 종목 보호용 제외 세트 확보
     protected_codes: set = set()
@@ -585,12 +632,15 @@ def run_find_top5(
                 logger.info(f"   ⏭️ [{idx}/{len(finalists)}] {nm}({cc}) 제외: {rs}")
                 continue
 
-            venue = detect_venue(client, cc, known_venues)
+            venue, nxt_enabled, session_scope = _detect_venue_info(client, cc)
             res.update(
                 {
                     "name": nm,
                     "market": stocks[cc]["market"],
                     "venue": venue,
+                    "nxt_enabled": nxt_enabled,
+                    "aftermarket_tradable": True,
+                    "session_scope": session_scope,
                     "sources": sources_map.get(cc, []),
                     "hts_groups": code_to_groups.get(cc, [])[:5],
                     "prelim_score": q["prelim_score"],
@@ -598,7 +648,7 @@ def run_find_top5(
             )
             passed_list.append(res)
             logger.info(
-                f"   ✅ [{idx}/{len(finalists)}] {nm}({cc})[{venue}] "
+                f"   ✅ [{idx}/{len(finalists)}] {nm}({cc})[{session_scope}] "
                 f"총점 {res['score']:.1f} (이격:{res['s1_daily_disparity']:.1f}/1m파동:{res['s2_1m_wave_amp']:.1f}/"
                 f"통로:{res['s3_line_headroom']:.1f}/추세:{res['s4_wave_bull_bias']:.1f}) | "
                 f"금일진폭:{res['day_range_pct']:.1f}%·10일진폭:{res['avg10d_range_pct']:.1f}%·수급:{res['tv0_eok']:.0f}억"
@@ -620,7 +670,7 @@ def run_find_top5(
     now_dt = datetime.now()
 
     payload = {
-        "description": "3인 AI 매니저 합의 기반 조건검색 무의존 상하이격도 Top 5 관심종목 (1분봉 전략 최적화)",
+        "description": "3인 AI 매니저 합의 기반 조건검색 무의존 상하이격도 Top 5 관심종목 (1분봉 전략 · 2026 통합 애프터마켓 호환)",
         "scanned_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "source": "multi_tr_no_condition_ai_panel",
         "universe_counts": {
@@ -633,8 +683,9 @@ def run_find_top5(
         },
         "fail_counts": fail_counts,
         "codes": {m["code"]: m["name"] for m in top5},
-        "krx_only_codes": {m["code"]: m["name"] for m in top5 if m["venue"] == "KRX"},
-        "nxt_codes": {m["code"]: m["name"] for m in top5 if m["venue"] == "NXT"},
+        "aftermarket_codes": {m["code"]: m["name"] for m in top5},
+        "krx_only_codes": {m["code"]: m["name"] for m in top5 if not m.get("nxt_enabled")},
+        "nxt_codes": {m["code"]: m["name"] for m in top5 if m.get("nxt_enabled")},
         "candidates": top5,
     }
 
@@ -643,7 +694,7 @@ def run_find_top5(
     print("-" * 116)
     for rk, m in enumerate(top5, start=1):
         print(
-            f" {rk}. [{m['name']}({m['code']})][{m['venue']}/{m['market']}] "
+            f" {rk}. [{m['name']}({m['code']})][{m['market']}/{m['session_scope']}] "
             f"총점:{m['score']:>5.1f} | 종가:{m['close']:>8,.0f}({m['day_ret_pct']:+5.2f}%) | "
             f"당일진폭:{m['day_range_pct']:>5.1f}% · 10일진폭:{m['avg10d_range_pct']:>5.1f}% · 1mATR:{m['atr_1m_pct']:>4.2f}% | "
             f"20일격:{m['disp20_pct']:+5.1f}% | 여유폭:{m['corridor_eff_pct']:>4.2f}% | RSI:{m['rsi14_1m']:>4.1f} | "
@@ -655,7 +706,7 @@ def run_find_top5(
         with open(TOP5_JSON_PATH, "w", encoding="utf-8") as jf:
             json.dump(payload, jf, ensure_ascii=False, indent=2)
         fieldnames = [
-            "순위", "종목코드", "종목명", "시장", "거래소", "총점",
+            "순위", "종목코드", "종목명", "시장", "거래가능세션", "애프터마켓(16~20)", "총점",
             "현재가", "등락률(%)", "당일상하진폭(%)", "10일평균진폭(%)", "일봉ATR(%)",
             "1분봉ATR(%)", "20일이격도(%)", "지표통로여유폭(%)", "수수료극복비(배)",
             "1분고가선", "1분세력선", "1분기준선", "1분RSI14", "1분정배열비율(%)",
@@ -671,7 +722,8 @@ def run_find_top5(
                         "종목코드": m["code"],
                         "종목명": m["name"],
                         "시장": m["market"],
-                        "거래소": m["venue"],
+                        "거래가능세션": m["session_scope"],
+                        "애프터마켓(16~20)": "가능",
                         "총점": m["score"],
                         "현재가": int(round(m["close"])),
                         "등락률(%)": m["day_ret_pct"],
@@ -703,6 +755,7 @@ if __name__ == "__main__":
     parser.add_argument("--top-n", type=int, default=5, help="선별할 종목 수 (기본 5)")
     parser.add_argument("--deep-limit", type=int, default=25, help="1분봉 정밀 분석 대상 수 (기본 25)")
     parser.add_argument("--no-hts", action="store_true", help="HTS 날짜별 그룹 시드 제외")
+    parser.add_argument("--skip-if-updated-today", action="store_true", help="금일 정규장 마감 이후 이미 갱신된 경우 재실행 스킵")
     parser.add_argument("--dry-run", action="store_true", help="파일 저장 없이 콘솔 출력만 수행")
     args = parser.parse_args()
     run_find_top5(
@@ -710,4 +763,5 @@ if __name__ == "__main__":
         deep_limit=args.deep_limit,
         include_hts_groups=(not args.no_hts),
         dry_run=args.dry_run,
+        skip_if_updated_today=args.skip_if_updated_today,
     )

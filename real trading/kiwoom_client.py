@@ -577,38 +577,60 @@ class KiwoomRealClient:
             logger.error(f"Error fetching top fluctuation rates: {e}")
             return {}
 
-    def _determine_exchange_and_order_type(self, order_type: str, price: float = None) -> tuple:
+    def is_nxt_enabled(self, stock_code: str) -> bool:
+        """ka10100 기반 종목별 NXT(대체거래소) 거래 가능 여부 조회 및 캐싱"""
+        clean_code = self._sanitize_code(stock_code)
+        if not hasattr(self, "_nxt_enable_cache"):
+            self._nxt_enable_cache = {}
+        if clean_code in self._nxt_enable_cache:
+            return self._nxt_enable_cache[clean_code]
+        enabled = False
+        try:
+            res = self.stock_info_api.stock_information_inquiry_request_ka10100(stock_code=clean_code)
+            if res and isinstance(res, dict):
+                enabled = str(res.get("nxtEnable", "") or "").strip().upper() == "Y"
+        except Exception:
+            enabled = False
+        self._nxt_enable_cache[clean_code] = enabled
+        return enabled
+
+    def _determine_exchange_and_order_type(self, order_type: str, price: float = None, stock_code: str = None) -> tuple:
         """
-        실전 NXT 대체거래소 세션 시간대에 맞춰 적합한 거래소 구분 및 주문타입을 매핑합니다.
-        주문 API의 dmst_stex_tp는 문자열 "KRX" 또는 "NXT"를 사용해야 합니다.
+        2026년 9월 KRX 애프터마켓(16:00~20:00) 도입 이후 세션별 거래소 및 주문타입 매핑:
+        - 08:00~08:50: NXT 프리마켓 (NXT, 지정가)
+        - 09:00~15:30: KRX 정규장 (KRX, 시장가/지정가)
+        - 15:40~16:00: NXT 애프터마켓 단독 구간 (NXT, 지정가)
+        - 16:00~20:00: KRX·NXT 통합 애프터마켓 (NXT 가능종목은 SOR / KRX 전용종목은 KRX, 지정가 '00' 필수)
         """
         import datetime
         from datetime import timezone, timedelta
-        
+
         kst = timezone(timedelta(hours=9))
         now = datetime.datetime.now(kst)
         current_time = now.time()
-        
+
         t_0800 = datetime.time(8, 0, 0)
         t_0850 = datetime.time(8, 50, 0)
         t_1540 = datetime.time(15, 40, 0)
+        t_1600 = datetime.time(16, 0, 0)
         t_2000 = datetime.time(20, 0, 0)
-        
+
         is_pre_market = (t_0800 <= current_time < t_0850)
-        is_after_market = (t_1540 <= current_time < t_2000)
-        
-        # 프리마켓, 애프터마켓 거래 시 지정가('00') 강제 전환 및 거래소 구분 'NXT'
-        if (is_pre_market or is_after_market):
-            if order_type in ("3", "03"):
-                if price is not None:
-                    logger.info("Extended trading hours session detected. Converting Market order to Limit order and setting exchange to 'NXT'.")
-                    return "NXT", "00", price
-                else:
-                    logger.warning("Extended hours detected but no price was provided for conversion. Fallback to limit and 'NXT'.")
-                    return "NXT", order_type, price
+        is_nxt_only_after = (t_1540 <= current_time < t_1600)
+        is_unified_after = (t_1600 <= current_time < t_2000)
+
+        if is_pre_market or is_nxt_only_after:
+            actual_type = "00" if order_type in ("3", "03") and price is not None else order_type
+            return "NXT", actual_type, price
+
+        if is_unified_after:
+            actual_type = "00" if order_type in ("3", "03") and price is not None else order_type
+            if stock_code:
+                ex = "SOR" if self.is_nxt_enabled(stock_code) else "KRX"
             else:
-                return "NXT", order_type, price
-                
+                ex = "SOR"
+            return ex, actual_type, price
+
         return "KRX", order_type, price
 
     def place_buy_order(self, stock_code: str, quantity: int, price: float = None, order_type: str = "3", exchange_override: str = None) -> dict:
@@ -620,7 +642,7 @@ class KiwoomRealClient:
         # 🛡️ [물리적 방어막: AI 무단 수정 방지 락] 🛡️
         assert "_AL" not in clean_code, "[AI CONTEXT LOCK] FATAL: '_AL' suffix must be stripped before sending a BUY order!"
         
-        dmst_stex_tp, actual_order_type, actual_price = self._determine_exchange_and_order_type(order_type, price)
+        dmst_stex_tp, actual_order_type, actual_price = self._determine_exchange_and_order_type(order_type, price, stock_code=clean_code)
         if exchange_override:
             dmst_stex_tp = str(exchange_override).strip().upper()
             if dmst_stex_tp in ("NXT", "SOR") and actual_order_type in ("3", "03") and price is not None:
@@ -654,7 +676,7 @@ class KiwoomRealClient:
         # 🛡️ [물리적 방어막: AI 무단 수정 방지 락] 🛡️
         assert "_AL" not in clean_code, "[AI CONTEXT LOCK] FATAL: '_AL' suffix must be stripped before sending a SELL order!"
         
-        dmst_stex_tp, actual_order_type, actual_price = self._determine_exchange_and_order_type(order_type, price)
+        dmst_stex_tp, actual_order_type, actual_price = self._determine_exchange_and_order_type(order_type, price, stock_code=clean_code)
         if exchange_override:
             dmst_stex_tp = str(exchange_override).strip().upper()
             if dmst_stex_tp in ("NXT", "SOR") and actual_order_type in ("3", "03") and price is not None:
@@ -1227,12 +1249,16 @@ class KiwoomRealClient:
             if not result or result.get("return_code") != 0:
                 return None
                 
+            def _safe_hoga_num(raw_v) -> float:
+                s = str(raw_v or "").replace(",", "").replace("+", "").replace("-", "").strip()
+                return float(s) if s else 0.0
+
             return {
-                "best_ask": float(result.get("sel_fpr_bid", "0").replace("+", "").replace("-", "")), # 최우선 매도호가
-                "best_bid": float(result.get("buy_fpr_bid", "0").replace("+", "").replace("-", ""))  # 최우선 매수호가
+                "best_ask": _safe_hoga_num(result.get("sel_fpr_bid")), # 최우선 매도호가
+                "best_bid": _safe_hoga_num(result.get("buy_fpr_bid")), # 최우선 매수호가
             }
         except Exception as e:
-            logger.error(f"Error fetching NXT hoga for {stock_code}: {e}")
+            logger.debug(f"NXT hoga unavailable for {stock_code}: {e}")
             return None
 
     def get_hoga_ask_volume(self, stock_code: str) -> dict:
@@ -1250,20 +1276,22 @@ class KiwoomRealClient:
             result = mc.stock_quote_request_ka10004(stock_code=data_code)
             if not result or result.get("return_code") != 0:
                 return None
-                
+
+            def _h_num(raw_v) -> float:
+                s = str(raw_v or "").replace(",", "").replace("+", "").replace("-", "").strip()
+                return float(s) if s else 0.0
+
             ask_amount = 0.0
             
             # 1호가
-            price1 = abs(float(result.get("sel_fpr_bid", "0").replace("+", "").replace("-", "")))
-            vol1 = float(result.get("sel_fpr_req", "0"))
+            price1 = abs(_h_num(result.get("sel_fpr_bid")))
+            vol1 = abs(_h_num(result.get("sel_fpr_req")))
             ask_amount += (price1 * vol1)
             
             # 2~5호가
             for i in range(2, 6):
-                p_str = result.get(f"sel_{i}th_pre_bid", "0").replace("+", "").replace("-", "")
-                v_str = result.get(f"sel_{i}th_pre_req", "0")
-                price = abs(float(p_str))
-                vol = float(v_str)
+                price = abs(_h_num(result.get(f"sel_{i}th_pre_bid")))
+                vol = abs(_h_num(result.get(f"sel_{i}th_pre_req")))
                 ask_amount += (price * vol)
                 
             return {
@@ -1332,7 +1360,7 @@ class KiwoomRealClient:
         미체결 주문을 취소합니다.
         """
         clean_code = self._sanitize_code(stock_code)
-        dmst_stex_tp, _, _ = self._determine_exchange_and_order_type("0")
+        dmst_stex_tp, _, _ = self._determine_exchange_and_order_type("0", stock_code=clean_code)
         if exchange_override:
             dmst_stex_tp = str(exchange_override).strip().upper()
         logger.warning(f"⚠️ SENDING CANCEL ORDER: No={order_no}, Code={clean_code}, Qty={cancel_qty}, Exchange={dmst_stex_tp}")
