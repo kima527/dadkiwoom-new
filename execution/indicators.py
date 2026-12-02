@@ -432,10 +432,11 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
         if cp < float(df.iat[last_pos, df.columns.get_loc('low')]):
             df.iat[last_pos, df.columns.get_loc('low')] = cp
 
-    # 1) 상단 차트 지표: 1.테마급등관문선(theme_gate), 테마고가선(theme_gate_high), 2.WMA급등관문선(wma_gate), 3.WMA급등고가선(wma_gate_high), 4.기준선(theme_gijun)
+    # 1) 상단 차트 지표: 1.테마급등관문선(theme_gate), 테마고가선(theme_gate_high), 2.WMA급등관문선(wma_gate), 3.WMA급등고가선(wma_gate_high), 4.기준선(theme_gijun), 5.세력선(theme_seryek)
     df = calculate_theme_gate_line(df, p1=5, p2=20)
     df = calculate_theme_gate_high(df, p1=5, p2=20)
     df = calculate_theme_gijun_line(df, p_fast=5, p_mid=20, p_slow=60)
+    df = calculate_theme_seryek_line(df, p_fast=5, p_mid=20, p_slow=60, gate_p1=5, gate_p2=20)
     df = detect_gate_inflection(df)
 
     df['wma5'] = calculate_wma(df['close'], 5)
@@ -563,8 +564,39 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     
     # 5 < 20 데드크로스/꺾임 신호
     df['is_tema_dead_5_20'] = df['tema5'] < df['tema20']
-    
+    df['is_tema5_20_bull'] = df['tema5'] > df['tema20']
+
+    prev_c = df['close'].shift(1)
+    prev_gh = df['theme_gate_high'].shift(1)
+    df['is_gate_high_breakout'] = (
+        df['theme_gate_high'].notna()
+        & (df['theme_gate_high'] > 0)
+        & (df['close'] > df['theme_gate_high'])
+        & ((prev_c <= prev_gh) | prev_gh.isna())
+    )
+
+    df['rsi14'] = calculate_rsi(df['close'], period=14)
+    prev_rsi = df['rsi14'].shift(1)
+    df['is_rsi70_cross_up'] = (prev_rsi <= 70.0) & (df['rsi14'] > 70.0)
+    df['is_rsi_above_70'] = df['rsi14'] >= 70.0
+
     return df
+
+
+def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder RSI(14) 계산 (키움 HTS 기본 RSI 수식 호환)"""
+    delta = series.astype(float).diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    both_zero = (avg_gain == 0.0) & (avg_loss == 0.0)
+    gain_only = (avg_gain > 0.0) & (avg_loss == 0.0)
+    rsi = rsi.where(~gain_only, 100.0)
+    rsi = rsi.where(~both_zero, 50.0)
+    return rsi.fillna(50.0)
 
 
 calculate_1m_tema_indicators = calculate_120t_tema_indicators
