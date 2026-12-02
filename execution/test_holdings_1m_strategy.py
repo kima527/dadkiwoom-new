@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -16,6 +18,7 @@ for p in (PROJECT_ROOT, CURRENT_DIR):
 from execution.indicators import calculate_1m_tema_indicators, calculate_rsi
 from execution.strategy import ThemeGate60mStrategy, StrategyState
 from execution.trading_bot_holdings_only import SafeHoldingsThemeGateBot
+from execution.find_top5_volatile_stocks import score_1m_volatility_candidate
 
 
 def _make_1m_bars_from_closes(closes: list[float], highs=None, lows=None, opens=None, start_dt=None) -> pd.DataFrame:
@@ -453,6 +456,166 @@ class TestHoldings1mStrategy(unittest.TestCase):
             self.assertEqual(api.sell_orders[1]["qty"], 1)
             self.assertNotIn("005930", api.holdings)
             self.assertIsNone(bot.focus_stock_code)
+
+    def test_05_top5_volatile_scorer_rejects_dumps_and_ranks_upward_range(self):
+        # Construct realistic 25 daily bars with wide upper-lower range and strong liquidity
+        d_rows = []
+        for i in range(25):
+            base = 8000.0 + i * 120.0
+            d_rows.append(
+                {
+                    "date": f"202611{i+1:02d}",
+                    "open": base,
+                    "high": base * 1.10,
+                    "low": base * 0.96,
+                    "close": base * 1.07,
+                    "volume": 2_500_000.0,
+                }
+            )
+        df_daily_bull = pd.DataFrame(d_rows)
+
+        # Construct 180 1m bars creating golden wave -> breakout
+        base = [10000 - i * 4 for i in range(60)]
+        wave1 = [9760 + i * 28 for i in range(40)]
+        pullback = [10840 - i * 14 for i in range(30)]
+        surge = [10420 + i * 32 for i in range(50)]
+        df_1m_bull = _make_1m_bars_from_closes(base + wave1 + pullback + surge)
+
+        res_ok = score_1m_volatility_candidate(
+            "104620",
+            df_daily_bull,
+            df_1m_bull,
+            current_price=float(df_1m_bull["close"].iloc[-1]),
+            quote_meta={"day_ret_pct": 7.5, "supply_eok": 350.0, "sel_bid": 100},
+        )
+        self.assertTrue(res_ok["passed"], f"Expected constructive volatile setup to pass, got {res_ok}")
+        self.assertGreater(res_ok["score"], 60.0)
+
+        # Reject falling/dump ret
+        res_dump = score_1m_volatility_candidate(
+            "999001",
+            df_daily_bull,
+            df_1m_bull,
+            current_price=float(df_1m_bull["close"].iloc[-1]),
+            quote_meta={"day_ret_pct": -5.5, "supply_eok": 350.0, "sel_bid": 100},
+        )
+        self.assertFalse(res_dump["passed"])
+
+        # Reject overheated near limit-up (+26%)
+        res_hot = score_1m_volatility_candidate(
+            "999002",
+            df_daily_bull,
+            df_1m_bull,
+            current_price=float(df_1m_bull["close"].iloc[-1]),
+            quote_meta={"day_ret_pct": 26.0, "supply_eok": 350.0, "sel_bid": 100},
+        )
+        self.assertFalse(res_hot["passed"])
+
+        # Reject low-liquidity microcap (< 100 eok)
+        df_daily_thin = df_daily_bull.copy()
+        df_daily_thin["volume"] = 1_000.0
+        res_thin = score_1m_volatility_candidate(
+            "999003",
+            df_daily_thin,
+            df_1m_bull,
+            current_price=float(df_1m_bull["close"].iloc[-1]),
+            quote_meta={"day_ret_pct": 8.0, "supply_eok": 20.0, "sel_bid": 100},
+        )
+        self.assertFalse(res_thin["passed"])
+        self.assertEqual(res_thin["reason"], "low_liquidity_lt_100eok")
+
+    def test_06_watchlist_mode_skips_condition_and_protects_base_holdings(self):
+        api = _MockKiwoomApi()
+        api.last_holdings_fetch_ok = True
+        # Existing 1-share account marker ("003350") must NEVER be traded or added to watchlist buys
+        api.holdings["003350"] = {"name": "한국화장품제조", "qty": 1, "buy_price": 15000.0, "current_price": 15190.0}
+
+        row_60m, df_daily = _dummy_60m_and_daily()
+        api.df_60m = pd.DataFrame(
+            [
+                {"open": 9900, "high": 10100, "low": 9850, "close": 10050, "volume": 200000, "datetime": "20261202100000"}
+                for _ in range(30)
+            ]
+        )
+        api.df_daily = df_daily
+        api.df_120t = _make_1m_bars_from_closes([10200.0] * 30)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(
+                {
+                    "candidates": [
+                        {"code": "104620", "name": "노랑풍선", "score": 82.5},
+                        {"code": "003350", "name": "한국화장품제조", "score": 80.9},
+                    ]
+                },
+                tf,
+                ensure_ascii=False,
+            )
+            wl_path = tf.name
+
+        try:
+            with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+                bot = SafeHoldingsThemeGateBot(
+                    is_real=True,
+                    dry_run=False,
+                    condition_name="",
+                    enable_ws=False,
+                    fixed_qty=2,
+                    watchlist_file=wl_path,
+                )
+            self.assertTrue(bot.is_watchlist_mode)
+            self.assertEqual(list(bot.watchlist_picks.keys()), ["104620", "003350"])
+
+            def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc60=False):
+                return {
+                    "open": o, "high": h, "low": l, "close": c,
+                    "tema5": t5, "tema20": t20, "tema60": t60, "tema120": t120,
+                    "theme_gate_high": gh, "theme_seryek": sr, "theme_gijun": gj,
+                    "rsi14": rsi, "gate_cross_up": gc5, "is_tema60_120_dc": dc60,
+                }
+
+            bars = [_row(10000, 9980, 10010, 9970, 9960, 9980, 9950, 9900, 10100, 10400, 10800, 52.0) for _ in range(18)]
+            bars.append(_row(10080, 10010, 10100, 10000, 10040, 10010, 9980, 9920, 10100, 10400, 10800, 57.0, gc5=True))
+            bars.append(_row(10200, 10100, 10220, 10090, 10130, 10050, 10020, 9950, 10100, 10400, 10800, 64.0))
+
+            mock_60m_calc = pd.DataFrame([row_60m] * 30)
+            mock_daily_calc = df_daily.copy()
+            mock_daily_calc["daily_dead_cross"] = False
+            mock_daily_calc["daily_trend_bull"] = True
+
+            with (
+                patch("execution.trading_bot_holdings_only.get_market_session", return_value=(True, "KRX정규장", "KRX")),
+                patch("execution.trading_bot_holdings_only.calculate_all_60m_indicators", return_value=mock_60m_calc),
+                patch("execution.trading_bot_holdings_only.calculate_daily_tema_deadcross", return_value=mock_daily_calc),
+                patch("execution.trading_bot_holdings_only.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+                patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+                patch.object(bot, "evaluate_liquidity_activity", return_value=(True, "OK")),
+            ):
+                api.df_1m = _patched_indicators_df(bars)
+                bot.run_cycle()
+                # Existing holding 003350 must remain completely untouched in base_holdings_qty
+                self.assertEqual(bot.base_holdings_qty.get("003350"), 1)
+                self.assertNotIn("003350", bot.strategies)
+                self.assertEqual(api.holdings["003350"]["qty"], 1)
+                # 104620 enters BUY_1 cleanly without condition search
+                self.assertEqual(len(api.buy_orders), 1)
+                self.assertEqual(api.buy_orders[0]["code"], "104620")
+                self.assertEqual(api.buy_orders[0]["qty"], 1)
+
+                # Simulate transient get_account_holdings failure before sell -> position must NOT be wiped!
+                api.last_holdings_fetch_ok = False
+                bars.append(_row(10850, 10350, 10870, 10340, 10550, 10280, 10150, 10020, 10100, 10400, 10800, 80.0))
+                api.df_1m = _patched_indicators_df(bars)
+                api.df_120t = _make_1m_bars_from_closes([10850.0] * 30)
+                bot._m1_cache.clear()
+                bot._last_account_refresh_time = 0.0
+                bot.run_cycle()
+                self.assertIn("104620", bot.strategies)
+                self.assertEqual(bot.strategies["104620"].position.state, StrategyState.FIRST_BUY_DONE)
+                self.assertEqual(bot.strategies["104620"].position.total_qty, 1)
+        finally:
+            if os.path.exists(wl_path):
+                os.unlink(wl_path)
 
 
 if __name__ == "__main__":

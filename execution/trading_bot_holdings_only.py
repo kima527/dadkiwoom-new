@@ -12,6 +12,8 @@ trading_bot_holdings_only.py - 키움 실시간 조건검색 전용 1종목 집�
 
 import os
 import sys
+import csv
+import json
 import time
 import copy
 import asyncio
@@ -322,23 +324,32 @@ class SafeHoldingsThemeGateBot:
         enable_ws: bool = True,
         min_overlap: int = 2,
         fixed_qty: int = 2,
-        min_cond_stay_sec: float = 30.0
+        min_cond_stay_sec: float = 30.0,
+        watchlist_file: str = "",
+        watchlist_codes: Optional[list[str]] = None,
     ):
         """
         is_real: 키움 실전 API 연동 여부
         dry_run: True이면 신호는 계산하되 실제 주문 전송만 건너뜀 (안전 모의 테스트용)
-        condition_name: 키움 실시간 조건검색식 이름 (기본값: 'Traiding,traiding,Traiding1,traiding1')
-        enable_ws: 키움 실시간 조건검색 웹소켓 수신 데몬 활성화 여부
+        condition_name: 키움 실시간 조건검색식 이름 (빈 문자열이면 조건검색 미사용 · 시세전용 웹소켓 가동)
+        enable_ws: 키움 웹소켓(0B 체결 / 0D 호가 / 조건검색) 수신 데몬 활성화 여부
         min_overlap: 신규 매수 허용 최소 조건식 중복 포착 수 (기본 2 = 중복 4·3·2순 Top10 엄선)
         fixed_qty: 고정 매수 수량 (기본값: 2주, 계좌 예수금 조회 TR 생략)
         min_cond_stay_sec: 조건식 최소 연속 체류 인증 시간(초, 기본 30초 — 1~5초 휩소 들락날락 차단)
+        watchlist_file: 조건검색 대신 감시할 관심종목 JSON/CSV 경로 (예: execution/top5_volatile_watchlist.json)
+        watchlist_codes: 직접 지정할 관심종목 코드 리스트 (최대 5개)
         """
         self.dry_run = dry_run
-        self.condition_name = condition_name
+        self.condition_name = condition_name or ""
         self.fixed_qty = fixed_qty
         self.min_cond_stay_sec = max(0.0, float(min_cond_stay_sec))
+        self.watchlist_file = str(watchlist_file or "").strip()
+        self._explicit_watchlist_codes = [self._normalize_stock_code(c) for c in (watchlist_codes or []) if c]
+        self._watchlist_mtime: float = 0.0
+        self.watchlist_picks: dict[str, dict] = {}
+        self.is_watchlist_mode: bool = bool(self.watchlist_file or self._explicit_watchlist_codes)
         # 조건식 중복 포착 집계: 4개 조건식 체류 인증 중복 4·3·2 순으로 나열하여 09:30 기준 Top10 엄선
-        self.condition_total = max(1, len({n.strip() for n in str(condition_name).split(',') if n.strip()}))
+        self.condition_total = max(1, len({n.strip() for n in str(self.condition_name).split(',') if n.strip()}))
         self.min_overlap = max(1, min(int(min_overlap), self.condition_total))
         self.enable_ws = enable_ws and HAS_WS_CLIENT
         if is_real and not HAS_REAL_API:
@@ -350,12 +361,17 @@ class SafeHoldingsThemeGateBot:
 
         logger.info("==================================================")
         if self.dry_run:
-            logger.info(" 🛡️ [실전 계좌 연동 + 모의 안전 모드(DRY-RUN)] 실계좌 잔고 + 09:30 조건검색 Top10(중복 4·3·2순) 감시 (주문 미전송)")
+            wl_tag = "관심종목 Top5(조건검색 제외)" if self.is_watchlist_mode else "09:30 조건검색 Top10(중복 4·3·2순)"
+            logger.info(f" 🛡️ [실전 계좌 연동 + 모의 안전 모드(DRY-RUN)] 실계좌 잔고 + {wl_tag} 감시 (주문 미전송)")
         elif self.is_real:
             qty_tag = f"고정 {self.fixed_qty}주 실전 매매 (예수금 TR 생략)" if self.fixed_qty > 0 else "예수금 100% 매매"
+            src_tag = (
+                f"🎯 AI 선별 관심종목 Top5({os.path.basename(self.watchlist_file) or '직접지정'}, 조건검색 미사용)"
+                if self.is_watchlist_mode
+                else f"실시간 조건검색({self.condition_name}) 중복 4·3·2순 Top10 엄선"
+            )
             logger.info(
-                f" 🚀 [키움 실전 계좌 거래 모드] {qty_tag} + 실시간 조건검색({self.condition_name}) "
-                f"중복 4·3·2순 Top10 엄선 + 1분봉 TEMA 5-20 GC 관심(급등관문고가선 50% + RSI70 50%) / 세력선->기준선 50% 익절(미돌파 전량) · 절대손절 TEMA 60-120 DC"
+                f" 🚀 [키움 실전 계좌 거래 모드] {qty_tag} + {src_tag} + 1분봉 TEMA 5-20 GC 관심(급등관문고가선 50% + RSI70 50%) / 세력선->기준선 50% 익절(미돌파 전량) · 절대손절 TEMA 60-120 DC"
             )
         else:
             logger.info(" 🧪 [시뮬레이션 모드] 가상 데이터 모드")
@@ -430,6 +446,9 @@ class SafeHoldingsThemeGateBot:
             '425040': '티이엠씨',
             '476830': '알지노믹스',
         }
+
+        if self.is_watchlist_mode:
+            self._reload_watchlist(force=True)
 
         if self.is_real and self.enable_ws:
             self._start_condition_ws_daemon()
@@ -856,8 +875,83 @@ class SafeHoldingsThemeGateBot:
         except Exception:
             pass
 
+    def _reload_watchlist(self, force: bool = False):
+        """조건검색 대신 감시할 관심종목(JSON/CSV/직접코드, 최대 5종목) 로드 및 mtime 감지 갱신"""
+        picks: dict[str, dict] = {}
+        if self._explicit_watchlist_codes:
+            for c in self._explicit_watchlist_codes[:5]:
+                if len(c) == 6 and c.isalnum():
+                    picks[c] = {
+                        'code': c,
+                        'name': self.stock_name_cache.get(c, ''),
+                        'target_tag': '🎯AI선별_Top5',
+                    }
+        wf = self.watchlist_file
+        if wf:
+            cand_path = wf if os.path.isabs(wf) else os.path.join(PROJECT_ROOT, wf)
+            if not os.path.exists(cand_path) and os.path.exists(wf):
+                cand_path = wf
+            if os.path.exists(cand_path):
+                try:
+                    mtime = os.path.getmtime(cand_path)
+                    if force or not self.watchlist_picks or mtime != self._watchlist_mtime:
+                        self._watchlist_mtime = mtime
+                        loaded: dict[str, dict] = {}
+                        if cand_path.lower().endswith('.json'):
+                            with open(cand_path, 'r', encoding='utf-8') as jf:
+                                data = json.load(jf)
+                            if isinstance(data, dict):
+                                raw_cands = data.get('candidates') or []
+                                if isinstance(raw_cands, list) and raw_cands:
+                                    for idx_c, item in enumerate(raw_cands[:5], start=1):
+                                        if not isinstance(item, dict):
+                                            continue
+                                        cc = self._normalize_stock_code(item.get('code', ''))
+                                        if len(cc) == 6 and cc.isalnum():
+                                            nm = str(item.get('name', '') or '').strip()
+                                            if nm:
+                                                self.stock_name_cache[cc] = nm
+                                            sc_val = float(item.get('score', 0.0) or 0.0)
+                                            loaded[cc] = {
+                                                'code': cc,
+                                                'name': nm,
+                                                'target_tag': f"🎯AI_Top5#{idx_c}({sc_val:.0f}점)",
+                                            }
+                                elif isinstance(data.get('codes'), dict):
+                                    for idx_c, (raw_c, raw_n) in enumerate(list(data['codes'].items())[:5], start=1):
+                                        cc = self._normalize_stock_code(raw_c)
+                                        if len(cc) == 6 and cc.isalnum():
+                                            nm = str(raw_n or '').strip()
+                                            if nm:
+                                                self.stock_name_cache[cc] = nm
+                                            loaded[cc] = {'code': cc, 'name': nm, 'target_tag': f"🎯AI_Top5#{idx_c}"}
+                        elif cand_path.lower().endswith('.csv'):
+                            with open(cand_path, 'r', encoding='utf-8-sig') as cf:
+                                reader = csv.DictReader(cf)
+                                for idx_c, row in enumerate(reader, start=1):
+                                    if idx_c > 5:
+                                        break
+                                    cc = self._normalize_stock_code(row.get('종목코드') or row.get('code') or '')
+                                    if len(cc) == 6 and cc.isalnum():
+                                        nm = str(row.get('종목명') or row.get('name') or '').strip()
+                                        if nm:
+                                            self.stock_name_cache[cc] = nm
+                                        loaded[cc] = {'code': cc, 'name': nm, 'target_tag': f"🎯관심Top5#{idx_c}"}
+                        for k, v in loaded.items():
+                            if k not in picks:
+                                picks[k] = v
+                except Exception as wl_err:
+                    logger.warning(f"⚠️ 관심종목 파일({cand_path}) 로드 실패: {wl_err}")
+                    if self.watchlist_picks:
+                        return
+            else:
+                if force or not self.watchlist_picks:
+                    logger.warning(f"⚠️ 관심종목 파일을 찾을 수 없습니다: {cand_path}")
+        if picks:
+            self.watchlist_picks = dict(list(picks.items())[:5])
+
     def _start_condition_ws_daemon(self):
-        """백그라운드 데몬 스레드에서 KiwoomWebSocketClient 실시간 조건검색 수신 루프 구동"""
+        """백그라운드 데몬 스레드에서 KiwoomWebSocketClient 실시간 조건검색 / 시세전용(0B/0D) 수신 루프 구동"""
         def _ws_worker():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -870,7 +964,10 @@ class SafeHoldingsThemeGateBot:
                     on_orderbook=self._on_orderbook,
                 )
                 self.ws_client.init_sync_event = self.condition_init_event
-                logger.info(f"📡 [실시간 조건검색 웹소켓 가동] 목표 조건식: [{self.condition_name}] 실시간 수신 대기 중...")
+                if str(self.condition_name or "").strip():
+                    logger.info(f"📡 [실시간 조건검색 웹소켓 가동] 목표 조건식: [{self.condition_name}] 실시간 수신 대기 중...")
+                else:
+                    logger.info("📡 [실시간 시세 전용(0B/0D) 웹소켓 가동] 조건검색 미사용 · AI 선별 관심종목 감시 모드...")
                 loop.run_until_complete(self.ws_client.run())
             except Exception as ws_err:
                 logger.error(f"❌ 실시간 조건검색 웹소켓 데몬 예외: {ws_err}")
@@ -1124,17 +1221,25 @@ class SafeHoldingsThemeGateBot:
             real_holdings = self._cached_real_holdings
             cash = self._cached_cash
         elif self.is_real:
-            real_holdings = self.api.get_account_holdings()
-            # 🌟 [대표님 지시]: "계좌예수금 조회하지말고 그냥 2주로 매매를 해보자"
-            # ➔ 고정 수량 매매 모드(fixed_qty > 0) 시 계좌 예수금 조회 TR(opw00001/kt00001)을 아예 호출하지 않아 1초 3회 제한 완전 방어!
-            if self.fixed_qty > 0:
-                cash = 10_000_000.0  # 고정 2주 매매용 가상 예수금 (TR 호출 생략)
+            fetched_holdings = self.api.get_account_holdings()
+            fetch_ok = bool(getattr(self.api, 'last_holdings_fetch_ok', True))
+            if not fetch_ok and self._cached_real_holdings:
+                logger.warning("⚠️ [계좌 잔고 조회 일시 실패] 기존 캐시 잔고·보호 목록 유지 (미체결 정리 스킵)")
+                real_holdings = self._cached_real_holdings
+                cash = self._cached_cash if self._cached_cash > 0 else (10_000_000.0 if self.fixed_qty > 0 else 0.0)
             else:
-                cash = self.api.get_cash_balance()
-            self._check_and_cleanup_unfilled_orders(real_holdings)
-            self._cached_real_holdings = real_holdings
-            self._cached_cash = cash
-            self._last_account_refresh_time = now_ts
+                real_holdings = fetched_holdings if isinstance(fetched_holdings, dict) else {}
+                # 🌟 [대표님 지시]: "계좌예수금 조회하지말고 그냥 2주로 매매를 해보자"
+                # ➔ 고정 수량 매매 모드(fixed_qty > 0) 시 계좌 예수금 조회 TR(opw00001/kt00001)을 아예 호출하지 않아 1초 3회 제한 완전 방어!
+                if self.fixed_qty > 0:
+                    cash = 10_000_000.0  # 고정 2주 매매용 가상 예수금 (TR 호출 생략)
+                else:
+                    cash = self.api.get_cash_balance()
+                if fetch_ok:
+                    self._check_and_cleanup_unfilled_orders(real_holdings)
+                    self._cached_real_holdings = real_holdings
+                self._cached_cash = cash
+                self._last_account_refresh_time = now_ts
         else:
             real_holdings = {}
             cash = 10_000_000
@@ -1150,7 +1255,7 @@ class SafeHoldingsThemeGateBot:
             cash = self.dryrun_stats['virtual_cash']
 
         # 1) 우선순위 정렬된 통합 감시 딕셔너리 구성:
-        #    [1순위] 봇 당일 진입 운용종목 -> [2순위] 🔔키움 실시간 조건검색 포착 종목
+        #    [1순위] 봇 당일 진입 운용종목 -> [2순위] AI Top5 관심종목 또는 🔔키움 실시간 조건검색 Top10
         holdings: dict[str, dict] = {}
 
         # (A) 봇이 당일 직접 매수한 실계좌 보유 종목만 감시 편입 (기존 계좌 보유·1주 종목은 100% 배제하여 원천 보호)
@@ -1168,25 +1273,49 @@ class SafeHoldingsThemeGateBot:
                 if code in self.condition_picks:
                     h_copy['is_condition_pick'] = True
                     h_copy['target_tag'] = self.condition_picks[code].get('target_tag', '🔔실시간조건(Traiding)')
+                elif code in self.watchlist_picks:
+                    h_copy['is_watchlist_pick'] = True
+                    h_copy['target_tag'] = self.watchlist_picks[code].get('target_tag', '🎯AI_Top5')
                 holdings[code] = h_copy
 
-        # (B) 🔔 키움 실시간 조건검색 중복 4·3·2순 Top10 엄선 풀 (09:30 기준 확정 락온)
-        self._maybe_lock_top10()
+        # (B) 🎯 AI 선별 Top 5 관심종목 모드 OR 🔔 키움 실시간 조건검색 중복 4·3·2순 Top10 엄선 풀
         cond_added_count = 0
-        sorted_cond_picks = self._select_top10_condition_picks()
-        for c_pick in sorted_cond_picks:
-            code = c_pick['code']
-            if code not in holdings:
-                real_h = real_holdings.get(code, {})
-                holdings[code] = {
-                    'name': c_pick.get('name', real_h.get('name', '')),
-                    'qty': int(real_h.get('qty', 0)),
-                    'buy_price': float(real_h.get('buy_price', 0.0) or 0.0),
-                    'current_price': float(real_h.get('current_price', 0.0) or 0.0),
-                    'is_condition_pick': True,
-                    'target_tag': c_pick.get('target_tag', '🔔실시간조건(Traiding)'),
-                }
-                cond_added_count += 1
+        if getattr(self, 'is_watchlist_mode', False):
+            self._reload_watchlist()
+            for w_code, w_pick in self.watchlist_picks.items():
+                if int(self.base_holdings_qty.get(w_code, 0) or 0) > 0:
+                    logger.warning(f"🛡️ [기존 계좌 자산 보호] 관심종목 [{self.get_stock_name(w_code)}({w_code})] 기존 보유분 존재 ➔ 매수 풀 제외")
+                    continue
+                if w_code not in holdings:
+                    holdings[w_code] = {
+                        'name': w_pick.get('name', self.get_stock_name(w_code)),
+                        'qty': 0,
+                        'buy_price': 0.0,
+                        'current_price': 0.0,
+                        'is_condition_pick': False,
+                        'is_watchlist_pick': True,
+                        'target_tag': w_pick.get('target_tag', '🎯AI_Top5'),
+                    }
+                    cond_added_count += 1
+        else:
+            self._maybe_lock_top10()
+            sorted_cond_picks = self._select_top10_condition_picks()
+            for c_pick in sorted_cond_picks:
+                code = c_pick['code']
+                if int(self.base_holdings_qty.get(code, 0) or 0) > 0:
+                    continue
+                if code not in holdings:
+                    real_h = real_holdings.get(code, {})
+                    holdings[code] = {
+                        'name': c_pick.get('name', real_h.get('name', '')),
+                        'qty': int(real_h.get('qty', 0)),
+                        'buy_price': float(real_h.get('buy_price', 0.0) or 0.0),
+                        'current_price': float(real_h.get('current_price', 0.0) or 0.0),
+                        'is_condition_pick': True,
+                        'is_watchlist_pick': False,
+                        'target_tag': c_pick.get('target_tag', '🔔실시간조건(Traiding)'),
+                    }
+                    cond_added_count += 1
 
         # (C) 지정가 주문 발송 직후 미반영 / 분할익절 잔여 코어(REENTRY_HOLDING) / Sticky Leader 대장주 감시 보호
         for code, st in self.strategies.items():
@@ -1201,6 +1330,7 @@ class SafeHoldingsThemeGateBot:
                     'buy_price': st.position.avg_price,
                     'current_price': st.position.avg_price,
                     'is_condition_pick': (code in self.condition_picks),
+                    'is_watchlist_pick': (code in self.watchlist_picks),
                 }
             elif (
                 code not in holdings
@@ -1217,20 +1347,26 @@ class SafeHoldingsThemeGateBot:
                     'buy_price': 0.0,
                     'current_price': exit_ref,
                     'is_condition_pick': (code in self.condition_picks),
-                    'target_tag': '🔄2분봉 반복대기',
+                    'is_watchlist_pick': (code in self.watchlist_picks),
+                    'target_tag': '🔄1분봉 반복대기',
                 }
                 holdings[code] = holds_exit
 
         self.active_holdings = holdings
         self._ensure_top10_background_strength(list(holdings.keys()))
         cash_str = f"고정 {self.fixed_qty}주 실전 매매 (예수금 조회 TR 생략)" if self.fixed_qty > 0 else f"가용 예수금: {cash:,.0f}원"
-        lock_badge = "🔒09:30락온" if getattr(self, 'top10_locked', False) else "🔄09:30까지수집중"
+        if getattr(self, 'is_watchlist_mode', False):
+            pool_hdr = f"🎯AI Top5 관심종목: {cond_added_count}개"
+            lock_badge = "🎯Top5고정"
+        else:
+            lock_badge = "🔒09:30락온" if getattr(self, 'top10_locked', False) else "🔄09:30까지수집중"
+            pool_hdr = f"🔥Top10(중복 4·3·2순): {cond_added_count}개"
         logger.info(
-            f"💼 [계좌 잔고 & 조건검색 Top10({lock_badge}) 갱신] {cash_str} | "
-            f"실계좌 보유: {len(real_holdings)}개 + 🔥Top10(중복 4·3·2순): {cond_added_count}개 (총 감시: {len(holdings)}개)"
+            f"💼 [계좌 잔고 & 감시풀({lock_badge}) 갱신] {cash_str} | "
+            f"실계좌 보유: {len(real_holdings)}개 + {pool_hdr} (총 감시: {len(holdings)}개)"
         )
 
-        # 우선순위 순서(실보유 -> 🔔실시간조건검색 Top10)에 맞춰 strategies 순서 정렬 유지
+        # 우선순위 순서(실보유 -> 감시풀)에 맞춰 strategies 순서 정렬 유지
         ordered_strategies: dict[str, ThemeGate60mStrategy] = {}
 
         for code, h in holdings.items():
@@ -1240,6 +1376,7 @@ class SafeHoldingsThemeGateBot:
             account_qty = int(h.get('qty', 0))
             buy_prc = float(h.get('buy_price', 0.0))
             is_cond_pick = bool(h.get('is_condition_pick', False))
+            is_wl_pick = bool(h.get('is_watchlist_pick', False))
             target_tag = h.get('target_tag', '')
             
             # 최초 1회만 전략 상태 등록 (이미 있으면 기존 진행 상태 유지)
@@ -1250,13 +1387,14 @@ class SafeHoldingsThemeGateBot:
                     max_reentry=0,
                     fixed_qty=self.fixed_qty
                 )
-                if is_cond_pick and account_qty == 0:
+                if (is_cond_pick or is_wl_pick) and account_qty == 0:
                     strat.position.state = StrategyState.IDLE
                     strat.position.total_qty = 0
                     strat.position.base_account_qty = 0
                     self._restore_stock_wave_context(code, strat)
+                    pool_lbl = "AI Top5 관심종목 편입" if is_wl_pick else "조건검색 Top10 후보 편입"
                     logger.info(
-                        f"   🔔 [{name}({code})] 조건검색 Top10 후보 편입 ({target_tag} | {strat.position.state.value} 대기 ➔ 1분봉 TEMA 5-20 GC · 관문고가선 감시)"
+                        f"   🔔 [{name}({code})] {pool_lbl} ({target_tag} | {strat.position.state.value} 대기 ➔ 1분봉 TEMA 5-20 GC · 관문고가선 감시)"
                     )
                 else:
                     # 🛡️ [기존 계좌 보유 자산 절대 보호 원칙]
@@ -1282,10 +1420,13 @@ class SafeHoldingsThemeGateBot:
                 # 계좌 전체 합산 평단가(buy_prc)로 덮어쓰지 않고 봇 자체 체결 단가를 100% 보존합니다!
                 ordered_strategies[code] = existing_strat
 
-        # 고점 확정(TERMINATED) 종목은 일시적으로 Top10에서 빠져도 당일 재진입 차단을 위해 영구 기억 유지
+        # 고점 확정(TERMINATED) 종목은 일시적으로 빠져도 당일 재진입 차단을 위해 영구 기억 유지 + 이탈 전 파동 보존
         for code, existing_strat in self.strategies.items():
-            if code not in ordered_strategies and existing_strat.position.state == StrategyState.TERMINATED:
-                ordered_strategies[code] = existing_strat
+            if code not in ordered_strategies:
+                if hasattr(self, '_save_stock_wave_context'):
+                    self._save_stock_wave_context(code, existing_strat.position)
+                if existing_strat.position.state == StrategyState.TERMINATED:
+                    ordered_strategies[code] = existing_strat
 
         self.strategies = ordered_strategies
 
@@ -1695,6 +1836,10 @@ class SafeHoldingsThemeGateBot:
             account_holding_qty = 0
             if self.is_real and self.api:
                 cur_holdings = self.api.get_account_holdings()
+                if not bool(getattr(self.api, 'last_holdings_fetch_ok', True)):
+                    logger.warning(f"⚠️ [{name}({code})] 매도 전 계좌 조회 일시 실패 ➔ 기존 포지션 보호를 위해 이번 매도 사이클 보류(상태 복원)")
+                    self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                    return
                 account_holding_qty = cur_holdings.get(code, {}).get('qty', 0)
             else:
                 account_holding_qty = self.active_holdings.get(code, {}).get('qty', 0)
@@ -2439,7 +2584,17 @@ class SafeHoldingsThemeGateBot:
             if hasattr(self, '_m3_cache'):
                 self._m3_cache.clear()
             self.stock_wave_context.clear()
-            self.base_holdings_qty.clear()
+            active_protected_codes = {
+                c for c, s in self.strategies.items()
+                if s.position.state in (
+                    StrategyState.FIRST_BUY_DONE,
+                    StrategyState.FULL_POSITION,
+                    StrategyState.REENTRY_HOLDING,
+                )
+            }
+            for k in list(self.base_holdings_qty.keys()):
+                if k not in active_protected_codes:
+                    self.base_holdings_qty.pop(k, None)
             for st_obj in self.strategies.values():
                 if st_obj.position.state in (StrategyState.PROFIT_TAKEN, StrategyState.TERMINATED):
                     st_obj.position = PositionTracker()
@@ -2595,6 +2750,7 @@ class SafeHoldingsThemeGateBot:
                 h_info = self.active_holdings.get(code, {})
                 acc_price = float(h_info.get('current_price', 0.0) or 0.0)
                 is_cond_pick = bool(h_info.get('is_condition_pick', False)) or (code in self.condition_picks)
+                is_wl_pick = bool(h_info.get('is_watchlist_pick', False)) or (code in getattr(self, 'watchlist_picks', {}))
                 need_120t = (
                     strat.position.state in [
                         StrategyState.FIRST_BUY_DONE,
@@ -3119,35 +3275,77 @@ class SafeHoldingsThemeGateBot:
                             self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                             continue
 
-                        # 🔔 [실시간 조건검색 전용 게이트]: 조건검색 모드 가동 시 조건검색식(Traiding/traiding1/Traiding1) 수신 종목만 신규 매수 허용
-                        # (1주 계좌 관종 마커나 정적 스캔 종목이 조건식 대장주보다 먼저 슬롯(1/1)을 가로채는 현상 원천 차단!)
-                        require_cond_pick = bool(self.condition_name and self.condition_name.strip() and self.enable_ws)
-                        if require_cond_pick and not is_cond_pick and strat.position.trade_count_today == 0:
-                            logger.info(
-                                f"   🚫 [조건검색식 미수신 종목 매수 차단] [{name}({code})] 타점 충족이나 "
-                                f"실시간 조건검색({self.condition_name}) 미포착 종목 ➔ 조건검색 대장주 전용 원칙에 따라 매수 보류"
-                            )
-                            self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
-                            continue
-
-                        # 🔥 [09:30 Top10 확정 & 조건식 중복(4·3·2순) 게이트]
-                        if getattr(self, 'top10_locked', False) and getattr(self, 'locked_top10_codes', None):
-                            if code not in self.locked_top10_codes and strat.position.trade_count_today == 0:
+                        # 🔔 [실시간 조건검색 전용 게이트]: 관심종목(Top5) 모드가 아닐 때만 조건검색식 수신/Top10/중복 게이트 적용
+                        if not (is_wl_pick or getattr(self, 'is_watchlist_mode', False)):
+                            require_cond_pick = bool(self.condition_name and self.condition_name.strip() and self.enable_ws)
+                            if require_cond_pick and not is_cond_pick and strat.position.trade_count_today == 0:
                                 logger.info(
-                                    f"   🚫 [09:30 Top10 확정 외 종목 차단] [{name}({code})] "
-                                    f"➔ 09:30 엄선 Top10 외 종목 매수 보류"
+                                    f"   🚫 [조건검색식 미수신 종목 매수 차단] [{name}({code})] 타점 충족이나 "
+                                    f"실시간 조건검색({self.condition_name}) 미포착 종목 ➔ 조건검색 대장주 전용 원칙에 따라 매수 보류"
                                 )
                                 self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                                 continue
 
-                        cond_overlap = self.get_condition_overlap(code) if is_cond_pick else 0
-                        if is_cond_pick and cond_overlap < self.min_overlap:
-                            logger.info(
-                                f"   ⏸️ [조건 중복 부족 매수 보류] [{name}({code})] 조건식 {cond_overlap}/{self.condition_total}곳 포착 "
-                                f"< 최소 {self.min_overlap}곳 (중복 4·3·2순 원칙) ➔ 진입 보류"
-                            )
+                            # 🔥 [09:30 Top10 확정 & 조건식 중복(4·3·2순) 게이트]
+                            if getattr(self, 'top10_locked', False) and getattr(self, 'locked_top10_codes', None):
+                                if code not in self.locked_top10_codes and strat.position.trade_count_today == 0:
+                                    logger.info(
+                                        f"   🚫 [09:30 Top10 확정 외 종목 차단] [{name}({code})] "
+                                        f"➔ 09:30 엄선 Top10 외 종목 매수 보류"
+                                    )
+                                    self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                                    continue
+
+                            cond_overlap = self.get_condition_overlap(code) if is_cond_pick else 0
+                            if is_cond_pick and cond_overlap < self.min_overlap:
+                                logger.info(
+                                    f"   ⏸️ [조건 중복 부족 매수 보류] [{name}({code})] 조건식 {cond_overlap}/{self.condition_total}곳 포착 "
+                                    f"< 최소 {self.min_overlap}곳 (중복 4·3·2순 원칙) ➔ 진입 보류"
+                                )
+                                self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                                continue
+                        else:
+                            cond_overlap = 0
+
+                        # 🛡️ [AI 리스크 매니저 Layer-2 진입 방어]: 기존보유중복 · CRASH_LOCK · 폭락/상한과열 · 호가괴리 · 연패제한
+                        if int(self.base_holdings_qty.get(code, 0) or 0) > 0:
+                            logger.info(f"   🛡️ [기존 계좌 자산 보호 차단] [{name}({code})] 기존 보유(또는 1주 마커) 종목 ➔ 신규 매수 차단")
                             self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                             continue
+                        if "CRASH_LOCK" in (fut_regime, ov_regime):
+                            logger.info(f"   🚨 [선물 CRASH_LOCK 차단] [{name}({code})] 시장 급락 경보로 신규 매수 보류")
+                            self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                            continue
+                        if day_ret_pct < -3.0 or day_ret_pct > 23.0:
+                            logger.info(f"   🚫 [급락/상한과열 구간 매수 차단] [{name}({code})] 등락률 {day_ret_pct:+.2f}% 허용범위(-3%~+23%) 이탈")
+                            self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                            continue
+                        if int(getattr(strat.position, 'consecutive_losses', 0) or 0) >= 2 or float(getattr(strat.position, 'realized_pnl_pct_today', 0.0) or 0.0) <= -3.0:
+                            logger.info(f"   🛑 [당일 손절 한도 도달 차단] [{name}({code})] 연속손절/일손실 한도 도달 ➔ 당일 재진입 차단")
+                            self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                            continue
+                        if self.is_real and not self.dry_run and is_active:
+                            in_transition_blackout = (
+                                (dtime(8, 47, 0) <= cur_t < dtime(8, 50, 0))
+                                or (dtime(15, 18, 0) <= cur_t < dtime(15, 30, 0))
+                                or (dtime(19, 55, 0) <= cur_t < dtime(20, 0, 0))
+                            )
+                            if in_transition_blackout:
+                                logger.info(f"   ⏸️ [동시호가/장마감 직전 차단] [{name}({code})] {cur_t.strftime('%H:%M:%S')} 신규 진입 보류")
+                                self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                                continue
+                        if hasattr(self, 'strength_engine') and self.strength_engine is not None:
+                            ob_st = self.strength_engine.get_state(code)
+                            if ob_st and getattr(ob_st, 'ask1', 0.0) > 0 and getattr(ob_st, 'bid1', 0.0) > 0:
+                                q_ts = float(getattr(ob_st, 'quote_ts', 0.0) or 0.0)
+                                if q_ts > 0 and (time.time() - q_ts) <= 15.0:
+                                    mid_q = 0.5 * (ob_st.ask1 + ob_st.bid1)
+                                    spread_q = (ob_st.ask1 - ob_st.bid1) / max(mid_q, 1.0)
+                                    max_spread = 0.006 if exchange_hint == "NXT" else 0.005
+                                    if spread_q > max_spread:
+                                        logger.info(f"   🚫 [호가 스프레드 과대 차단] [{name}({code})] 스프레드 {spread_q*100:.2f}% > {max_spread*100:.1f}%")
+                                        self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                                        continue
 
                         # 💧 [실시간 유동성·거래대금 및 120틱 체결 활성도 게이트]: 허수·초저유동성 종목 1/1 슬롯 진입 원천 차단
                         is_liq_ok, liq_reason = self.evaluate_liquidity_activity(
@@ -3332,7 +3530,11 @@ if __name__ == '__main__':
     parser.add_argument("--dry-run", action="store_true", help="모의 안전 모드(주문 미전송)")
     parser.add_argument("--interval", type=int, default=5, help="루프 감시 주기(초, 기본 5초·보유중 2초)")
     parser.add_argument("--condition", type=str, default="Traiding,traiding,Traiding1,traiding1",
-                        help="키움 실시간 조건검색식 이름 (기본값: Traiding,traiding,Traiding1,traiding1)")
+                        help="키움 실시간 조건검색식 이름 (빈 문자열이면 조건검색 미사용·시세전용 웹소켓)")
+    parser.add_argument("--watchlist-file", type=str, default="",
+                        help="조건검색 대신 감시할 관심종목 JSON/CSV 파일 경로 (예: execution/top5_volatile_watchlist.json)")
+    parser.add_argument("--watchlist", type=str, default="",
+                        help="직접 지정할 쉼표 구분 관심종목 코드 (최대 5개, 예: 104620,003350,225190)")
     parser.add_argument("--min-overlap", type=int, default=2,
                         help="신규 매수 허용 최소 조건식 중복 포착 수 (기본 2=중복 4·3·2순 Top10 엄선)")
     parser.add_argument("--min-stay-sec", type=float, default=30.0,
@@ -3376,6 +3578,7 @@ if __name__ == '__main__':
             )
             sys.exit(1)
 
+    explicit_wl_codes = [c.strip() for c in str(args.watchlist or "").split(",") if c.strip()]
     bot = SafeHoldingsThemeGateBot(
         is_real=True,
         dry_run=args.dry_run,
@@ -3383,7 +3586,9 @@ if __name__ == '__main__':
         enable_ws=(not args.no_ws),
         min_overlap=args.min_overlap,
         fixed_qty=args.fixed_qty,
-        min_cond_stay_sec=args.min_stay_sec
+        min_cond_stay_sec=args.min_stay_sec,
+        watchlist_file=args.watchlist_file,
+        watchlist_codes=explicit_wl_codes,
     )
 
     if args.once:
