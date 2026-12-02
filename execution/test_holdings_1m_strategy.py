@@ -189,15 +189,27 @@ class TestHoldings1mStrategy(unittest.TestCase):
             "is_rsi70_cross_up",
             "is_rsi_above_70",
             "is_tema5_20_bull",
+            "is_sma20_40_60_aligned",
+            "is_tema5_60_bull",
+            "is_tema5_60_dc",
+            "is_tema5_60_dead",
             "is_gate_high_breakout",
         ):
             self.assertIn(col, calc.columns, f"Missing column {col}")
 
         last_rsi = float(calc["rsi14"].iloc[-1])
         self.assertGreater(last_rsi, 70.0, f"Expected late surge RSI14 > 70, got {last_rsi}")
+        self.assertTrue(bool(calc["is_sma20_40_60_aligned"].iloc[-1]))
+        self.assertTrue(bool(calc["is_tema5_60_bull"].iloc[-1]))
         self.assertTrue(pd.notna(calc["theme_gate_high"].iloc[-1]))
         self.assertTrue(pd.notna(calc["theme_seryek"].iloc[-1]))
         self.assertGreater(float(calc["theme_seryek"].iloc[-1]), 0.0)
+
+        # Verify TEMA 5-60 dead-cross triggers on sharp reversal
+        drop_bars = [surge[-1] - i * 120 for i in range(1, 20)]
+        calc_drop = calculate_1m_tema_indicators(_make_1m_bars_from_closes(closes + drop_bars))
+        self.assertTrue(bool(calc_drop["is_tema5_60_dead"].iloc[-1]))
+        self.assertTrue(bool(calc_drop["is_tema5_60_dc"].any()))
 
         # Verify RSI bounds edge cases
         flat_rsi = calculate_rsi(pd.Series([1000.0] * 30))
@@ -205,16 +217,22 @@ class TestHoldings1mStrategy(unittest.TestCase):
         up_rsi = calculate_rsi(pd.Series([1000.0 + i for i in range(30)]))
         self.assertAlmostEqual(float(up_rsi.iloc[-1]), 100.0, places=4)
 
-    def test_02_lifecycle_gate_high_50_rsi70_50_seryek_gijun_partial_and_60_120_abs_stop(self):
+    def test_02_lifecycle_sma20_40_60_gate_high_50_rsi70_50_and_tema5_60_dc_exit(self):
         row_60m, df_daily = _dummy_60m_and_daily()
         strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
 
-        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc60=False):
+        def _row(
+            c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi,
+            gc5=False, rsi_cu=False, dc5_60=False, s20=None, s40=None, s60=None,
+        ):
             return {
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
+                "sma20": s20 if s20 is not None else c * 0.995,
+                "sma40": s40 if s40 is not None else c * 0.990,
+                "sma60": s60 if s60 is not None else c * 0.985,
                 "tema5": t5,
                 "tema20": t20,
                 "tema60": t60,
@@ -227,8 +245,11 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 "is_gate_high_breakout": (c > gh),
                 "is_rsi70_cross_up": rsi_cu,
                 "is_rsi_above_70": (rsi >= 70.0),
+                "is_tema5_60_bull": (t5 > t60),
+                "is_tema5_60_dc": dc5_60,
+                "is_tema5_60_dead": (dc5_60 or t5 < t60),
                 "is_tema60_120_gc": False,
-                "is_tema60_120_dc": dc60,
+                "is_tema60_120_dc": False,
                 "bars_since_tema60_120_gc": 10.0,
             }
 
@@ -243,17 +264,38 @@ class TestHoldings1mStrategy(unittest.TestCase):
             self.assertIsNone(o0, "Must not buy before breaking theme_gate_high (10200)")
             self.assertEqual(strat.position.state, StrategyState.IDLE)
 
-            # Bar 20: close breaks 급등관문고가선 (10250 > 10200) -> BUY_1 50% (1 share of fixed_qty=2)
+            # Breaks 급등관문고가선 (10250 > 10200) WITHOUT SMA 20 > 40 > 60 alignment -> MUST NOT BUY
+            unaligned_bars = bars + [
+                _row(10250, 10180, 10260, 10170, 10160, 10080, 10030, 9950, 10200, 10400, 10800, 65.0, s20=10100, s40=10130, s60=10050)
+            ]
+            o_unaligned = strat.evaluate_bar(
+                row_60m, False, True, df_daily=df_daily, current_price=10250.0, df_1m=_patched_indicators_df(unaligned_bars)
+            )
+            self.assertIsNone(o_unaligned, "BUY_1 must be blocked when SMA 20 > 40 > 60 is not satisfied")
+            self.assertEqual(strat.position.state, StrategyState.IDLE)
+
+            # Bar 20: close breaks 급등관문고가선 (10250 > 10200) WITH SMA 20 > 40 > 60 -> BUY_1 50% (1 share)
             bars.append(_row(10250, 10180, 10260, 10170, 10160, 10080, 10030, 9950, 10200, 10400, 10800, 65.0))
             df_b1 = _patched_indicators_df(bars)
             o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10250.0, df_1m=df_b1)
             self.assertIsNotNone(o1)
             self.assertEqual(o1.action, "BUY_1")
             self.assertEqual(o1.qty, 1)
+            self.assertIn("SMA20", o1.reason)
             self.assertEqual(strat.position.state, StrategyState.FIRST_BUY_DONE)
             self.assertEqual(strat.position.entry_mode, "1M_TEMA5_20_GATE_HIGH")
 
-            # Bar 21: RSI jumps to 72.5 (> 70) -> BUY_2 50% (remaining 1 share)
+            # RSI > 70 while sma40 <= sma60 -> BUY_2 MUST BE BLOCKED
+            unaligned_b2 = bars + [
+                _row(10320, 10250, 10340, 10240, 10230, 10120, 10060, 9980, 10200, 10400, 10800, 72.5, rsi_cu=True, s20=10250, s40=10100, s60=10140)
+            ]
+            o2_blocked = strat.evaluate_bar(
+                row_60m, False, True, df_daily=df_daily, current_price=10320.0, df_1m=_patched_indicators_df(unaligned_b2)
+            )
+            self.assertIsNone(o2_blocked, "BUY_2 must be blocked when SMA 40 <= SMA 60")
+            self.assertEqual(strat.position.state, StrategyState.FIRST_BUY_DONE)
+
+            # Bar 21: RSI jumps to 72.5 (> 70) WITH SMA 20 > 40 > 60 -> BUY_2 50% (remaining 1 share)
             bars.append(_row(10320, 10250, 10340, 10240, 10230, 10120, 10060, 9980, 10200, 10400, 10800, 72.5, rsi_cu=True))
             df_b2 = _patched_indicators_df(bars)
             o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10320.0, df_1m=df_b2)
@@ -264,45 +306,43 @@ class TestHoldings1mStrategy(unittest.TestCase):
             self.assertEqual(strat.position.state, StrategyState.FULL_POSITION)
             self.assertTrue(strat.position.rsi_buy2_done)
 
-            # Bar 22: Breaks 세력선 (10400) -> 10550 (below 기준선 10800) -> holds
-            bars.append(_row(10550, 10320, 10580, 10310, 10380, 10210, 10120, 10010, 10200, 10400, 10800, 76.0))
-            df_sr = _patched_indicators_df(bars)
-            o_hold = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10550.0, df_1m=df_sr)
-            self.assertIsNone(o_hold)
-            self.assertTrue(strat.position.seryek_cleared)
-
-            # Bar 23: Reaches/breaks 기준선 (10850 >= 10800) -> 50% PARTIAL_TAKE_PROFIT (1 share) -> REENTRY_HOLDING
+            # Bar 22: Breaks 세력선 & 기준선 (10850 >= 10800) with TEMA 5 > TEMA 60 -> NO partial exit (unified hold!)
             bars.append(_row(10850, 10550, 10880, 10540, 10620, 10360, 10200, 10050, 10200, 10400, 10800, 81.0))
             df_gj = _patched_indicators_df(bars)
-            o_ptp = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10850.0, df_1m=df_gj)
-            self.assertIsNotNone(o_ptp)
-            self.assertEqual(o_ptp.action, "PARTIAL_TAKE_PROFIT")
-            self.assertEqual(o_ptp.qty, 1)
-            self.assertEqual(strat.position.total_qty, 1)
-            self.assertEqual(strat.position.state, StrategyState.REENTRY_HOLDING)
-            self.assertTrue(strat.position.partial_tp_done)
+            o_hold1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10850.0, df_1m=df_gj)
+            self.assertIsNone(o_hold1, "Must hold 100% across 기준선 when TEMA 5 >= TEMA 60")
+            self.assertEqual(strat.position.total_qty, 2)
+            self.assertEqual(strat.position.state, StrategyState.FULL_POSITION)
 
-            # Bar 24: Absolute Stop-Loss TEMA 60-120 Dead Cross (10100 < 10150) -> exit remaining 50% (1 share)
-            bars.append(_row(10120, 10400, 10420, 10100, 10180, 10280, 10100, 10150, 10200, 10400, 10800, 44.0, dc60=True))
+            # Bar 23: Pullback below 세력선/기준선 while TEMA 5 >= TEMA 60 (10260 >= 10230) -> STILL HOLDS
+            bars.append(_row(10300, 10850, 10850, 10290, 10260, 10250, 10230, 10240, 10200, 10400, 10800, 51.0))
+            df_hold2 = _patched_indicators_df(bars)
+            o_hold2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10300.0, df_1m=df_hold2)
+            self.assertIsNone(o_hold2, "Must not sell before 1m TEMA 5-60 DC")
+            self.assertEqual(strat.position.total_qty, 2)
+
+            # Bar 24: Unified Sell TEMA 5-60 Dead Cross (10180 < 10220) -> 100% EXIT (2 shares)
+            bars.append(_row(10180, 10300, 10320, 10160, 10180, 10240, 10220, 10210, 10200, 10400, 10800, 44.0, dc5_60=True))
             df_dc = _patched_indicators_df(bars)
-            o_exit = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10120.0, df_1m=df_dc)
+            o_exit = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10180.0, df_1m=df_dc)
             self.assertIsNotNone(o_exit)
-            self.assertIn(o_exit.action, ("STOP_LOSS", "TAKE_PROFIT"))
-            self.assertEqual(o_exit.qty, 1)
+            self.assertEqual(o_exit.action, "STOP_LOSS")
+            self.assertIn("TEMA 5-60", o_exit.reason)
+            self.assertEqual(o_exit.qty, 2)
             self.assertEqual(strat.position.total_qty, 0)
             self.assertEqual(strat.position.state, StrategyState.PROFIT_TAKEN)
 
             # Bar 25: Same 5-20 GC wave key must NOT immediately re-enter while PROFIT_TAKEN
-            bars.append(_row(10260, 10120, 10280, 10110, 10210, 10190, 10160, 10140, 10200, 10400, 10800, 58.0))
+            bars.append(_row(10260, 10180, 10280, 10170, 10250, 10210, 10190, 10150, 10200, 10400, 10800, 58.0))
             df_re = _patched_indicators_df(bars)
             o_re = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10260.0, df_1m=df_re)
             self.assertIsNone(o_re, "Must not re-buy inside same finished 5-20 GC wave")
 
-    def test_03_seryek_cleared_then_fails_gijun_sells_100_percent(self):
+    def test_03_unified_tema5_60_dc_exits_100_percent_in_profit_and_loss(self):
         row_60m, df_daily = _dummy_60m_and_daily()
         strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=0)  # capital-based 50% sizing
 
-        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False):
+        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc5_60=False):
             return {
                 "open": o,
                 "high": h,
@@ -317,6 +357,9 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 "theme_gijun": gj,
                 "rsi14": rsi,
                 "gate_cross_up": gc5,
+                "is_tema5_60_bull": (t5 > t60),
+                "is_tema5_60_dc": dc5_60,
+                "is_tema5_60_dead": (dc5_60 or t5 < t60),
                 "is_tema60_120_dc": False,
             }
 
@@ -336,20 +379,25 @@ class TestHoldings1mStrategy(unittest.TestCase):
 
             o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10450.0, df_1m=_patched_indicators_df(bars))
             self.assertEqual(o2.action, "BUY_2")
-            self.assertTrue(strat.position.seryek_cleared)
             full_qty = strat.position.total_qty
 
-            # Approach 기준선 (10800 * 0.995 = 10746) via high 10760, close fails & turns down (10670 < open 10740) -> 100% EXIT
-            bars.append(_row(10670, 10740, 10760, 10660, 10520, 10350, 10180, 10040, 10100, 10300, 10800, 66.0))
-            o_fail = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10670.0, df_1m=_patched_indicators_df(bars))
-            self.assertIsNotNone(o_fail)
-            self.assertIn(o_fail.action, ("TAKE_PROFIT", "STOP_LOSS"))
-            self.assertEqual(o_fail.qty, full_qty)
-            self.assertIn("미돌파", o_fail.reason)
+            # Dips below 기준선 (10800) & 세력선 (10300 -> 10270) while TEMA5 >= TEMA60 -> HOLDS
+            bars.append(_row(10670, 10740, 10760, 10660, 10400, 10350, 10180, 10040, 10100, 10300, 10800, 66.0))
+            o_hold = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10670.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNone(o_hold, "Unified sell must hold above TEMA 5-60 even on 기준선 rejection")
+            self.assertEqual(strat.position.total_qty, full_qty)
+
+            # TEMA 5-60 Dead Cross while in profit (10550 > avg ~10300) -> 100% TAKE_PROFIT
+            bars.append(_row(10550, 10670, 10680, 10540, 10200, 10320, 10230, 10060, 10100, 10300, 10800, 48.0, dc5_60=True))
+            o_tp = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10550.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o_tp)
+            self.assertEqual(o_tp.action, "TAKE_PROFIT")
+            self.assertEqual(o_tp.qty, full_qty)
+            self.assertIn("TEMA 5-60", o_tp.reason)
             self.assertEqual(strat.position.total_qty, 0)
             self.assertEqual(strat.position.state, StrategyState.PROFIT_TAKEN)
 
-    def test_04_real_bot_run_cycle_handles_buy1_buy2_partial_tp_and_final_1share_exit(self):
+    def test_04_real_bot_run_cycle_handles_buy1_buy2_unified_exit_and_pending_cancel(self):
         api = _MockKiwoomApi()
         row_60m, df_daily = _dummy_60m_and_daily()
         api.df_60m = pd.DataFrame(
@@ -382,12 +430,15 @@ class TestHoldings1mStrategy(unittest.TestCase):
         bot._on_condition_insert("005930", "Traiding")
         bot._on_condition_insert("005930", "traiding")
 
-        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc60=False):
+        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc5_60=False, s20=None, s40=None, s60=None):
             return {
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
+                "sma20": s20 if s20 is not None else c * 0.995,
+                "sma40": s40 if s40 is not None else c * 0.990,
+                "sma60": s60 if s60 is not None else c * 0.985,
                 "tema5": t5,
                 "tema20": t20,
                 "tema60": t60,
@@ -397,7 +448,9 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 "theme_gijun": gj,
                 "rsi14": rsi,
                 "gate_cross_up": gc5,
-                "is_tema60_120_dc": dc60,
+                "is_tema5_60_dc": dc5_60,
+                "is_tema5_60_dead": (dc5_60 or t5 < t60),
+                "is_tema60_120_dc": False,
             }
 
         bars = [_row(10000, 9980, 10010, 9970, 9960, 9980, 9950, 9900, 10100, 10400, 10800, 52.0) for _ in range(18)]
@@ -439,23 +492,44 @@ class TestHoldings1mStrategy(unittest.TestCase):
             self.assertEqual(api.buy_orders[1]["qty"], 1)
             self.assertEqual(api.holdings["005930"]["qty"], 2)
 
-            # Cycle 3: 세력선 돌파 -> 기준선 (10850 >= 10800) -> 50% PARTIAL_TAKE_PROFIT (1 share)
+            # Cycle 3: Above 세력선 & 기준선 (10850 >= 10800) with TEMA 5 > TEMA 60 -> HOLDS ALL 2 shares
             bars.append(_row(10850, 10350, 10870, 10340, 10550, 10280, 10150, 10020, 10100, 10400, 10800, 80.0))
             _sync_market(bars)
             bot.run_cycle()
-            self.assertEqual(len(api.sell_orders), 1)
-            self.assertEqual(api.sell_orders[0]["qty"], 1)
-            self.assertEqual(api.holdings["005930"]["qty"], 1)
-            self.assertEqual(bot.strategies["005930"].position.state, StrategyState.REENTRY_HOLDING)
+            self.assertEqual(len(api.sell_orders), 0, "Unified TEMA 5-60 exit must not partial-sell on 기준선")
+            self.assertEqual(api.holdings["005930"]["qty"], 2)
+            self.assertEqual(bot.strategies["005930"].position.state, StrategyState.FULL_POSITION)
 
-            # Cycle 4: TEMA 60-120 Dead Cross -> Final 1 share MUST NOT be blocked by is_scout_one!
-            bars.append(_row(10100, 10400, 10420, 10080, 10150, 10250, 10090, 10140, 10100, 10400, 10800, 42.0, dc60=True))
+            # Cycle 4: TEMA 5-60 Dead Cross (10120 < 10180) -> Full 2-share exit!
+            bars.append(_row(10100, 10400, 10420, 10080, 10120, 10250, 10180, 10140, 10100, 10400, 10800, 42.0, dc5_60=True))
             _sync_market(bars)
             bot.run_cycle()
-            self.assertEqual(len(api.sell_orders), 2, "Final 1-share core exit must not be blocked by scouting guard")
-            self.assertEqual(api.sell_orders[1]["qty"], 1)
+            self.assertEqual(len(api.sell_orders), 1, "Unified TEMA 5-60 DC must liquidate entire position")
+            self.assertEqual(api.sell_orders[0]["qty"], 2)
             self.assertNotIn("005930", api.holdings)
             self.assertIsNone(bot.focus_stock_code)
+
+            # Cycle 5: Pending buy early cancel guard triggers when SMA 20 > 40 > 60 breaks
+            import time as _t
+            cancelled_buys = []
+            api.cancel_order = lambda ord_no, code, qty: cancelled_buys.append((ord_no, code, qty))
+            api.unexec = [{"stock_code": "005930", "order_no": "B9999", "unfilled_qty": 1}]
+            st_chk = bot.strategies["005930"]
+            bot.pending_buy_orders["005930"] = {
+                "order_no": "B9999",
+                "qty": 1,
+                "action": "BUY_1",
+                "timestamp": _t.time(),
+                "order": None,
+                "prev_pos": st_chk.position,
+                "prev_cash": st_chk.cash,
+            }
+            bars.append(_row(10280, 10180, 10290, 10170, 10260, 10220, 10180, 10140, 10100, 10400, 10800, 62.0, s20=10150, s40=10180, s60=10120))
+            _sync_market(bars)
+            bot.run_cycle()
+            api.unexec = []
+            self.assertEqual(cancelled_buys, [("B9999", "005930", 1)])
+            self.assertNotIn("005930", bot.pending_buy_orders)
 
     def test_05_top5_volatile_scorer_rejects_dumps_and_ranks_upward_range(self):
         # Construct realistic 25 daily bars with wide upper-lower range and strong liquidity
@@ -787,6 +861,94 @@ class TestHoldings1mStrategy(unittest.TestCase):
         self.assertNotIn("002240", rc._nxt_enable_cache)
         self.assertTrue(rc.is_nxt_enabled("002240"))
         self.assertTrue(rc._nxt_enable_cache.get("002240"))
+
+    def test_09_launchers_crlf_and_cli_no_condition(self):
+        """Launchers use pure-ASCII safe wrappers and trading_bot_holdings_only accepts --no-condition."""
+        import subprocess
+        from execution.launch_bot import build_bot_command
+
+        top5_cmd = build_bot_command("top5")
+        self.assertIn("--no-condition", top5_cmd)
+        self.assertTrue(any("top5_volatile_watchlist.json" in p for p in top5_cmd))
+
+        cond_cmd = build_bot_command("condition")
+        self.assertIn("--condition", cond_cmd)
+
+        for bat_name in ("holdings_bot_top5.bat", "holdings_bot.bat"):
+            bat_path = os.path.join(PROJECT_ROOT, bat_name)
+            self.assertTrue(os.path.exists(bat_path), msg=f"Missing launcher: {bat_name}")
+            with open(bat_path, "rb") as bf:
+                raw = bf.read()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), msg=f"{bat_name} must not have UTF-8 BOM")
+            self.assertTrue(raw.decode("ascii"), msg=f"{bat_name} must remain pure ASCII")
+
+        py_exe = sys.executable
+        bot_script = os.path.join(PROJECT_ROOT, "execution", "trading_bot_holdings_only.py")
+
+        # CLI must accept --no-condition, empty --condition, and bare --condition safely
+        for args_tail in (["--no-condition", "--help"], ["--condition", "", "--help"], ["--condition", "--help"]):
+            res = subprocess.run(
+                [py_exe, "-X", "utf8", bot_script, *args_tail],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr.decode("utf-8", errors="replace"))
+
+        if sys.platform.startswith("win"):
+            for bat_name in ("holdings_bot_top5.bat", "holdings_bot.bat"):
+                bat_path = os.path.join(PROJECT_ROOT, bat_name)
+                res = subprocess.run(
+                    ["cmd.exe", "/d", "/c", bat_path, "--help"],
+                    cwd=PROJECT_ROOT,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=20,
+                )
+                stdout = res.stdout.decode("utf-8", errors="replace")
+                stderr = res.stderr.decode("utf-8", errors="replace")
+                self.assertEqual(res.returncode, 0, msg=f"{bat_name} failed: stdout={stdout}\nstderr={stderr}")
+                self.assertIn("--no-condition", stdout)
+
+    def test_10_unified_tema5_60_loss_stop_and_no_youtube_remnants(self):
+        # 1) Loss exit on TEMA 5-60 Dead Cross triggers STOP_LOSS with 100% qty
+        row_60m, df_daily = _dummy_60m_and_daily()
+        strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
+
+        def _row(c, t5, t20, t60, t120, gh, rsi, gc5=False, dc5_60=False):
+            return {
+                "open": c, "high": c * 1.002, "low": c * 0.998, "close": c,
+                "sma20": c * 0.995, "sma40": c * 0.990, "sma60": c * 0.985,
+                "tema5": t5, "tema20": t20, "tema60": t60, "tema120": t120,
+                "theme_gate_high": gh, "theme_seryek": c * 1.05, "theme_gijun": c * 1.08,
+                "rsi14": rsi, "gate_cross_up": gc5,
+                "is_tema5_60_bull": (t5 > t60), "is_tema5_60_dc": dc5_60,
+                "is_tema5_60_dead": (dc5_60 or t5 < t60),
+            }
+
+        bars = [_row(10000, 9960, 9980, 9950, 9900, 10100, 52.0) for _ in range(18)]
+        bars.append(_row(10080, 10040, 10010, 9980, 9920, 10100, 57.0, gc5=True))
+        bars.append(_row(10200, 10130, 10050, 10020, 9950, 10100, 64.0))
+        with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
+            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10200.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o1)
+            self.assertEqual(o1.action, "BUY_1")
+            bars.append(_row(9950, 10010, 10070, 10040, 10000, 10100, 41.0, dc5_60=True))
+            o_sl = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9950.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o_sl)
+            self.assertEqual(o_sl.action, "STOP_LOSS")
+            self.assertEqual(o_sl.qty, 1)
+            self.assertIn("TEMA 5-60", o_sl.reason)
+
+        # 2) Verify requirements.txt & .gitignore no longer carry YouTube/Shorts/video tooling
+        with open(os.path.join(PROJECT_ROOT, "requirements.txt"), encoding="utf-8") as rf:
+            req_text = rf.read().lower()
+        for dead_pkg in ("moviepy", "imageio", "opencv-python", "google-api-python-client", "google-auth-oauthlib"):
+            self.assertNotIn(dead_pkg, req_text)
+        with open(os.path.join(PROJECT_ROOT, ".gitignore"), encoding="utf-8") as gf:
+            gi_text = gf.read().lower()
+        self.assertNotIn("*.mp4", gi_text)
+        self.assertNotIn("*.glb", gi_text)
 
 
 if __name__ == "__main__":

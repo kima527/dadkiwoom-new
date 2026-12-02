@@ -36,13 +36,3 @@ logs/
 .venv/
 venv/
 
-# 3D Assets & Media Outputs
-outputs/
-*.glb
-*.gltf
-*.bvh
-*.mp4
-*.avi
-*.mov
-*.raw.mp4
-

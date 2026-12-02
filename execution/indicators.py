@@ -475,6 +475,9 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     df['is_sma5_20_bull'] = df['sma5'] > df['sma20']
     df['is_sma5_20_dc'] = (df['sma5'].shift(1) >= df['sma20'].shift(1)) & (df['sma5'] < df['sma20'])
     df['is_sma5_20_dead'] = df['is_sma5_20_dc'] | (df['sma5'] < df['sma20'])
+    df['is_sma20_40_60_aligned'] = (
+        (df['sma20'] > df['sma40']) & (df['sma40'] > df['sma60']) & (df['sma60'] > 0)
+    ).fillna(False)
 
     df['tema15_slope'] = df['tema15'].diff()
     df['tema30_slope'] = df['tema30'].diff()
@@ -565,6 +568,13 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     # 5 < 20 데드크로스/꺾임 신호
     df['is_tema_dead_5_20'] = df['tema5'] < df['tema20']
     df['is_tema5_20_bull'] = df['tema5'] > df['tema20']
+
+    # TEMA 5-60 골든/데드크로스 신호 (일원화 매도 기준선)
+    df['is_tema5_60_bull'] = ((df['tema5'] > df['tema60']) & (df['tema60'] > 0)).fillna(False)
+    df['is_tema5_60_dc'] = (
+        (df['tema5'].shift(1) >= df['tema60'].shift(1)) & (df['tema5'] < df['tema60'])
+    ).fillna(False)
+    df['is_tema5_60_dead'] = (df['is_tema5_60_dc'] | (df['tema5'] < df['tema60'])).fillna(False)
 
     prev_c = df['close'].shift(1)
     prev_gh = df['theme_gate_high'].shift(1)

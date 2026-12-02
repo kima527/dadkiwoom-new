@@ -314,9 +314,9 @@ class ThemeGate60mStrategy:
             self.position.m3_dead_cross_seen = True
 
         # ⚡ [1분봉 주력 파동·매매 지표]:
-        #    - 관심: 1분봉 TEMA 5-20 골든크로스
-        #    - 1차(50%): 급등관문고가선(theme_gate_high) 돌파 / 2차(50%): RSI(14) 70 돌파
-        #    - 익절/청산: 세력선 돌파 후 기준선 50% 익절 · 미돌파 전량 매도 / 절대손절: TEMA 60-120 데드크로스
+        #    - 관심: 1분봉 TEMA 5-20 골든크로스 & 단순이평 SMA 20>40>60 정배열
+        #    - 1차(50%): 급등관문고가선(theme_gate_high) 돌파 / 2차(50%): SMA 20>40>60 + RSI(14) 70 돌파
+        #    - 매도 일원화: 1분봉 TEMA 5-60 데드크로스(TEMA5 < TEMA60) 시 전량 매도
         df_2m_raw = kwargs.get('df_2m', None)
         has_2m_wave = False
         df_2m_calc = None
@@ -377,6 +377,7 @@ class ThemeGate60mStrategy:
         is_m1_tema5_rising = False
         is_m1_wma5_20_bull = False
         is_m1_sma40_gt_60 = False
+        is_m1_sma20_40_60_bull = False
         is_m1_sma5_60_bull = False
         is_m1_sma5_60_gc_bar = False
         is_m1_sma5_60_dc_bar = False
@@ -544,6 +545,11 @@ class ThemeGate60mStrategy:
                 m1_s60 = float(last_1m.get('sma60', np.nan))
                 is_m1_sma40_gt_60 = bool(
                     not np.isnan(m1_s40) and not np.isnan(m1_s60) and m1_s60 > 0 and m1_s40 > m1_s60
+                )
+                is_m1_sma20_40_60_bull = bool(
+                    not any(np.isnan(x) for x in (m1_s20, m1_s40, m1_s60))
+                    and m1_s60 > 0
+                    and (m1_s20 > m1_s40 > m1_s60)
                 )
                 is_m1_sma5_60_gc_bar = bool(last_1m.get('is_sma5_60_gc', False))
                 is_m1_sma5_60_dc_bar = bool(last_1m.get('is_sma5_60_dc', False))
@@ -902,14 +908,17 @@ class ThemeGate60mStrategy:
 
         def _is_1m_gate_high_buy_ready() -> tuple[bool, str, str]:
             """
-            1분봉 TEMA 5-20 골든크로스 관심 + 급등관문고가선(theme_gate_high) 돌파 1차(50%) 매수 판정:
+            1분봉 TEMA 5-20 골든크로스 관심 + SMA 20>40>60 정배열 + 급등관문고가선(theme_gate_high) 돌파 1차(50%) 매수 판정:
               1) 1분봉 TEMA 5 > TEMA 20 골든크로스 상승 관심 상태
-              2) 1분봉 급등관문고가선(theme_gate_high) 상향 돌파
-              3) 동일 5-20 골든크로스 파동 중복 재진입 방지 (last_entry_gc_key)
+              2) 1분봉 단순이평 SMA 20 > SMA 40 > SMA 60 정배열 충족
+              3) 1분봉 급등관문고가선(theme_gate_high) 상향 돌파
+              4) 동일 5-20 골든크로스 파동 중복 재진입 방지 (last_entry_gc_key)
             """
             if not has_2m_wave:
                 return False, "", ""
             if not is_m1_tema5_20_bull or is_m1_tema5_20_dead:
+                return False, "", ""
+            if not is_m1_sma20_40_60_bull:
                 return False, "", ""
             if np.isnan(active_1m_gate_high) or active_1m_gate_high <= 0:
                 return False, "", ""
@@ -1003,9 +1012,14 @@ class ThemeGate60mStrategy:
             cond_tag = "🔔[실시간조건검색] " if is_condition_pick else ""
             wave_lbl = f"{self.position.wave_no}파 반복매수" if is_reentry_wave else "1파 매수"
             rsi_txt = f"{rsi14_1m:.1f}" if not np.isnan(rsi14_1m) else "N/A"
+            s20_txt = f"{m1_s20:,.0f}" if not np.isnan(m1_s20) else "N/A"
+            s40_txt = f"{m1_s40:,.0f}" if not np.isnan(m1_s40) else "N/A"
+            s60_txt = f"{m1_s60:,.0f}" if not np.isnan(m1_s60) else "N/A"
             trigger_str = (
                 f"⚡ [1분봉 {wave_lbl}·1차 50% 매수] "
-                f"TEMA5({m1_t5:,.0f})>TEMA20({m1_t20:,.0f}) 관심 · 급등관문고가선({active_1m_gate_high:,.0f}원) 돌파 "
+                f"TEMA5({m1_t5:,.0f})>TEMA20({m1_t20:,.0f}) 관심 · "
+                f"SMA20({s20_txt})>40({s40_txt})>60({s60_txt}) · "
+                f"급등관문고가선({active_1m_gate_high:,.0f}원) 돌파 "
                 f"➔ 가격 {buy_price:,.0f}원 {qty}주 (RSI14:{rsi_txt})"
             )
             order = TradeOrder(
@@ -1045,10 +1059,8 @@ class ThemeGate60mStrategy:
 
         # ─────────────────────────────────────────────────────────────
         # 2. 보유 중 상태 (FIRST_BUY_DONE / FULL_POSITION / REENTRY_HOLDING):
-        #    - 절대 손절선: 1분봉 TEMA 60-120 데드크로스 시 즉시 전량 매도
-        #    - 세력선 돌파 후 기준선 도달/돌파: 50% 분할 익절 (PARTIAL_TAKE_PROFIT)
-        #    - 세력선 돌파 후 기준선 미돌파(저항 하락/세력선·5-20 이탈): 100% 전량 매도
-        #    - FIRST_BUY_DONE 상태에서 RSI(14) 70 돌파 시: 잔여 50% 2차 매수 (BUY_2)
+        #    - 일원화 전량 매도: 1분봉 TEMA 5-60 데드크로스(TEMA5 < TEMA60) 시 즉시 전량 매도
+        #    - FIRST_BUY_DONE 상태에서 SMA 20>40>60 & RSI(14) 70 돌파 시: 잔여 50% 2차 매수 (BUY_2)
         # ─────────────────────────────────────────────────────────────
         elif self.position.state in (StrategyState.FIRST_BUY_DONE, StrategyState.FULL_POSITION, StrategyState.REENTRY_HOLDING):
             bot_entry_price = self.position.avg_price if self.position.avg_price > 0 else self.position.first_buy_price
@@ -1062,6 +1074,8 @@ class ThemeGate60mStrategy:
                     self.position.tema60_120_armed = True
                 if not np.isnan(m1_t5) and not np.isnan(m1_t20) and m1_t20 > 0 and m1_t5 >= m1_t20:
                     self.position.m1_tema5_20_armed = True
+                if not np.isnan(m1_t5) and not np.isnan(m1_t60) and m1_t60 > 0 and m1_t5 >= m1_t60:
+                    self.position.m1_tema5_60_armed = True
                 if not self.position.seryek_cleared and not np.isnan(active_1m_seryek) and active_1m_seryek > 0:
                     crossed_seryek = bool(
                         not np.isnan(prev_1m_close)
@@ -1094,6 +1108,8 @@ class ThemeGate60mStrategy:
                 m1_t240=m1_t240,
                 is_m1_tema5_20_dead=is_m1_tema5_20_dead,
                 is_m1_tema5_20_dc_bar=is_m1_tema5_20_dc_bar,
+                is_m1_tema5_60_dc_bar=is_m1_tema5_60_dc_bar,
+                is_m1_tema5_60_dead=is_m1_tema5_60_dead,
                 is_m1_tema60_120_dc_bar=is_m1_tema60_120_dc_bar,
                 is_m1_tema60_120_dead=is_m1_tema60_120_dead,
                 active_1m_seryek=active_1m_seryek,
@@ -1105,15 +1121,17 @@ class ThemeGate60mStrategy:
             if exit_order is not None:
                 return exit_order
 
-            # RSI(14) 70 돌파 시 2차 50% 매수 (FIRST_BUY_DONE -> FULL_POSITION)
+            # RSI(14) 70 돌파 + SMA 20>40>60 정배열 시 2차 50% 매수 (FIRST_BUY_DONE -> FULL_POSITION)
             if (
                 self.position.state == StrategyState.FIRST_BUY_DONE
                 and not self.position.rsi_buy2_done
                 and allow_new_buys
                 and has_2m_wave
+                and is_m1_sma20_40_60_bull
                 and not np.isnan(rsi14_1m)
                 and rsi14_1m > 0
-                and not is_m1_tema60_120_dc_bar
+                and not is_m1_tema5_60_dc_bar
+                and not (self.position.m1_tema5_60_armed and is_m1_tema5_60_dead)
             ):
                 rsi_trigger = bool(
                     is_1m_rsi70_cross_up
@@ -1161,7 +1179,7 @@ class ThemeGate60mStrategy:
                             amount=cost_2,
                             reason=(
                                 f"{cond_tag}🔥 [1분봉 2차 50% 매수·RSI 70 돌파] "
-                                f"RSI14({rsi14_1m:.1f} >= 70.0) ➔ 가격 {buy_price:,.0f}원 {qty_2}주 추가 매수"
+                                f"SMA20>40>60 · RSI14({rsi14_1m:.1f} >= 70.0) ➔ 가격 {buy_price:,.0f}원 {qty_2}주 추가 매수"
                             ),
                             stage="FULL_POSITION",
                         )
@@ -1185,10 +1203,8 @@ class ThemeGate60mStrategy:
         **kwargs
     ) -> Optional[TradeOrder]:
         """
-        1분봉 청산 평가 규칙:
-          1) [절대 손절선] 1분봉 TEMA 60-120 데드크로스 (TEMA60 < TEMA120) ➔ 전량 매도
-          2) [50% 분할 익절] 세력선(theme_seryek) 돌파 후 기준선(theme_gijun) 도달/돌파 시 50% 익절 (PARTIAL_TAKE_PROFIT)
-          3) [미돌파 전량 매도] 세력선 돌파 후 기준선을 돌파하지 못하고 저항 하락 / 세력선·TEMA5-20 이탈 시 100% 전량 매도
+        1분봉 일원화 청산 평가 규칙:
+          - [전량 매도] 1분봉 TEMA 5-60 데드크로스 (TEMA5 < TEMA60) ➔ 보유 수량 100% 전량 매도
         """
         if not self.position.entry_mode or self.position.total_qty <= 0:
             return None
@@ -1198,129 +1214,49 @@ class ThemeGate60mStrategy:
         m1_t20 = float(kwargs.get('m1_t20', np.nan))
         m1_t60 = float(kwargs.get('m1_t60', np.nan))
         m1_t120 = float(kwargs.get('m1_t120', np.nan))
-        is_m1_tema5_20_dc_bar = bool(kwargs.get('is_m1_tema5_20_dc_bar', False))
         is_m1_tema5_20_dead = bool(kwargs.get('is_m1_tema5_20_dead', False))
-        is_m1_tema60_120_dc_bar = bool(kwargs.get('is_m1_tema60_120_dc_bar', False))
-        is_m1_tema60_120_dead = bool(kwargs.get('is_m1_tema60_120_dead', False))
-        active_1m_seryek = float(kwargs.get('active_1m_seryek', np.nan))
-        active_1m_gijun = float(kwargs.get('active_1m_gijun', np.nan))
-        last_1m_open = float(kwargs.get('last_1m_open', tick_close))
+        is_m1_tema5_60_dc_bar = bool(kwargs.get('is_m1_tema5_60_dc_bar', False))
+        is_m1_tema5_60_dead = bool(kwargs.get('is_m1_tema5_60_dead', False))
         cur_bar_key = str(kwargs.get('cur_bar_key', '') or '')
 
         has_5 = not np.isnan(m1_t5) and m1_t5 > 0
         has_20 = not np.isnan(m1_t20) and m1_t20 > 0
         has_60 = not np.isnan(m1_t60) and m1_t60 > 0
         has_120 = not np.isnan(m1_t120) and m1_t120 > 0
-        has_seryek = not np.isnan(active_1m_seryek) and active_1m_seryek > 0
-        has_gijun = not np.isnan(active_1m_gijun) and active_1m_gijun > 0
 
         if has_2m_wave and has_5 and has_20 and m1_t5 >= m1_t20:
             self.position.m1_tema5_20_armed = True
+        if has_2m_wave and has_5 and has_60 and m1_t5 >= m1_t60:
+            self.position.m1_tema5_60_armed = True
         if has_2m_wave and has_60 and has_120 and m1_t60 >= m1_t120:
             self.position.tema60_120_armed = True
 
         bar_advanced = bool(cur_bar_key) and (cur_bar_key != getattr(self.position, 'entry_bar_key', ''))
         ready_for_exit = bar_advanced or (holding_sec >= 5.0)
-        if not has_2m_wave or not ready_for_exit:
+        if not has_2m_wave or not ready_for_exit or not (has_5 and has_60):
             return None
 
-        # 1) [절대 손절선] 1분봉 TEMA 60-120 데드크로스 ➔ 전량 매도
-        abs_stop_dc = bool(
-            has_60
-            and has_120
-            and (
-                is_m1_tema60_120_dc_bar
-                or (self.position.tema60_120_armed and is_m1_tema60_120_dead)
-                or (m1_t60 < m1_t120 and is_m1_tema5_20_dead and profit_rate <= -2.0)
-            )
+        # [일원화 매도선] 1분봉 TEMA 5-60 데드크로스 (TEMA5 < TEMA60) ➔ 보유 전량 매도
+        t5_60_dead_now = bool(is_m1_tema5_60_dead or (m1_t5 < m1_t60))
+        unified_t5_60_exit = bool(
+            is_m1_tema5_60_dc_bar
+            or (self.position.m1_tema5_60_armed and t5_60_dead_now)
+            or (m1_t5 < m1_t60 and is_m1_tema5_20_dead and profit_rate <= -2.0)
         )
-        if abs_stop_dc:
-            action_type = "STOP_LOSS" if profit_rate < 0.0 else "TAKE_PROFIT"
-            sell_reason = (
-                f"🚨 [절대손절선·1분봉 TEMA 60-120 데드크로스] "
-                f"TEMA60({m1_t60:,.0f}원) < TEMA120({m1_t120:,.0f}원) 전량 매도 "
-                f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
-            )
-        else:
-            is_exit = False
-            action_type = "TAKE_PROFIT"
-            sell_reason = ""
+        if not unified_t5_60_exit:
+            return None
 
-            # 2) 세력선 돌파 이후 기준선(theme_gijun) 50% 익절 / 미돌파 시 전량 매도
-            if self.position.seryek_cleared and not self.position.partial_tp_done:
-                if has_gijun and tick_close >= active_1m_gijun and profit_rate > 0.0:
-                    if self.position.total_qty >= 2:
-                        sell_qty = max(1, self.position.total_qty // 2)
-                        sell_amt = sell_qty * tick_close
-                        self.cash += sell_amt
-                        self.position.total_qty -= sell_qty
-                        self.position.partial_tp_done = True
-                        self.position.first_gijun_cleared = True
-                        self.position.support_gijun_price = float(active_1m_gijun)
-                        self.position.cleared_gijun_price = float(active_1m_gijun)
-                        self.position.state = StrategyState.REENTRY_HOLDING
-                        order = TradeOrder(
-                            timestamp=timestamp,
-                            action="PARTIAL_TAKE_PROFIT",
-                            price=tick_close,
-                            qty=sell_qty,
-                            amount=sell_amt,
-                            reason=(
-                                f"🎯 [세력선 돌파 후 1분봉 기준선 50% 익절] "
-                                f"현재가({tick_close:,.0f}원) >= 기준선({active_1m_gijun:,.0f}원) ➔ "
-                                f"{sell_qty}주 익절, 잔여 코어 {self.position.total_qty}주 홀딩(수익률: {profit_rate:+.2f}%)"
-                            ),
-                            stage=StrategyState.REENTRY_HOLDING.value,
-                        )
-                        self.trade_history.append(order)
-                        return order
-                    else:
-                        # 1주만 보유 중(2차 RSI70 미체결 상태) 기준선 돌파 ➔ 분할 불가로 코어 승격 홀딩(TEMA 60-120 DC까지 추적)
-                        self.position.partial_tp_done = True
-                        self.position.first_gijun_cleared = True
-                        self.position.support_gijun_price = float(active_1m_gijun)
-                        self.position.cleared_gijun_price = float(active_1m_gijun)
-                        return None
-
-                # 기준선 미돌파 실패 전량 매도 조건:
-                #  (a) 기준선 부근(99.5% 이상) 도달 후 돌파 실패·되밀림 하락
-                #  (b) 기준선 미달 상태에서 세력선 하향 이탈(또는 5-20 DC 동반)
-                rejected_at_gijun = bool(
-                    self.position.touched_target_gijun
-                    and has_gijun
-                    and tick_close < active_1m_gijun
-                    and (
-                        is_m1_tema5_20_dead
-                        or tick_close < last_1m_open * 0.998
-                        or (self.position.wave_high_price > 0 and tick_close <= self.position.wave_high_price * 0.995)
-                        or tick_close < active_1m_gijun * 0.993
-                    )
-                )
-                failed_below_seryek = bool(
-                    has_seryek
-                    and tick_close < active_1m_seryek * 0.998
-                    and (not has_gijun or tick_close < active_1m_gijun)
-                    and (
-                        bar_advanced
-                        or is_m1_tema5_20_dc_bar
-                        or is_m1_tema5_20_dead
-                        or (self.position.wave_high_price > 0 and tick_close <= self.position.wave_high_price * 0.996)
-                    )
-                )
-                if rejected_at_gijun or failed_below_seryek:
-                    is_exit = True
-                    action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
-                    gijun_txt = f"{active_1m_gijun:,.0f}원" if has_gijun else "N/A"
-                    seryek_txt = f"{active_1m_seryek:,.0f}원" if has_seryek else "N/A"
-                    fail_kind = "기준선 저항·미돌파" if rejected_at_gijun else "기준선 미달·세력선 이탈"
-                    sell_reason = (
-                        f"📉 [1분봉 세력선 돌파 후 {fail_kind} 전량 매도] "
-                        f"현재가({tick_close:,.0f}원) | 세력선:{seryek_txt} | 기준선:{gijun_txt} "
-                        f"➔ 100% 전량 매도 (수익률: {profit_rate:+.2f}%)"
-                    )
-
-            if not is_exit:
-                return None
+        action_type = "TAKE_PROFIT" if profit_rate >= 0.0 else "STOP_LOSS"
+        exit_badge = (
+            "🎯 [익절·1분봉 TEMA 5-60 데드크로스]"
+            if profit_rate >= 0.0
+            else "🚨 [손절·1분봉 TEMA 5-60 데드크로스]"
+        )
+        sell_reason = (
+            f"{exit_badge} "
+            f"TEMA5({m1_t5:,.0f}원) < TEMA60({m1_t60:,.0f}원) 전량 매도 "
+            f"(체결가: {tick_close:,.0f}원, 수익률: {profit_rate:+.2f}%)"
+        )
 
         now_ts = time.time()
         self.last_sell_time = now_ts

@@ -4,7 +4,7 @@ cd /d "%~dp0"
 set TARGET_DIR=E:\HolyGrail_Bot
 
 echo ===============================================================================
-echo   🚀 [E:/ 드라이브 자동 패키징] 유튜브 파일 제외 · 순수 성배 로직 가상매매 감시팩 추출
+echo   🚀 [E:/ 드라이브 자동 패키징] 순수 성배 로직 가상매매 감시팩 추출
 echo   대상 경로: %TARGET_DIR%
 echo ===============================================================================
 echo.
@@ -24,7 +24,7 @@ echo [1/4] 노트북 전용 가상매매 감시 실행 파일 복사 중...
 copy /Y "holdings_bot_laptop_dryrun.bat" "%TARGET_DIR%\" >nul
 copy /Y "install_laptop_packages.bat" "%TARGET_DIR%\" >nul
 
-echo [2/4] 성배 로직 핵심 엔진(execution) 7개 파일만 선별 복사 중 (유튜브 관련 파일 100%% 제외)...
+echo [2/4] 성배 로직 핵심 엔진(execution) 파일 선별 복사 중...
 copy /Y "execution\trading_bot_holdings_only.py" "%TARGET_DIR%\execution\" >nul
 copy /Y "execution\strategy.py" "%TARGET_DIR%\execution\" >nul
 copy /Y "execution\indicators.py" "%TARGET_DIR%\execution\" >nul
@@ -45,7 +45,6 @@ if exist "real trading\target_pick.csv" copy /Y "real trading\target_pick.csv" "
 echo.
 echo ===============================================================================
 echo ✅ [추출 완료!] %TARGET_DIR% 폴더에 순수 성배 로직 가상매매 감시팩이 생성되었습니다!
-echo    - 유튜브 관련 파일은 단 1개도 포함되지 않았습니다.
 echo    - 노트북으로 옮기신 후:
 echo      1) 최초 1회: install_laptop_packages.bat 더블클릭
 echo      2) 평상시:   holdings_bot_laptop_dryrun.bat 더블클릭 (실제 주문 0%% 가상매매 감시)

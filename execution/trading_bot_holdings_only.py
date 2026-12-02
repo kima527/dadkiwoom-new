@@ -5,8 +5,8 @@ trading_bot_holdings_only.py - 키움 실시간 조건검색 전용 1종목 집�
 1. 장운영 시간 안전장치: NXT 프리마켓(08:00~08:50) + KRX 정규장(09:00~15:30) + NXT 애프터마켓(15:40~20:00) 3대 세션 자동 연동 (세션 외 및 주말 주문 원천 차단)
 2. 모의/실전 안전 모드: DRY_RUN 플래그로 실제 주문 없이 신호 검증 가능
 3. 매수 대상: 키움 실시간 조건검색식 수신 종목만 신규 매수 (계좌 기존 보유/1주 종목은 매수·매도 대상에서 100% 배제)
-4. 분할 매수: 1분봉 TEMA 5-20 골든크로스 관심 ➔ 급등관문고가선(theme_gate_high) 돌파 1차 50% / RSI(14) 70 돌파 2차 50%
-5. 매도/손절 원칙: 세력선 돌파 후 기준선(theme_gijun) 도달·돌파 시 50% 익절(미돌파 전량 매도) / 절대 손절선은 1분봉 TEMA 60-120 데드크로스
+4. 분할 매수: 1분봉 TEMA 5-20 골든크로스 + SMA 20>40>60 정배열 관심 ➔ 급등관문고가선(theme_gate_high) 돌파 1차 50% / SMA 20>40>60 + RSI(14) 70 돌파 2차 50%
+5. 매도 일원화: 1분봉 TEMA 5-60 데드크로스(TEMA5 < TEMA60) 시 보유 전량 매도
 6. 매도 후 원칙: 5초 정산 대기 후 현금화(PROFIT_TAKEN 복귀) 및 1종목 슬롯 즉시 개방
 """
 
@@ -385,7 +385,7 @@ class SafeHoldingsThemeGateBot:
                 else f"실시간 조건검색({self.condition_name}) 중복 4·3·2순 Top10 엄선"
             )
             logger.info(
-                f" 🚀 [키움 실전 계좌 거래 모드] {qty_tag} + {src_tag} + 1분봉 TEMA 5-20 GC 관심(급등관문고가선 50% + RSI70 50%) / 세력선->기준선 50% 익절(미돌파 전량) · 절대손절 TEMA 60-120 DC"
+                f" 🚀 [키움 실전 계좌 거래 모드] {qty_tag} + {src_tag} + 1분봉 TEMA 5-20 GC · SMA 20>40>60(급등관문고가선 50% + RSI70 50%) / 매도 일원화 TEMA 5-60 DC"
             )
         else:
             logger.info(" 🧪 [시뮬레이션 모드] 가상 데이터 모드")
@@ -1505,7 +1505,7 @@ class SafeHoldingsThemeGateBot:
                     self._restore_stock_wave_context(code, strat)
                     pool_lbl = "AI Top5 관심종목 편입" if is_wl_pick else "조건검색 Top10 후보 편입"
                     logger.info(
-                        f"   🔔 [{name}({code})] {pool_lbl} ({target_tag} | {strat.position.state.value} 대기 ➔ 1분봉 TEMA 5-20 GC · 관문고가선 감시)"
+                        f"   🔔 [{name}({code})] {pool_lbl} ({target_tag} | {strat.position.state.value} 대기 ➔ 1분봉 TEMA 5-20 GC · SMA 20>40>60 · 관문고가선 감시)"
                     )
                 else:
                     # 🛡️ [기존 계좌 보유 자산 절대 보호 원칙]
@@ -2813,7 +2813,7 @@ class SafeHoldingsThemeGateBot:
             act_state = act_pos.state.value
             logger.info(
                 f"🔒 [1종목 순환매매 슬롯 1/1 점유] 봇 운용 종목: [{act_name}({active_code})] 상태: {act_state}(W{act_pos.wave_no}) "
-                f"➔ 1분봉 세력선→기준선 50% 익절(미돌파 전량) · 절대손절 TEMA 60-120 DC 감시 중"
+                f"➔ 1분봉 TEMA 5-60 데드크로스 일원화 매도 감시 중"
             )
         elif focus_code:
             f_name = self.get_stock_name(focus_code)
@@ -2827,7 +2827,7 @@ class SafeHoldingsThemeGateBot:
             open3m_tag = " · ⚡시가3분 대응 가동" if is_opening_3m else ""
             logger.info(
                 f"🔓 [1종목 순환매매 슬롯 0/1 비어있음] 봇 운용·집중 종목 없음 ({lock_note}{open3m_tag}) "
-                "➔ 1분봉 TEMA 5-20 GC 관심 · 급등관문고가선(50%) + RSI70(50%) 진입 대기"
+                "➔ 1분봉 TEMA 5-20 GC · SMA 20>40>60 · 급등관문고가선(50%) + RSI70(50%) 진입 대기"
             )
 
         buy_candidates = []
@@ -3079,7 +3079,7 @@ class SafeHoldingsThemeGateBot:
                     opening_3m_mode=is_opening_3m,
                 ) if hasattr(self, 'strength_engine') else {'passed': True}
 
-                # 🛡️ [미체결 매수 주문 조기 취소 방어]: 체결 전 1분봉 TEMA 5-20 이탈 또는 TEMA 60-120 데드크로스 확정 시 미체결 매수 즉시 취소
+                # 🛡️ [미체결 매수 주문 조기 취소 방어]: 체결 전 1분봉 TEMA 5-20 이탈, TEMA 5-60 데드크로스 또는 SMA 20>40>60 이탈 시 미체결 매수 즉시 취소
                 df_1m_guard = df_1m if (isinstance(df_1m, pd.DataFrame) and len(df_1m) >= 20) else pd.DataFrame()
                 if code in self.pending_buy_orders and not df_1m_guard.empty:
                     try:
@@ -3089,16 +3089,23 @@ class SafeHoldingsThemeGateBot:
                             p_t5 = float(lp.get('tema5', np.nan))
                             p_t20 = float(lp.get('tema20', np.nan))
                             p_t60 = float(lp.get('tema60', np.nan))
-                            p_t120 = float(lp.get('tema120', np.nan))
+                            p_s20 = float(lp.get('sma20', np.nan))
+                            p_s40 = float(lp.get('sma40', np.nan))
+                            p_s60 = float(lp.get('sma60', np.nan))
                             is_5_20_dc = bool(not np.isnan(p_t5) and not np.isnan(p_t20) and p_t20 > 0 and p_t5 < p_t20)
-                            is_60_120_dc = bool(
-                                getattr(strat.position, 'tema60_120_armed', False)
+                            is_5_60_dc = bool(
+                                getattr(strat.position, 'm1_tema5_60_armed', False)
+                                and not np.isnan(p_t5)
                                 and not np.isnan(p_t60)
-                                and not np.isnan(p_t120)
-                                and p_t120 > 0
-                                and p_t60 < p_t120
+                                and p_t60 > 0
+                                and p_t5 < p_t60
                             )
-                            if is_5_20_dc or is_60_120_dc:
+                            is_sma_broken = bool(
+                                not any(np.isnan(x) for x in (p_s20, p_s40, p_s60))
+                                and p_s60 > 0
+                                and not (p_s20 > p_s40 > p_s60)
+                            )
+                            if is_5_20_dc or is_5_60_dc or is_sma_broken:
                                 p_pend = self.pending_buy_orders.get(code, {})
                                 ord_no_b = str(p_pend.get('order_no', ''))
                                 qty_b = int(p_pend.get('qty', 0))
@@ -3106,7 +3113,11 @@ class SafeHoldingsThemeGateBot:
                                     self.api.cancel_order(ord_no_b, code, qty_b)
                                 self._rollback_strategy_state(strat, p_pend.get('order'), p_pend.get('prev_pos'), p_pend.get('prev_cash'))
                                 self.pending_buy_orders.pop(code, None)
-                                dc_lbl = "TEMA 60-120 DC" if is_60_120_dc else "TEMA 5-20 DC"
+                                dc_lbl = (
+                                    "TEMA 5-60 DC"
+                                    if is_5_60_dc
+                                    else ("TEMA 5-20 DC" if is_5_20_dc else "SMA 20>40>60 이탈")
+                                )
                                 logger.warning(f"🚫 [미체결 중 1분봉 {dc_lbl} 발생 ➔ 매수 취소] [{name}({code})] 주문번호:{ord_no_b}")
                                 continue
                     except Exception:
@@ -3308,19 +3319,23 @@ class SafeHoldingsThemeGateBot:
                             t5_1m = float(l1m.get('tema5', np.nan))
                             t20_1m = float(l1m.get('tema20', np.nan))
                             t60_1m = float(l1m.get('tema60', np.nan))
-                            t120_1m = float(l1m.get('tema120', np.nan))
+                            s20_1m = float(l1m.get('sma20', np.nan))
+                            s40_1m = float(l1m.get('sma40', np.nan))
+                            s60_1m = float(l1m.get('sma60', np.nan))
                             gh_1m = float(l1m.get('theme_gate_high', np.nan))
-                            sr_1m = float(l1m.get('theme_seryek', np.nan))
-                            gj_1m = float(l1m.get('theme_gijun', np.nan))
                             rsi_1m = float(l1m.get('rsi14', np.nan))
                             t5_20_tag = "5>20관심" if (not np.isnan(t5_1m) and not np.isnan(t20_1m) and t5_1m > t20_1m) else "5<=20대기"
+                            sma_ok = bool(
+                                not any(np.isnan(x) for x in (s20_1m, s40_1m, s60_1m))
+                                and s60_1m > 0
+                                and (s20_1m > s40_1m > s60_1m)
+                            )
+                            sma_tag = "SMA정배열" if sma_ok else "SMA미정배열"
                             gh_txt = f"{gh_1m:,.0f}" if (not np.isnan(gh_1m) and gh_1m > 0) else "N/A"
-                            sr_txt = f"{sr_1m:,.0f}" if (not np.isnan(sr_1m) and sr_1m > 0) else "N/A"
-                            gj_txt = f"{gj_1m:,.0f}" if (not np.isnan(gj_1m) and gj_1m > 0) else "N/A"
                             rsi_txt = f"{rsi_1m:.1f}" if not np.isnan(rsi_1m) else "N/A"
+                            t5_txt = f"{t5_1m:,.0f}" if not np.isnan(t5_1m) else "N/A"
                             t60_txt = f"{t60_1m:,.0f}" if not np.isnan(t60_1m) else "N/A"
-                            t120_txt = f"{t120_1m:,.0f}" if not np.isnan(t120_1m) else "N/A"
-                            m1_str = f"{t5_20_tag} [고가:{gh_txt}/세력:{sr_txt}/기준:{gj_txt}/RSI:{rsi_txt}/60:{t60_txt}/120:{t120_txt}]"
+                            m1_str = f"{t5_20_tag}·{sma_tag} [T5:{t5_txt}/T60:{t60_txt}/고가:{gh_txt}/RSI:{rsi_txt}]"
                     except Exception:
                         pass
 
@@ -3601,7 +3616,7 @@ class SafeHoldingsThemeGateBot:
 
                 w_entry_mode = str(getattr(w_strat.position, 'entry_mode', '') or '')
                 if w_entry_mode == "1M_TEMA5_20_GATE_HIGH":
-                    mode_tag = f"{w_fut_label} {w_fut_badge} 1분봉 TEMA5-20 GC 관심 · 급등관문고가선 돌파 1차 50%"
+                    mode_tag = f"{w_fut_label} {w_fut_badge} 1분봉 TEMA5-20 GC · SMA20>40>60 · 급등관문고가선 돌파 1차 50%"
                 elif w_entry_mode == "2M_OPEN3M":
                     mode_tag = f"{w_fut_label} {w_fut_badge} 시가3분 야간선물({winner.get('overnight_regime', w_fut_label)})·2분봉 RVP"
                 else:
@@ -3633,10 +3648,10 @@ class SafeHoldingsThemeGateBot:
                     self._rollback_strategy_state(other['strat'], other['order'], other['prev_pos'], other['prev_cash'])
 
     def start_loop(self, interval_sec: int = 5):
-        """실시간 반복 감시 시작 (1분봉 TEMA 5-20 GC 관심·관문고가선 50% + RSI70 50% / 세력선->기준선 50% 익절·미돌파 전량매도 / 절대손절 TEMA 60-120 DC)"""
+        """실시간 반복 감시 시작 (1분봉 TEMA 5-20 GC · SMA 20>40>60 · 관문고가선 50% + RSI70 50% / TEMA 5-60 DC 일원화 전량매도)"""
         logger.info(
             f"🔄 실시간 조건검색({self.condition_name}) 중복 4·3·2순 Top10 엄선 & "
-            f"1분봉 TEMA 5-20 GC(급등관문고가선 50% + RSI 70 50%) / 세력선 돌파 후 기준선 50% 익절(미돌파 전량) · 절대손절(TEMA 60-120 DC) 감시를 시작합니다 (대기 {interval_sec}초, 보유중 2초)."
+            f"1분봉 TEMA 5-20 GC · SMA 20>40>60(급등관문고가선 50% + RSI 70 50%) / TEMA 5-60 데드크로스 일원화 매도 감시를 시작합니다 (대기 {interval_sec}초, 보유중 2초)."
         )
         try:
             while True:
@@ -3649,7 +3664,7 @@ class SafeHoldingsThemeGateBot:
                 woke_early = self.condition_wakeup_event.wait(timeout=wait_sec)
                 if woke_early:
                     self.condition_wakeup_event.clear()
-                    logger.info("⚡ [실시간 후보/수급 갱신] Top10 후보 등록 및 1분봉 TEMA 5-20 관문고가선 · RSI 70 타점 점검!")
+                    logger.info("⚡ [실시간 후보/수급 갱신] Top10 후보 등록 및 1분봉 TEMA 5-20 · SMA 20>40>60 · 관문고가선 · RSI 70 타점 점검!")
         except KeyboardInterrupt:
             logger.info("🛑 사용자에 의해 감시 루프가 정상 종료되었습니다.")
 
@@ -3660,8 +3675,10 @@ if __name__ == '__main__':
     parser.add_argument("--once", action="store_true", help="1회 감시만 실행 후 종료")
     parser.add_argument("--dry-run", action="store_true", help="모의 안전 모드(주문 미전송)")
     parser.add_argument("--interval", type=int, default=5, help="루프 감시 주기(초, 기본 5초·보유중 2초)")
-    parser.add_argument("--condition", type=str, default="Traiding,traiding,Traiding1,traiding1",
+    parser.add_argument("--condition", nargs="?", const="", type=str, default="Traiding,traiding,Traiding1,traiding1",
                         help="키움 실시간 조건검색식 이름 (빈 문자열이면 조건검색 미사용·시세전용 웹소켓)")
+    parser.add_argument("--no-condition", action="store_true",
+                        help="조건검색 미사용 강제 (시세전용 웹소켓 + 관심종목 Top5 모드)")
     parser.add_argument("--watchlist-file", type=str, default="",
                         help="조건검색 대신 감시할 관심종목 JSON/CSV 파일 경로 (예: execution/top5_volatile_watchlist.json)")
     parser.add_argument("--watchlist", type=str, default="",
@@ -3711,22 +3728,27 @@ if __name__ == '__main__':
             )
             sys.exit(1)
 
+    effective_condition = "" if args.no_condition else str(args.condition or "")
     explicit_wl_codes = [c.strip() for c in str(args.watchlist or "").split(",") if c.strip()]
-    bot = SafeHoldingsThemeGateBot(
-        is_real=True,
-        dry_run=args.dry_run,
-        condition_name=args.condition,
-        enable_ws=(not args.no_ws),
-        min_overlap=args.min_overlap,
-        fixed_qty=args.fixed_qty,
-        min_cond_stay_sec=args.min_stay_sec,
-        watchlist_file=args.watchlist_file,
-        watchlist_codes=explicit_wl_codes,
-        auto_top5_upgrade=(not args.no_auto_top5_upgrade),
-    )
+    try:
+        bot = SafeHoldingsThemeGateBot(
+            is_real=True,
+            dry_run=args.dry_run,
+            condition_name=effective_condition,
+            enable_ws=(not args.no_ws),
+            min_overlap=args.min_overlap,
+            fixed_qty=args.fixed_qty,
+            min_cond_stay_sec=args.min_stay_sec,
+            watchlist_file=args.watchlist_file,
+            watchlist_codes=explicit_wl_codes,
+            auto_top5_upgrade=(not args.no_auto_top5_upgrade),
+        )
 
-    if args.once:
-        bot.run_cycle()
-    else:
-        bot.start_loop(interval_sec=args.interval)
+        if args.once:
+            bot.run_cycle()
+        else:
+            bot.start_loop(interval_sec=args.interval)
+    except Exception as fatal_err:
+        logger.exception(f"❌ [치명적 오류] 봇 실행 중 예외로 종료되었습니다: {fatal_err}")
+        sys.exit(1)
 
