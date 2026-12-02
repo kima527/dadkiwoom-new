@@ -693,6 +693,101 @@ class TestHoldings1mStrategy(unittest.TestCase):
             if os.path.exists(wl_path):
                 os.unlink(wl_path)
 
+    def test_08_aftermarket_retry_ws_routing_and_nonblocking_upgrade(self):
+        import asyncio
+        import importlib
+        import time
+        from datetime import datetime as real_dt
+        from unittest.mock import AsyncMock
+
+        kc_mod = importlib.import_module("kiwoom_client")
+        ws_mod = importlib.import_module("websocket_client")
+
+        # 1) Unfilled sell retry in AFTER session must submit limit order ("00"), not market ("03")
+        api = _MockKiwoomApi()
+        api.holdings["104620"] = {"name": "노랑풍선", "qty": 1, "buy_price": 4800.0, "current_price": 4830.0}
+        api.get_unexecuted_orders = lambda: [{"stock_code": "104620", "order_no": "S9001", "unfilled_qty": 1}]
+        cancelled = []
+        api.cancel_order = lambda ord_no, code, qty: cancelled.append((ord_no, code, qty))
+
+        with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+            bot = SafeHoldingsThemeGateBot(
+                is_real=True,
+                dry_run=False,
+                condition_name="",
+                enable_ws=False,
+                fixed_qty=2,
+                auto_top5_upgrade=True,
+            )
+
+        bot.pending_sell_orders["104620"] = {
+            "order_no": "S9001",
+            "qty": 1,
+            "price": 4830.0,
+            "timestamp": time.time() - 12.0,
+        }
+        with patch("execution.trading_bot_holdings_only.get_market_session", return_value=(True, "통합 애프터마켓(16:00~20:00)", "AFTER")):
+            bot.refresh_holdings()
+
+        self.assertEqual(cancelled, [("S9001", "104620", 1)])
+        self.assertEqual(len(api.sell_orders), 1)
+        self.assertEqual(api.sell_orders[0]["order_type"], "00")
+
+        # 2) Auto upgrade must defer while an active position is open, and run once flat
+        strat = bot.strategies["104620"] = ThemeGate60mStrategy(fixed_qty=2)
+        strat.position.state = StrategyState.FIRST_BUY_DONE
+        strat.position.entry_mode = "1M_TEMA5_20_GATE_HIGH"
+        strat.position.total_qty = 1
+        bot.pending_sell_orders.clear()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump({"scanned_at": "2026-12-01 15:35:00", "candidates": [{"code": "999999", "name": "구종목", "score": 50.0}]}, tf)
+            wl_path = tf.name
+        bot.watchlist_file = wl_path
+        try:
+            with patch("execution.find_top5_volatile_stocks.run_find_top5") as mock_scan:
+                self.assertFalse(bot.maybe_auto_upgrade_top5(now_dt=real_dt(2026, 12, 2, 16, 10, 0)))
+                self.assertEqual(mock_scan.call_count, 0)
+
+                strat.position.state = StrategyState.IDLE
+                strat.position.total_qty = 0
+                strat.position.entry_mode = ""
+                mock_scan.return_value = {
+                    "scanned_at": "2026-12-02 16:10:05",
+                    "candidates": [{"code": "104620", "name": "노랑풍선", "score": 82.6}],
+                }
+                self.assertTrue(bot.maybe_auto_upgrade_top5(now_dt=real_dt(2026, 12, 2, 16, 10, 5)))
+                self.assertEqual(mock_scan.call_count, 1)
+        finally:
+            if os.path.exists(wl_path):
+                os.unlink(wl_path)
+
+        # 3) KiwoomWebSocketClient AFTER vs NXT 0B+0D & focus 0D subscription
+        ws = ws_mod.KiwoomWebSocketClient("", lambda *a: None, lambda *a: None, token_manager=object())
+        ws.send_message = AsyncMock()
+        asyncio.run(ws.sync_top10_stream(["104620", "002240"], exchange_hint="AFTER"))
+        sent_after = ws.send_message.call_args[0][0]
+        self.assertEqual(sent_after["data"][0]["item"], ["104620", "002240", "104620_NX", "002240_NX"])
+
+        asyncio.run(ws.subscribe_focus_orderbook("104620", exchange_hint="AFTER"))
+        sent_ob = ws.send_message.call_args[0][0]
+        self.assertEqual(sent_ob["data"][0]["item"], ["104620", "104620_NX"])
+
+        # 4) is_nxt_enabled must not cache False on transient None/failure
+        rc = kc_mod.KiwoomRealClient.__new__(kc_mod.KiwoomRealClient)
+        rc._nxt_enable_cache = {}
+        class _StubInfoApi:
+            def __init__(self):
+                self.calls = 0
+            def stock_information_inquiry_request_ka10100(self, stock_code):
+                self.calls += 1
+                return None if self.calls == 1 else {"return_code": 0, "nxtEnable": "Y"}
+        rc.stock_info_api = _StubInfoApi()
+        self.assertFalse(rc.is_nxt_enabled("002240"))
+        self.assertNotIn("002240", rc._nxt_enable_cache)
+        self.assertTrue(rc.is_nxt_enabled("002240"))
+        self.assertTrue(rc._nxt_enable_cache.get("002240"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

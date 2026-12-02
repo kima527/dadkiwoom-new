@@ -28,6 +28,7 @@ os.environ["KIWOOM_USE_SANDBOX"] = "false" # 실전 거래는 무조건 false �
 from kiwoom_rest_api.auth.token import TokenManager
 from kiwoom_rest_api.koreanstock.account import Account
 from kiwoom_rest_api.koreanstock.chart import Chart
+from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
 from kiwoom_rest_api.koreanstock.order import Order
 from kiwoom_rest_api.koreanstock.rank_info import RankInfo
 from kiwoom_rest_api.koreanstock.stockinfo import StockInfo
@@ -76,6 +77,7 @@ class KiwoomRealClient:
         self.order_api = Order(base_url=self.base_url, token_manager=self.token_manager)
         self.rank_api = RankInfo(base_url=self.base_url, token_manager=self.token_manager)
         self.stock_info_api = StockInfo(base_url=self.base_url, token_manager=self.token_manager)
+        self.market_condition_api = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
         self._tick_cache_lock = threading.Lock()
         self._tick_cache = {}
         self._minute_cache_lock = threading.Lock()
@@ -113,6 +115,7 @@ class KiwoomRealClient:
         _patch_api_instance(self.order_api, is_account=False)
         _patch_api_instance(self.rank_api, is_account=False)
         _patch_api_instance(self.stock_info_api, is_account=False)
+        _patch_api_instance(self.market_condition_api, is_account=False)
 
     # ═══════════════════════════════════════════════════════════
     # 🔒 종목코드 정규화 (모든 API 호출 전 반드시 이 메서드를 거침)
@@ -587,11 +590,11 @@ class KiwoomRealClient:
         enabled = False
         try:
             res = self.stock_info_api.stock_information_inquiry_request_ka10100(stock_code=clean_code)
-            if res and isinstance(res, dict):
+            if isinstance(res, dict) and res.get("return_code", 0) == 0 and "nxtEnable" in res:
                 enabled = str(res.get("nxtEnable", "") or "").strip().upper() == "Y"
+                self._nxt_enable_cache[clean_code] = enabled
         except Exception:
             enabled = False
-        self._nxt_enable_cache[clean_code] = enabled
         return enabled
 
     def _determine_exchange_and_order_type(self, order_type: str, price: float = None, stock_code: str = None) -> tuple:
@@ -1235,13 +1238,19 @@ class KiwoomRealClient:
             logger.error(f"Error fetching top price change rate stocks: {e}")
             return []
 
+    def _get_market_condition_api(self):
+        mc = getattr(self, "market_condition_api", None)
+        if mc is None:
+            mc = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
+            self.market_condition_api = mc
+        return mc
+
     def get_nxt_hoga(self, stock_code: str) -> dict:
         """
         NXT 시장의 실시간 최우선 매수/매도 호가를 조회합니다.
         """
         try:
-            from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
-            mc = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
+            mc = self._get_market_condition_api()
             clean_code = self._sanitize_code(stock_code)
             nxt_code = clean_code + "_NX"
             
@@ -1266,8 +1275,7 @@ class KiwoomRealClient:
         특정 종목의 실시간 호가 잔량을 조회하여, 매도 1호가~5호가의 총 잔량 금액을 계산합니다.
         """
         try:
-            from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
-            mc = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
+            mc = self._get_market_condition_api()
             clean_code = self._sanitize_code(stock_code)
             
             # 주간/야간 자동 판별 (기존 로직 재사용)

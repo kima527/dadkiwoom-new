@@ -4,7 +4,9 @@ title 매일 정규장 마감 후 Top 5 관심종목 자동 업그레이드 작�
 cd /d "%~dp0"
 
 set "TASK_NAME=KiwoomAutoUpgradeTop5Watchlist"
-set "SCRIPT_CMD=python -X utf8 \"%~dp0execution\find_top5_volatile_stocks.py\" --skip-if-updated-today"
+set "PY_BIN=python"
+if exist "%~dp0.venv\Scripts\python.exe" set "PY_BIN=%~dp0.venv\Scripts\python.exe"
+set "SCRIPT_CMD=\"%PY_BIN%\" -X utf8 \"%~dp0execution\find_top5_volatile_stocks.py\" --skip-if-updated-today"
 
 echo ============================================================================
 echo  매일 평일(월~금) 15:35 정규장 마감 후 자동으로 Top 5 관심종목을

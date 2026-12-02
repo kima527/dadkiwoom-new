@@ -25,12 +25,13 @@ logger = logging.getLogger(__name__)
 SOCKET_URL = 'wss://api.kiwoom.com:10000/api/dostk/websocket'
 
 class KiwoomWebSocketClient:
-    def __init__(self, target_condition_name: str | list, on_insert: Callable, on_delete: Callable, on_real_tick: Callable = None, on_orderbook: Callable = None):
+    def __init__(self, target_condition_name: str | list, on_insert: Callable, on_delete: Callable, on_real_tick: Callable = None, on_orderbook: Callable = None, token_manager=None):
         self.uri = SOCKET_URL
         self.websocket = None
         self.connected = False
         self.keep_running = True
-        self.token_manager = TokenManager()
+        self.token_manager = token_manager if token_manager is not None else TokenManager()
+        self._login_fail_count = 0
         
         # 다중 조건검색식 지원 (쉼표 구분 문자열 또는 리스트 처리)
         if isinstance(target_condition_name, str):
@@ -163,16 +164,20 @@ class KiwoomWebSocketClient:
             if self.init_sync_event and not self.init_sync_event.is_set():
                 self.init_sync_event.set()
 
-    async def refresh_token_preflight(self):
-        """08:00 프리마켓 가동 전 강제 토큰 갱신 (Token Pre-flight Refresh)"""
+    async def refresh_token_preflight(self, force: bool = False):
+        """웹소켓 연결 전 유효 Access Token 확보 (공유 TokenManager의 유효 토큰 재사용 · 만료/실패 시에만 재발급)"""
         try:
-            logger.info("🔑 [TokenManager] 08:00 프리마켓 가동 전 토큰 강제 사전 갱신 진행 중...")
-            # TokenManager.get_token()에는 force_refresh 인자가 없으므로 캐시를 비워 재발급을 유도한다.
+            is_valid_fn = getattr(self.token_manager, "_is_access_token_valid", None)
+            if not force and callable(is_valid_fn) and is_valid_fn():
+                token = self.token_manager.get_token()
+                if token:
+                    return token
+            logger.info("🔑 [TokenManager] 웹소켓용 Access Token 갱신 진행 중...")
             self.token_manager._access_token = None
             self.token_manager._token_expiry = None
             token = self.token_manager.get_token()
             if token:
-                logger.info("✅ [TokenManager] 신규 Access Token 사전 발급 완료 (유효기간 3시간 보장)")
+                logger.info("✅ [TokenManager] 신규 Access Token 발급 완료")
             else:
                 logger.error("❌ [TokenManager] 토큰이 비어 있습니다. APP_KEY/SECRET 설정을 확인하세요.")
             return token
@@ -293,8 +298,10 @@ class KiwoomWebSocketClient:
 
     async def sync_top10_stream(self, codes: list, exchange_hint: str = "KRX"):
         """
-        Top 10 + 보유 종목 전용 실시간 0B(주식체결)·0D(최우선호가) 스트림을 세션(KRX vs NXT _NX)에 맞춰 동기화합니다.
-        전용 그룹(grp_no='5', refresh='1')을 사용해 1종목 보유 중에도 나머지 Top 9 전 종목의 체결강도를 실시간 누락 없이 계측합니다.
+        Top 10 + 보유 종목 전용 실시간 0B(주식체결)·0D(최우선호가) 스트림을 세션에 맞춰 동기화합니다.
+        - KRX 정규장: 6자리 코드 (KRX)
+        - NXT 단독(08:00~08:50, 15:40~16:00): _NX 코드
+        - 통합 애프터마켓(16:00~20:00, AFTER): KRX(6자리) + NXT(_NX) 동시 구독
         """
         clean_list = []
         seen = set()
@@ -308,8 +315,17 @@ class KiwoomWebSocketClient:
         if not clean_list:
             return
 
-        ex = "NXT" if str(exchange_hint).upper() == "NXT" else "KRX"
-        items = [f"{cc}_NX" if ex == "NXT" else cc for cc in clean_list]
+        ex_u = str(exchange_hint or "KRX").strip().upper()
+        if ex_u == "NXT":
+            ex = "NXT"
+            items = [f"{cc}_NX" for cc in clean_list]
+        elif ex_u == "AFTER":
+            ex = "AFTER"
+            items = list(clean_list) + [f"{cc}_NX" for cc in clean_list[:10]]
+        else:
+            ex = "KRX"
+            items = list(clean_list)
+
         sync_key = (tuple(items), ex)
         if sync_key == self._last_top10_sync_key:
             return
@@ -321,7 +337,7 @@ class KiwoomWebSocketClient:
             "refresh": "1",
             "data": [{"item": items, "type": ["0B", "0D"]}]
         }
-        logger.info(f"📡 [Top10 실시간 0B+0D 배경계측 동기화({ex})] {len(items)}종목: {items}")
+        logger.info(f"📡 [Top10 실시간 0B+0D 배경계측 동기화({ex})] {len(items)}항목: {items}")
         await self.send_message(req)
 
     def sync_top10_stream_sync(self, codes: list, exchange_hint: str = "KRX"):
@@ -369,33 +385,44 @@ class KiwoomWebSocketClient:
         except Exception as e:
             logger.debug(f"전용 0B+0D 동기화 예약 예외: {e}")
 
-    async def subscribe_focus_orderbook(self, code: str):
+    async def subscribe_focus_orderbook(self, code: str, exchange_hint: str = "KRX"):
         """
-        집중/보유 1종목에 한해 실시간 호가잔량(0D)을 구독하여 최우선 매도/매수 호가(ask1/bid1)를 확보합니다.
+        집중/보유 1종목에 한해 실시간 호가잔량(0D)을 세션(KRX/NXT/AFTER)에 맞춰 구독하여 최우선 호가(ask1/bid1)를 확보합니다.
         (grp_no='4', refresh='1'로 1종목만 교체 구독해 트래픽·0B 그룹 간섭 원천 차단)
         """
         clean_code = self._clean_stock_code(code)
-        if not clean_code or self._focus_ob_code == clean_code:
+        ex_u = str(exchange_hint or "KRX").strip().upper()
+        ex_key = ex_u if ex_u in ("NXT", "AFTER") else "KRX"
+        focus_key = (clean_code, ex_key)
+        if not clean_code or self._focus_ob_code == focus_key:
             return
+        if ex_key == "NXT":
+            ob_items = [f"{clean_code}_NX"]
+        elif ex_key == "AFTER":
+            ob_items = [clean_code, f"{clean_code}_NX"]
+        else:
+            ob_items = [clean_code]
         req = {
             "trnm": "REG",
             "grp_no": "4",
             "refresh": "1",
-            "data": [{"item": [clean_code], "type": ["0D"]}]
+            "data": [{"item": ob_items, "type": ["0D"]}]
         }
-        self._focus_ob_code = clean_code
-        logger.info(f"📘 [집중종목 실시간 호가(0D) REG 구독] 종목: {clean_code}")
+        self._focus_ob_code = focus_key
+        logger.info(f"📘 [집중종목 실시간 호가(0D) REG 구독({ex_key})] 항목: {ob_items}")
         await self.send_message(req)
 
-    def subscribe_focus_orderbook_sync(self, code: str):
+    def subscribe_focus_orderbook_sync(self, code: str, exchange_hint: str = "KRX"):
         """봇 메인 루프(동기 스레드)에서 집중종목 0D 호가 구독을 안전하게 예약합니다."""
         clean_code = self._clean_stock_code(code)
+        ex_u = str(exchange_hint or "KRX").strip().upper()
+        ex_key = ex_u if ex_u in ("NXT", "AFTER") else "KRX"
         if not clean_code or not self.connected or not self._loop or self._loop.is_closed():
             return
-        if self._focus_ob_code == clean_code:
+        if self._focus_ob_code == (clean_code, ex_key):
             return
         try:
-            asyncio.run_coroutine_threadsafe(self.subscribe_focus_orderbook(clean_code), self._loop)
+            asyncio.run_coroutine_threadsafe(self.subscribe_focus_orderbook(clean_code, exchange_hint=ex_key), self._loop)
         except Exception as e:
             logger.debug(f"집중종목 0D 구독 예약 예외 ({clean_code}): {e}")
 
@@ -426,13 +453,23 @@ class KiwoomWebSocketClient:
                 
                 if trnm == 'LOGIN':
                     if response.get('return_code') != 0:
-                        logger.error(f"웹소켓 로그인 실패: {response.get('return_msg')}")
-                        await self.disconnect()
+                        self._login_fail_count = int(getattr(self, '_login_fail_count', 0)) + 1
+                        logger.error(f"웹소켓 로그인 실패({self._login_fail_count}/5): {response.get('return_msg')}")
+                        if getattr(self, 'token_manager', None) is not None:
+                            self.token_manager._access_token = None
+                            self.token_manager._token_expiry = None
+                        if self._login_fail_count >= 5:
+                            await self.disconnect()
+                        elif self.websocket:
+                            self.connected = False
+                            await self.websocket.close()
                     elif not self.target_condition_names:
+                        self._login_fail_count = 0
                         logger.info("📡 웹소켓 로그인 성공! (시세 전용 0B/0D 모드 — 조건검색 생략)")
                         if self.init_sync_event:
                             self.init_sync_event.set()
                     else:
+                        self._login_fail_count = 0
                         logger.info("웹소켓 로그인 성공! 조건식 목록을 요청합니다...")
                         req = {
                             "trnm": "CNSRLST"

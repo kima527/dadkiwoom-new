@@ -1,19 +1,19 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
+set "PY_BIN=python"
+if exist "%~dp0.venv\Scripts\python.exe" set "PY_BIN=%~dp0.venv\Scripts\python.exe"
 echo ===============================================================================
-echo   👑 [대표님 지정 실전 매매] 조건중복 4·3·2순 Top 10 무규제 2분봉 TEMA 60-120 + 시가 3분 야간선물 대응 봇
-echo   [매수: 시가3분(야간선물 연동) · 2분봉 TEMA 60-120 GC + RVP / 매도: 수익(120^>=240 ? 60-240 DC : 60-120 DC) · 손실(TEMA 5-60 DC)]
-echo ===============================================================================
-echo.
-echo [0. 시가] 🌙 장 시작 후 3분(08:00~08:03 프리 / 09:00~09:03 정규) 야간선물(EWY·NQ/ES)·코스피200선물(2612) 기상도 즉시 대응!
-echo [1. 세션] ⏰ 평일 08:00~20:00 전세션 가동! (NXT 프리/KRX 정규/NXT 애프터 시간제한·강제청산 전면 해제)
-echo [2. 엄선] 🔥 조건검색 4개식 체류인증 중복 4·3·2순 Top 10 엄선 (1종목 순환매매 · 매도 후 즉시 슬롯 개방)
-echo [3. 매수] ⚡ 2분봉 TEMA 60-120 골든크로스(장초반 3분 내 시가 선취매) + 실시간 순매수 체결강도(RVP 60s/180s · 5분박스) 단일 진입
-echo [4. 매도] 📉 수익구간: 2분봉(120^>=240 ? TEMA 60-240 DC : 60-120 DC) / 손실구간: 2분봉 TEMA 5-60 DC 전량 매도
-echo [5. 무규제] 🔓 -2.5%% 비상손절, 14:30 매수제한, 등락률 상한, TERMINATED 졸업규제, RVP 상한캡 전면 삭제
-echo [6. 수량] 🎯 고정 2주 실전 매매 (계좌 예수금 조회 TR 생략)
+echo   👑 [실전 매매] 조건중복 4·3·2순 Top10 · 1분봉 TEMA 5-20 GC · 관문고가선 봇
+echo   [매수: TEMA 5-20 GC 관심 -^> 급등관문고가선 50%% + RSI 70 50%%]
+echo   [매도: 세력선 돌파 후 기준선 50%% 익절(미돌파 전량) / 절대손절 TEMA 60-120 DC]
 echo ===============================================================================
 echo.
-python -X utf8 "execution\trading_bot_holdings_only.py" --condition "Traiding,traiding,Traiding1,traiding1" --min-overlap 2 --min-stay-sec 30 --interval 5 --fixed-qty 2
+echo [1. 세션] ⏰ 평일 08:00~20:00 전세션 가동 (NXT 프리/KRX 정규/16:00~20:00 통합 애프터마켓)
+echo [2. 엄선] 🔥 조건검색 4개식 체류인증 중복 4·3·2순 Top10 엄선 (1종목 순환매매)
+echo [3. 자동업] 🔄 매일 15:32+ 장마감 후 AI 상하이격도 Top5 관심종목 자동 업그레이드
+echo [4. 수량] 🎯 고정 2주 실전 매매 (계좌 예수금 조회 TR 생략 · 기존 계좌 보유분 절대 보호)
+echo ===============================================================================
+echo.
+"%PY_BIN%" -X utf8 "execution\trading_bot_holdings_only.py" --condition "Traiding,traiding,Traiding1,traiding1" --min-overlap 2 --min-stay-sec 30 --interval 5 --fixed-qty 2
 pause

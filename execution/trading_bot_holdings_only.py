@@ -965,9 +965,10 @@ class SafeHoldingsThemeGateBot:
             self.watchlist_picks = dict(list(picks.items())[:5])
         self._sync_auto_upgrade_date_from_file()
 
-    def _sync_auto_upgrade_date_from_file(self):
+    def _sync_auto_upgrade_date_from_file(self, now_dt: Optional[datetime] = None):
         """오늘 정규장 마감(15:32) 이후 이미 Top 5 업그레이드 파일이 생성됐는지 확인해 불필요한 재스캔 방지"""
-        if self._last_top5_auto_upgrade_date is not None:
+        cur_dt = now_dt or datetime.now()
+        if self._last_top5_auto_upgrade_date == cur_dt.date():
             return
         target_path = self.watchlist_file or os.path.join(CURRENT_DIR, "top5_volatile_watchlist.json")
         if not os.path.isabs(target_path):
@@ -983,13 +984,12 @@ class SafeHoldingsThemeGateBot:
             if not raw_ts:
                 return
             scanned_dt = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M:%S")
-            now_dt = datetime.now()
             if (
-                scanned_dt.date() == now_dt.date()
+                scanned_dt.date() == cur_dt.date()
                 and scanned_dt.time() >= self._auto_top5_upgrade_time
                 and len(data.get("candidates") or []) >= 1
             ):
-                self._last_top5_auto_upgrade_date = now_dt.date()
+                self._last_top5_auto_upgrade_date = cur_dt.date()
         except Exception:
             pass
 
@@ -997,6 +997,7 @@ class SafeHoldingsThemeGateBot:
         """
         매일 평일 정규장 마감 후(15:32+) 기존 봇의 self.api 세션을 그대로 재사용해
         Top 5 관심종목을 자동 업그레이드합니다 (토큰 중복 발급 및 8005 충돌 원천 차단).
+        보유 포지션/주문 대기 중에는 매도 모니터링을 막지 않기 위해 청산 후 즉시 실행합니다.
         """
         if not getattr(self, 'auto_top5_upgrade', True):
             return False
@@ -1008,9 +1009,14 @@ class SafeHoldingsThemeGateBot:
         if cur_dt.time() < self._auto_top5_upgrade_time:
             return False
         today_d = cur_dt.date()
+        self._sync_auto_upgrade_date_from_file(now_dt=cur_dt)
         if self._last_top5_auto_upgrade_date == today_d:
             return False
-        if getattr(self, 'pending_buy_orders', None):
+        if (
+            self.get_active_stock_code()
+            or getattr(self, 'pending_buy_orders', None)
+            or getattr(self, 'pending_sell_orders', None)
+        ):
             return False
         now_ts = time.time()
         if (now_ts - float(getattr(self, '_last_top5_upgrade_attempt_ts', 0.0) or 0.0)) < 60.0:
@@ -1049,13 +1055,24 @@ class SafeHoldingsThemeGateBot:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                self.ws_client = KiwoomWebSocketClient(
-                    target_condition_name=self.condition_name,
-                    on_insert=self._on_condition_insert,
-                    on_delete=self._on_condition_delete,
-                    on_real_tick=self._on_real_tick,
-                    on_orderbook=self._on_orderbook,
-                )
+                shared_tm = getattr(getattr(self.api, 'real_client', None), 'token_manager', None)
+                try:
+                    self.ws_client = KiwoomWebSocketClient(
+                        target_condition_name=self.condition_name,
+                        on_insert=self._on_condition_insert,
+                        on_delete=self._on_condition_delete,
+                        on_real_tick=self._on_real_tick,
+                        on_orderbook=self._on_orderbook,
+                        token_manager=shared_tm,
+                    )
+                except TypeError:
+                    self.ws_client = KiwoomWebSocketClient(
+                        target_condition_name=self.condition_name,
+                        on_insert=self._on_condition_insert,
+                        on_delete=self._on_condition_delete,
+                        on_real_tick=self._on_real_tick,
+                        on_orderbook=self._on_orderbook,
+                    )
                 self.ws_client.init_sync_event = self.condition_init_event
                 if str(self.condition_name or "").strip():
                     logger.info(f"📡 [실시간 조건검색 웹소켓 가동] 목표 조건식: [{self.condition_name}] 실시간 수신 대기 중...")
@@ -1235,11 +1252,11 @@ class SafeHoldingsThemeGateBot:
                         new_px = get_smart_sell_price(float(live_ref), best_bid=best_bid) or align_to_tick(float(live_ref))
                         is_act, _, ex_hint = get_market_session()
                         if is_act and new_px > 0:
-                            o_type = "00" if ex_hint == "NXT" else "03"
+                            o_type = "00" if ex_hint in ("NXT", "AFTER") else "03"
                             new_ord_no = self.api.place_sell_order(code, u_qty, price=new_px, order_type=o_type)
                             if new_ord_no:
                                 pending_sells[code] = {'order_no': str(new_ord_no), 'qty': u_qty, 'price': new_px, 'timestamp': time.time()}
-                                logger.warning(f"🔄 [NXT 미체결 10초 정정 매도] [{name}({code})] {u_qty}주 @ {new_px:,.0f}원 (주문번호:{new_ord_no})")
+                                logger.warning(f"🔄 [애프터/NXT 미체결 10초 정정 매도] [{name}({code})] {u_qty}주 @ {new_px:,.0f}원 (주문번호:{new_ord_no})")
                                 continue
                     pending_sells.pop(code, None)
 
@@ -1308,6 +1325,7 @@ class SafeHoldingsThemeGateBot:
             self.is_real 
             and (now_ts - self._last_account_refresh_time < 2.5)
             and not self.pending_buy_orders
+            and not getattr(self, 'pending_sell_orders', None)
             and bool(self._cached_real_holdings or self._cached_cash > 0)
         )
         if can_use_cache:
@@ -1848,6 +1866,10 @@ class SafeHoldingsThemeGateBot:
 
             # ⚡ 돌파 역선택(Adverse Selection) 및 미체결 방지: +1~2호가 공격적 스마트 지정가 산출 (상한 슬리피지 +0.3% 이내)
             buy_price = get_smart_buy_price(order.price) if order.price > 0 else 0
+            if buy_price <= 0:
+                logger.warning(f"⚠️ [매수 스킵] [{name}({code})] 유효 매수가 산출 실패({buy_price}) ➔ 이전 상태로 복원합니다.")
+                self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                return
             if strat and buy_price > 0:
                 if order.action == "BUY_1":
                     strat.position.avg_price = buy_price
@@ -1893,7 +1915,10 @@ class SafeHoldingsThemeGateBot:
                     self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
                     return
                 if getattr(self, 'ws_client', None) is not None and hasattr(self.ws_client, 'subscribe_focus_orderbook_sync'):
-                    self.ws_client.subscribe_focus_orderbook_sync(code)
+                    try:
+                        self.ws_client.subscribe_focus_orderbook_sync(code, exchange_hint=exchange_hint)
+                    except TypeError:
+                        self.ws_client.subscribe_focus_orderbook_sync(code)
                 logger.info(f"   ✅ [매수 접수 완료] 주문번호: {order_no} (15초 미체결 감시 타이머 가동)")
                 self.pending_buy_orders[code] = {
                     'order_no': str(order_no),
@@ -2063,6 +2088,10 @@ class SafeHoldingsThemeGateBot:
                 best_bid = self.strength_engine.get_state(code).bid1 if hasattr(self, 'strength_engine') else 0.0
                 nxt_sell_price = get_smart_sell_price(sell_price, best_bid=best_bid) or sell_price
                 exec_sell_price = nxt_sell_price
+                if exec_sell_price <= 0:
+                    logger.warning(f"⚠️ [매도 스킵] [{name}({code})] 지정가 세션 유효 매도가 산출 실패({exec_sell_price}) ➔ 포지션 복원")
+                    self._rollback_strategy_state(strat, order, prev_pos, prev_cash)
+                    return
                 logger.info(f"🚨 [실전 매도 발송({exchange_hint} 지정가)] [{name}({code})] {order.action} | 세션: {session_name} | 수량: {final_sell_qty}주 (봇 매수분 한정) | 지정가: {exec_sell_price:,.0f}원 | 사유: {order.reason}")
             else:
                 sell_order_type = "03"  # KRX 정규장 시장가
@@ -2121,7 +2150,7 @@ class SafeHoldingsThemeGateBot:
         if not target_codes:
             return
         is_act, _, ex_hint = get_market_session()
-        ex = ex_hint if is_act and ex_hint in ("KRX", "NXT") else "KRX"
+        ex = ex_hint if is_act and ex_hint in ("KRX", "NXT", "AFTER") else "KRX"
         prev_ex = getattr(self, '_last_ws_session_exchange', '')
         if prev_ex and prev_ex != ex:
             if hasattr(self, '_ka10003_seeded_codes'):
@@ -2674,8 +2703,16 @@ class SafeHoldingsThemeGateBot:
             self.m5_anchors.clear()
             self.focus_stock_code = None
             self.sticky_leader = None
+            if hasattr(self, '_m1_cache'):
+                self._m1_cache.clear()
+            if hasattr(self, '_m2_cache'):
+                self._m2_cache.clear()
             if hasattr(self, '_m3_cache'):
                 self._m3_cache.clear()
+            if hasattr(self, '_m60_cache'):
+                self._m60_cache.clear()
+            if hasattr(self, '_daily_cache'):
+                self._daily_cache.clear()
             self.stock_wave_context.clear()
             active_protected_codes = {
                 c for c, s in self.strategies.items()
