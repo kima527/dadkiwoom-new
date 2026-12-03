@@ -35,9 +35,9 @@ def _setup_windows_console(mode: str) -> None:
         k32.SetConsoleCP(65001)
         k32.SetConsoleOutputCP(65001)
         title = (
-            "AI Top 5 상하이격도 관심종목 1분봉 매매봇 (조건검색 미사용)"
+            "지정 5종목 1분봉 SMA(120<60,40 -> 1>120/5>120 · 40-120 DC) 매매봇"
             if mode == "top5"
-            else "AI 보유·조건중복 Top10 1분봉 자동매매봇"
+            else "AI 보유·조건중복 Top10 1분봉 SMA(120<60,40 -> 1>120/5>120 · 40-120 DC) 매매봇"
         )
         k32.SetConsoleTitleW(title)
 
@@ -115,14 +115,14 @@ def _log_launcher_error(message: str) -> None:
 def _print_banner(mode: str) -> None:
     print("=" * 76)
     if mode == "top5":
-        print(" [AI Top 5 상하이격도 관심종목 1분봉 매매봇 - 조건검색 미사용]")
+        print(" [관심종목 Top5(지정 5종목/방어풀) 1분봉 SMA120 돌파 매매봇 - 조건검색 미사용]")
         print(" - 실시간 시세 전용 웹소켓(0B/0D) / 대상: execution\\top5_volatile_watchlist.json")
         print(" - 세션: 08:00~08:50(NXT) / 09:00~15:30(KRX) / 15:40~20:00(통합 애프터마켓)")
     else:
-        print(" [실전 매매] 조건중복 4·3·2순 Top10 · 1분봉 TEMA 5-20 GC · 관문고가선 봇")
+        print(" [실전 매매] 조건중복 4·3·2순 Top10 · 1분봉 SMA120 돌파/SMA40-120 매도 봇")
         print(" - 세션: 08:00~20:00 전세션 가동 (NXT 프리 / KRX 정규 / 통합 애프터마켓)")
-    print(" - 매수: 1분봉 TEMA 5-20 GC · SMA 20>40>60 정배열 -> 급등관문고가선 50% + RSI 70 50%")
-    print(" - 매도: 1분봉 TEMA 5-60 데드크로스(TEMA5 < TEMA60) 일원화 전량 매도")
+    print(" - 조건: 1분봉 SMA 120<60 & 120<40 -> 1>120(+TEMA60>관문·고가 바닥확인 1차 50%) · 5>120(2차 50%)")
+    print(" - 매도: 기준·세력선 변곡 전(-2% 여유) / 상승 후 TEMA60<기준·세력하단(50% 분할익절) + SMA 40-120 DC(잔량 전량매도)")
     print(f" - Python: {sys.executable}")
     print("=" * 76)
 

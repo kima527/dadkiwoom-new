@@ -630,7 +630,8 @@ class RealAPIAdapter:
             'is_bull_candle': True,
             'regime': 'NORMAL_BULL',
             'badge': f'🟢{session_tag}정상',
-            'reason': '정상 흐름'
+            'reason': '정상 흐름',
+            'fetch_ok': False,
         }
 
         def _clean_float(val, abs_val=False):
@@ -748,7 +749,8 @@ class RealAPIAdapter:
             'is_bull_candle': is_bull_candle,
             'regime': regime,
             'badge': badge,
-            'reason': reason
+            'reason': reason,
+            'fetch_ok': True,
         }
 
     def _parse_futures_benchmark(self, label: str, long_code: str, inv_code: str, nx_basket: Optional[list[str]] = None) -> dict:
@@ -775,7 +777,8 @@ class RealAPIAdapter:
             'is_bull_candle': True,
             'regime': 'NORMAL_BULL',
             'badge': '🟢정상',
-            'reason': '정상 흐름'
+            'reason': '정상 흐름',
+            'fetch_ok': False,
         }
         try:
             r_long = self.real_client.stock_info_api.basic_stock_information_request_ka10001(stock_code=long_code)
@@ -868,7 +871,8 @@ class RealAPIAdapter:
                 'is_bull_candle': is_bull_candle,
                 'regime': regime,
                 'badge': badge,
-                'reason': reason
+                'reason': reason,
+                'fetch_ok': True,
             }
         except Exception as e:
             logger.debug(f"{label} 상태 조회 에러: {e}")
@@ -879,12 +883,14 @@ class RealAPIAdapter:
         코스피200 선물(F-KOSPI200) 및 코스닥150 선물(F-KOSDAQ150) 실시간 시장 날씨 조회 (기본 25초 캐시)
         - 08:00~09:00 NXT 프리마켓 및 15:40~20:00 애프터마켓에서는 야간선물 마감 방향이 직결 반영되는
           NXT 시총 대표주 바스켓(_NX)으로 실시간 판독합니다.
+        - API 502/통신 장애로 0.00% 더미 상태가 반환되면 이전 유효 캐시(최대 5분)를 보존하고 5초 후 재조회합니다.
         - 반환: {'KOSPI': {...}, 'KOSDAQ': {...}}
         """
         now_ts = time.time()
-        if hasattr(self, '_futures_regime_cache') and hasattr(self, '_futures_regime_ts'):
-            if (now_ts - self._futures_regime_ts) < cache_ttl and self._futures_regime_cache:
-                return self._futures_regime_cache
+        prev_cache = getattr(self, '_futures_regime_cache', None)
+        prev_ts = float(getattr(self, '_futures_regime_ts', 0.0) or 0.0)
+        if prev_cache and (now_ts - prev_ts) < cache_ttl:
+            return prev_cache
 
         kospi_nx_basket = ["005930_NX", "000660_NX", "005380_NX"]
         kosdaq_nx_basket = ["247540_NX", "196170_NX", "028300_NX"]
@@ -897,13 +903,23 @@ class RealAPIAdapter:
             "코스닥150선물 2612", long_code="229200", inv_code="251340", nx_basket=kosdaq_nx_basket
         )
 
+        has_prev_valid = bool(prev_cache and (now_ts - prev_ts) <= 300.0)
+        if has_prev_valid:
+            if not kospi_fut.get('fetch_ok', False) and isinstance(prev_cache.get('KOSPI'), dict) and prev_cache['KOSPI'].get('fetch_ok', False):
+                kospi_fut = dict(prev_cache['KOSPI'])
+                kospi_fut['stale_preserved'] = True
+            if not kosdaq_fut.get('fetch_ok', False) and isinstance(prev_cache.get('KOSDAQ'), dict) and prev_cache['KOSDAQ'].get('fetch_ok', False):
+                kosdaq_fut = dict(prev_cache['KOSDAQ'])
+                kosdaq_fut['stale_preserved'] = True
+
         res = {
             'KOSPI': kospi_fut,
             'KOSDAQ': kosdaq_fut,
             'updated_at': now_ts
         }
+        any_fresh_ok = bool(kospi_fut.get('fetch_ok', False) or kosdaq_fut.get('fetch_ok', False))
         self._futures_regime_cache = res
-        self._futures_regime_ts = now_ts
+        self._futures_regime_ts = now_ts if any_fresh_ok else (now_ts - max(0.0, cache_ttl - 5.0))
         return res
 
 

@@ -468,16 +468,64 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     df['tema60'] = calculate_tema(df['close'], 60)
     df['tema120'] = calculate_tema(df['close'], 120)
     df['tema240'] = calculate_tema(df['close'], 240)
+    df['sma1'] = df['close'].astype(float)
     df['sma5'] = calculate_sma(df['close'], 5)
     df['sma20'] = calculate_sma(df['close'], 20)
     df['sma40'] = calculate_sma(df['close'], 40)
     df['sma60'] = calculate_sma(df['close'], 60)
+    df['sma120'] = calculate_sma(df['close'], 120)
     df['is_sma5_20_bull'] = df['sma5'] > df['sma20']
     df['is_sma5_20_dc'] = (df['sma5'].shift(1) >= df['sma20'].shift(1)) & (df['sma5'] < df['sma20'])
     df['is_sma5_20_dead'] = df['is_sma5_20_dc'] | (df['sma5'] < df['sma20'])
     df['is_sma20_40_60_aligned'] = (
         (df['sma20'] > df['sma40']) & (df['sma40'] > df['sma60']) & (df['sma60'] > 0)
     ).fillna(False)
+
+    # 1분봉 SMA 120<60 & 120<40 -> 1>120(1차), 5>120(2차) / SMA 40-120 데드크로스(매도)
+    df['is_sma120_lt_40_60'] = (
+        (df['sma120'] > 0) & (df['sma120'] < df['sma60']) & (df['sma120'] < df['sma40'])
+    ).fillna(False)
+    df['is_sma1_120_bull'] = ((df['sma1'] > df['sma120']) & (df['sma120'] > 0)).fillna(False)
+    df['is_sma1_120_gc'] = (
+        (df['sma1'].shift(1) <= df['sma120'].shift(1))
+        & (df['sma1'] > df['sma120'])
+        & (df['sma120'] > 0)
+        & (df['sma120'].shift(1) > 0)
+    ).fillna(False)
+    df['is_sma5_120_bull'] = ((df['sma5'] > df['sma120']) & (df['sma120'] > 0)).fillna(False)
+    df['is_sma5_120_gc'] = (
+        (df['sma5'].shift(1) <= df['sma120'].shift(1))
+        & (df['sma5'] > df['sma120'])
+        & (df['sma120'] > 0)
+        & (df['sma120'].shift(1) > 0)
+    ).fillna(False)
+    df['is_sma40_120_bull'] = ((df['sma40'] > df['sma120']) & (df['sma120'] > 0)).fillna(False)
+    df['is_sma40_120_dc'] = (
+        (df['sma40'].shift(1) >= df['sma120'].shift(1))
+        & (df['sma40'] < df['sma120'])
+        & (df['sma120'] > 0)
+        & (df['sma120'].shift(1) > 0)
+    ).fillna(False)
+    df['is_sma40_120_dead'] = (
+        df['is_sma40_120_dc'] | ((df['sma40'] < df['sma120']) & (df['sma120'] > 0))
+    ).fillna(False)
+
+    def _bars_since_bull(gc_col: pd.Series, bull_col: pd.Series) -> list[float]:
+        out: list[float] = []
+        cur = np.nan
+        for is_gc, is_bull in zip(gc_col.to_numpy(), bull_col.to_numpy()):
+            if bool(is_gc):
+                cur = 0.0
+            elif bool(is_bull):
+                if not np.isnan(cur):
+                    cur += 1.0
+            else:
+                cur = np.nan
+            out.append(cur)
+        return out
+
+    df['bars_since_sma1_120_gc'] = _bars_since_bull(df['is_sma1_120_gc'], df['is_sma1_120_bull'])
+    df['bars_since_sma5_120_gc'] = _bars_since_bull(df['is_sma5_120_gc'], df['is_sma5_120_bull'])
 
     df['tema15_slope'] = df['tema15'].diff()
     df['tema30_slope'] = df['tema30'].diff()
@@ -576,6 +624,34 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     ).fillna(False)
     df['is_tema5_60_dead'] = (df['is_tema5_60_dc'] | (df['tema5'] < df['tema60'])).fillna(False)
 
+    # TEMA 20-120 골든/데드크로스 신호 (1분봉 매수/매도 주력 기준선)
+    df['is_tema20_120_bull'] = ((df['tema20'] > df['tema120']) & (df['tema120'] > 0)).fillna(False)
+    df['is_tema20_120_gc'] = (
+        (df['tema20'].shift(1) <= df['tema120'].shift(1))
+        & (df['tema20'] > df['tema120'])
+        & (df['tema120'] > 0)
+    ).fillna(False)
+    df['is_tema20_120_dc'] = (
+        (df['tema20'].shift(1) >= df['tema120'].shift(1))
+        & (df['tema20'] < df['tema120'])
+        & (df['tema120'] > 0)
+    ).fillna(False)
+    df['is_tema20_120_dead'] = (df['is_tema20_120_dc'] | (df['tema20'] < df['tema120'])).fillna(False)
+
+    _gc_20_120_arr = df['is_tema20_120_gc'].to_numpy(dtype=bool)
+    _bull_20_120_arr = df['is_tema20_120_bull'].to_numpy(dtype=bool)
+    _bars_since_20_120 = []
+    _last_gc_20_120_idx = None
+    for _i, (_gc_flag, _bull_flag) in enumerate(zip(_gc_20_120_arr, _bull_20_120_arr)):
+        if _gc_flag:
+            _last_gc_20_120_idx = _i
+        elif not _bull_flag:
+            _last_gc_20_120_idx = None
+        _bars_since_20_120.append(
+            float(_i - _last_gc_20_120_idx) if _last_gc_20_120_idx is not None else float('nan')
+        )
+    df['bars_since_tema20_120_gc'] = _bars_since_20_120
+
     prev_c = df['close'].shift(1)
     prev_gh = df['theme_gate_high'].shift(1)
     df['is_gate_high_breakout'] = (
@@ -589,6 +665,19 @@ def calculate_120t_tema_indicators(df_120t: pd.DataFrame, current_price: Optiona
     prev_rsi = df['rsi14'].shift(1)
     df['is_rsi70_cross_up'] = (prev_rsi <= 70.0) & (df['rsi14'] > 70.0)
     df['is_rsi_above_70'] = df['rsi14'] >= 70.0
+
+    # Wilder ATR(14) 및 가격 대비 ATR(%) (일중 히스테리시스·변동성 스케일링용)
+    prev_c_atr = df['close'].astype(float).shift(1)
+    tr_atr = pd.concat(
+        [
+            (df['high'].astype(float) - df['low'].astype(float)).abs(),
+            (df['high'].astype(float) - prev_c_atr).abs(),
+            (df['low'].astype(float) - prev_c_atr).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df['atr14'] = tr_atr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=1).mean()
+    df['atr14_pct'] = np.where(df['close'].astype(float) > 0, (df['atr14'] / df['close'].astype(float)) * 100.0, 0.0)
 
     return df
 

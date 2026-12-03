@@ -153,7 +153,7 @@ def score_1m_volatility_candidate(
         tv_eok = ((dfd["high"] + dfd["low"] + dfd["open"] + dfd["close"]) / 4.0) * dfd["volume"] / 100_000_000.0
     tv5_eok = float(tv_eok.iloc[-6:-1].mean()) if len(tv_eok) >= 6 else float(tv_eok.tail(5).mean())
     tv0_eok = max(float(tv_eok.iloc[-1]), float(q.get("supply_eok", 0.0) or 0.0))
-    if tv0_eok < 50.0 or max(tv5_eok, tv0_eok) < 100.0:
+    if tv0_eok < 50.0 or tv5_eok < 30.0 or max(tv5_eok, tv0_eok) < 100.0:
         return _reject("low_liquidity_lt_100eok")
 
     w = min(window_1m, len(ind))
@@ -165,10 +165,10 @@ def score_1m_volatility_candidate(
     if zero_bar_ratio > 0.35:
         return _reject("frozen_1m_bars")
 
-    # 1분봉 하락 역배열 투매 배제
+    # 1분봉 하락 역배열 및 구름 정배열 비율 부족(35% 미만) 무조건 배제
     t60_slope5 = t60 - float(ind["tema60"].iloc[-6])
     bull_cloud_share = float(win["is_yellow_cloud"].fillna(False).astype(bool).mean())
-    if (t60 < t120 * 0.997 and t60_slope5 <= 0) or (bull_cloud_share < 0.25 and t60 < t120):
+    if (t60 < t120 * 0.997 and t60_slope5 <= 0) or (bull_cloud_share < 0.35):
         return _reject("1m_bearish_dump")
 
     # 일봉 하락/투매/과열 상한 배제 (Risk Manager 합의)
@@ -207,6 +207,8 @@ def score_1m_volatility_candidate(
     avg10d_range = float(daily_ranges.tail(10).mean())
     if not np.isfinite(atr1m_pct) or atr1m_pct < 0.25 or avg10d_range < 3.0:
         return _reject("insufficient_volatility_for_fees")
+    if atr1m_pct > 2.0:
+        return _reject("extreme_1m_noise_atr_gt_2pct")
 
     # ── Pillar 1 (30 pts): 최근 상하이격도 (일봉 고저진폭·ATR·BBW·20d 이격도) ──
     clv_s = (dfd["close"] - dfd["low"]) / (dfd["high"] - dfd["low"]).replace(0, np.nan)
@@ -246,10 +248,10 @@ def score_1m_volatility_candidate(
     )
     s1 = s1_1 + s1_2 + s1_3
 
-    # ── Pillar 2 (20 pts): 1분봉 미시 파동 진폭 & 수수료 극복비 ──
+    # ── Pillar 2 (20 pts): 1분봉 미시 파동 진폭 & 수수료 극복비 (최적 0.50~1.50%, >2.0% 초노이즈 감점) ──
     r1m_arr = ((win["high"] - win["low"]) / win["low"].replace(0, np.nan) * 100.0).dropna()
     r1m_p75 = float(np.percentile(r1m_arr, 75)) if len(r1m_arr) > 0 else 0.0
-    s2_1 = 10.0 * (0.60 * _trap(atr1m_pct, 0.25, 0.50, 1.40, 2.50, 0.35) + 0.40 * _trap(r1m_p75, 0.30, 0.65, 1.80, 3.20, 0.35))
+    s2_1 = 10.0 * (0.60 * _trap(atr1m_pct, 0.25, 0.50, 1.50, 2.00, 0.25) + 0.40 * _trap(r1m_p75, 0.30, 0.65, 1.80, 3.00, 0.30))
 
     swing_hi15 = win["high"].rolling(15, min_periods=5).max()
     swing_lo15 = win["low"].rolling(15, min_periods=5).min()
@@ -259,7 +261,13 @@ def score_1m_volatility_candidate(
     s2_2 = 10.0 * (0.65 * _scale(fee_clear, 3.0, 12.0) + 0.35 * _trap(disp1m_120, -0.5, 0.4, 4.0, 9.0, 0.25))
     s2 = s2_1 + s2_2
 
-    # ── Pillar 3 (25 pts): 1분봉 지표 통로 여유폭 (관문고가선 -> 세력선 -> 기준선) ──
+    # ── Pillar 3 (25 pts): 매물벽·저항역전 차단 + 기준선·세력선 돌파 지지 및 상단 여유 공간 ──
+    overhead_gijun_pct = ((gj - p0) / p0 * 100.0) if gj > p0 else 0.0
+    overhead_seryek_pct = ((sy - p0) / p0 * 100.0) if sy > p0 else 0.0
+    overhead_wall_pct = max(overhead_gijun_pct, overhead_seryek_pct)
+    if overhead_wall_pct > 3.5:
+        return _reject("trapped_below_gijun_wall")
+
     c_now = max(0.0, (gj - gh) / gh * 100.0)
     hist_mask = (
         win["theme_gijun"].notna()
@@ -273,17 +281,23 @@ def score_1m_volatility_candidate(
         else 0.0
     )
     c_eff = (0.65 * c_now + 0.35 * c_hist) if c_now > 0.0 else (0.70 * c_hist)
-    s3_1 = 11.0 * _trap(c_eff, 0.60, 1.50, 5.00, 10.00, 0.40)
+
+    support_floor = min(gj, sy)
+    support_anchor_pct = ((p0 - support_floor) / max(support_floor, 1e-9)) * 100.0
+    headroom_hi20 = max(0.0, (hi20 - p0) / max(p0, 1e-9) * 100.0)
+    s_support = _trap(support_anchor_pct, -2.0, 0.2, 4.0, 9.0, 0.25)
+    s_headroom = _trap(headroom_hi20, 0.5, 2.5, 12.0, 22.0, 0.45)
+    s3_1 = 11.0 * (0.55 * s_support + 0.45 * s_headroom)
 
     d_gh_sy = (sy - gh) / gh * 100.0
-    d_sy_gj = (gj - sy) / sy * 100.0
+    d_sy_gj = (sy - gj) / max(gj, 1e-9) * 100.0
     s_reach_sy = 1.0 if (-1.0 <= d_gh_sy <= 1.2) else (_scale(d_gh_sy, 3.5, 1.2) if d_gh_sy > 1.2 else _scale(d_gh_sy, -4.0, -1.0))
-    s_sy_gj = _scale(d_sy_gj, 0.20, 1.20) if d_sy_gj > 0.0 else (0.35 if (p0 > gj and c_hist >= 1.0) else 0.0)
-    s_nr = _scale(c_eff / max(atr1m_pct, 0.25), 1.0, 3.5)
-    s3_2 = 7.0 * (0.40 * s_reach_sy + 0.35 * s_sy_gj + 0.25 * s_nr)
+    s_sy_gj = _scale(d_sy_gj, -0.5, 1.5)
+    s_nr = _trap(c_eff / max(atr1m_pct, 0.25), 0.5, 1.2, 3.5, 6.0, 0.40) if p0 >= gj else _scale(3.5 - overhead_wall_pct, 0.0, 3.5)
+    s3_2 = 7.0 * (0.40 * s_reach_sy + 0.30 * s_sy_gj + 0.30 * s_nr)
 
     dist_gh = (p0 - gh) / gh * 100.0
-    s3_3 = 7.0 * _trap(dist_gh, -5.0, -1.5, 2.5, 5.5, 0.15)
+    s3_3 = 7.0 * _trap(dist_gh, -2.5, 0.0, 2.5, 5.0, 0.15)
     s3 = s3_1 + s3_2 + s3_3
 
     # ── Pillar 4 (25 pts): 1분봉 파동 활성도 & TEMA 60>120 정배열 안정성 ──
@@ -343,6 +357,8 @@ def score_1m_volatility_candidate(
         "s3_line_headroom": round(s3, 2),
         "s4_wave_bull_bias": round(s4, 2),
         "c_eff": round(c_eff, 4),
+        "support_anchor": round(support_anchor_pct, 4),
+        "overhead_wall_pct": round(overhead_wall_pct, 4),
         "cloud_rsi": round(bull_cloud_share * (n_rsi70 + 1), 4),
         "reason": "ok",
     }
@@ -569,13 +585,29 @@ def _was_updated_after_close_today(json_path: str = TOP5_JSON_PATH) -> bool:
 
 
 def run_find_top5(
-    top_n: int = 5,
+    top_n: int = 10,
     deep_limit: int = 25,
     include_hts_groups: bool = True,
     dry_run: bool = False,
     client: Optional[RealAPIAdapter] = None,
     skip_if_updated_today: bool = False,
+    use_hts_overlap: bool = True,
 ) -> Dict[str, Any]:
+    if use_hts_overlap and include_hts_groups:
+        try:
+            try:
+                from execution.find_hts_overlap_defense_stocks import run_hts_overlap_defense_scan
+            except ImportError:
+                from find_hts_overlap_defense_stocks import run_hts_overlap_defense_scan
+            return run_hts_overlap_defense_scan(
+                top_n=max(5, min(10, int(top_n))),
+                dry_run=dry_run,
+                client=client,
+                skip_if_updated_today=skip_if_updated_today,
+            )
+        except FileNotFoundError as fnf:
+            logger.warning(f"⚠️ HTS Portfolio.dat 미발견({fnf}) ➔ 기존 전시장 스캐너로 폴백합니다.")
+
     if skip_if_updated_today and _was_updated_after_close_today():
         logger.info("⏭️ 오늘 정규장 마감 이후 Top 5 업그레이드가 이미 완료되어 재실행을 스킵합니다 (토큰 보호).")
         with open(TOP5_JSON_PATH, "r", encoding="utf-8") as f:
@@ -660,7 +692,7 @@ def run_find_top5(
     passed_list.sort(
         key=lambda r: (
             -round(float(r["score"]), 4),
-            -round(float(r["c_eff"]), 4),
+            -round(float(r.get("support_anchor", r["c_eff"])), 4),
             -round(float(r["cloud_rsi"]), 4),
             -round(float(r["tv5_eok"]), 2),
             r["code"],
@@ -703,58 +735,242 @@ def run_find_top5(
     print("=" * 116 + "\n")
 
     if not dry_run:
-        with open(TOP5_JSON_PATH, "w", encoding="utf-8") as jf:
-            json.dump(payload, jf, ensure_ascii=False, indent=2)
-        fieldnames = [
-            "순위", "종목코드", "종목명", "시장", "거래가능세션", "애프터마켓(16~20)", "총점",
-            "현재가", "등락률(%)", "당일상하진폭(%)", "10일평균진폭(%)", "일봉ATR(%)",
-            "1분봉ATR(%)", "20일이격도(%)", "지표통로여유폭(%)", "수수료극복비(배)",
-            "1분고가선", "1분세력선", "1분기준선", "1분RSI14", "1분정배열비율(%)",
-            "금일거래대금(억)", "5일평균거래대금(억)", "선별출처", "HTS그룹",
-        ]
-        with open(TOP5_CSV_PATH, "w", encoding="utf-8-sig", newline="") as cf:
-            writer = csv.DictWriter(cf, fieldnames=fieldnames)
-            writer.writeheader()
-            for rk, m in enumerate(top5, start=1):
-                writer.writerow(
-                    {
-                        "순위": rk,
-                        "종목코드": m["code"],
-                        "종목명": m["name"],
-                        "시장": m["market"],
-                        "거래가능세션": m["session_scope"],
-                        "애프터마켓(16~20)": "가능",
-                        "총점": m["score"],
-                        "현재가": int(round(m["close"])),
-                        "등락률(%)": m["day_ret_pct"],
-                        "당일상하진폭(%)": m["day_range_pct"],
-                        "10일평균진폭(%)": m["avg10d_range_pct"],
-                        "일봉ATR(%)": m["atr_daily_pct"],
-                        "1분봉ATR(%)": m["atr_1m_pct"],
-                        "20일이격도(%)": m["disp20_pct"],
-                        "지표통로여유폭(%)": m["corridor_eff_pct"],
-                        "수수료극복비(배)": m["fee_clearance"],
-                        "1분고가선": m["gate_high_1m"],
-                        "1분세력선": m["seryek_1m"],
-                        "1분기준선": m["gijun_1m"],
-                        "1분RSI14": m["rsi14_1m"],
-                        "1분정배열비율(%)": m["bull_cloud_share_pct"],
-                        "금일거래대금(억)": m["tv0_eok"],
-                        "5일평균거래대금(억)": m["tv5_eok"],
-                        "선별출처": "|".join(m.get("sources") or []),
-                        "HTS그룹": ",".join(m.get("hts_groups") or []),
-                    }
-                )
-        logger.info(f"💾 Top 5 관심종목 저장 완료: {TOP5_JSON_PATH}, {TOP5_CSV_PATH}")
+        _save_top5_outputs(payload, top5, json_path=TOP5_JSON_PATH, csv_path=TOP5_CSV_PATH)
 
     return payload
 
 
+def _save_top5_outputs(
+    payload: Dict[str, Any],
+    top5: List[Dict[str, Any]],
+    json_path: str = TOP5_JSON_PATH,
+    csv_path: str = TOP5_CSV_PATH,
+) -> None:
+    """Top 5 선정 결과를 JSON 및 CSV 파일로 일관 저장합니다."""
+    with open(json_path, "w", encoding="utf-8") as jf:
+        json.dump(payload, jf, ensure_ascii=False, indent=2)
+
+    fieldnames = [
+        "순위", "종목코드", "종목명", "시장", "거래가능세션", "애프터마켓(16~20)", "총점",
+        "현재가", "등락률(%)", "당일상하진폭(%)", "10일평균진폭(%)", "일봉ATR(%)",
+        "1분봉ATR(%)", "20일이격도(%)", "지표통로여유폭(%)", "수수료극복비(배)",
+        "1분고가선", "1분세력선", "1분기준선", "1분RSI14", "1분정배열비율(%)",
+        "금일거래대금(억)", "5일평균거래대금(억)", "선별출처", "HTS그룹",
+    ]
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as cf:
+        writer = csv.DictWriter(cf, fieldnames=fieldnames)
+        writer.writeheader()
+        for rk, m in enumerate(top5, start=1):
+            writer.writerow(
+                {
+                    "순위": rk,
+                    "종목코드": m["code"],
+                    "종목명": m["name"],
+                    "시장": m.get("market", "KOSDAQ"),
+                    "거래가능세션": m.get("session_scope", ""),
+                    "애프터마켓(16~20)": "가능",
+                    "총점": round(float(m.get("score", 0.0) or 0.0), 4),
+                    "현재가": int(round(float(m.get("close", 0.0) or 0.0))),
+                    "등락률(%)": m.get("day_ret_pct", 0.0),
+                    "당일상하진폭(%)": m.get("day_range_pct", 0.0),
+                    "10일평균진폭(%)": m.get("avg10d_range_pct", 0.0),
+                    "일봉ATR(%)": m.get("atr_daily_pct", 0.0),
+                    "1분봉ATR(%)": m.get("atr_1m_pct", 0.0),
+                    "20일이격도(%)": m.get("disp20_pct", 0.0),
+                    "지표통로여유폭(%)": m.get("corridor_eff_pct", 0.0),
+                    "수수료극복비(배)": m.get("fee_clearance", 0.0),
+                    "1분고가선": m.get("gate_high_1m", 0.0),
+                    "1분세력선": m.get("seryek_1m", 0.0),
+                    "1분기준선": m.get("gijun_1m", 0.0),
+                    "1분RSI14": m.get("rsi14_1m", 0.0),
+                    "1분정배열비율(%)": m.get("bull_cloud_share_pct", 0.0),
+                    "금일거래대금(억)": m.get("tv0_eok", 0.0),
+                    "5일평균거래대금(억)": m.get("tv5_eok", 0.0),
+                    "선별출처": "|".join(m.get("sources") or []),
+                    "HTS그룹": ",".join(m.get("hts_groups") or []),
+                }
+            )
+    logger.info(f"💾 Top 5 관심종목 저장 완료: {json_path}, {csv_path}")
+
+
+def refresh_intraday_top5(
+    watchlist_path: str = TOP5_JSON_PATH,
+    protected_codes: Optional[set] = None,
+    top_n: int = 5,
+    client: Optional[RealAPIAdapter] = None,
+    mark_label: str = "10:00",
+    now_dt: Optional[datetime] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    🔄 [장중 09:30 / 10:00 / 10:30 동적 Top 5 리밸런싱]
+    - 당일 실거래대금이 장중 기준에 현저히 미달(고착/소외)하면서 추세도 무너진 기존 후보를 퇴출하고,
+      당일 실제 시장을 주도하는 실시간 상하이격도 주도주로 빈 슬롯을 자동 충원합니다.
+    - protected_codes(보유/기존 1주 마커) 종목은 절대 퇴출하거나 재선정하지 않습니다.
+    """
+    if not watchlist_path or not os.path.exists(watchlist_path):
+        return {"changed": False, "evicted": [], "added": []}
+
+    with open(watchlist_path, "r", encoding="utf-8") as rf:
+        cur_payload = json.load(rf)
+    cur_cands = list(cur_payload.get("candidates") or [])
+    if not cur_cands:
+        return {"changed": False, "evicted": [], "added": []}
+
+    if client is None:
+        client = RealAPIAdapter()
+
+    prot = {normalize_code(c) for c in (protected_codes or set()) if c}
+    rc = getattr(client, "real_client", None)
+    stock_info_api = getattr(rc, "stock_info_api", None)
+    cur_dt = now_dt or datetime.now()
+    is_early_mark = str(mark_label).startswith("09:") or cur_dt.strftime("%H:%M") < "10:00"
+    base_tv_min = 45.0 if is_early_mark else 80.0
+    ratio_tv_min = 0.12 if is_early_mark else 0.18
+
+    live_quotes: Dict[str, Dict[str, float]] = {}
+    cand_codes = [normalize_code(c.get("code", "")) for c in cur_cands if c.get("code")]
+    if stock_info_api is not None and cand_codes:
+        try:
+            q_res = stock_info_api.watchlist_stock_information_request_ka10095(stock_code="|".join(cand_codes))
+            for item in (q_res or {}).get("atn_stk_infr") or []:
+                cc = normalize_code(item.get("stk_cd", ""))
+                if not cc:
+                    continue
+                cur_p = _clean_num(item.get("cur_prc") or item.get("clos_prc"))
+                open_p = _clean_num(item.get("open_pric") or item.get("open_prc") or item.get("opn_prc"))
+                high_p = _clean_num(item.get("high_pric") or item.get("high_prc") or item.get("hg_prc"))
+                low_p = _clean_num(item.get("low_pric") or item.get("low_prc") or item.get("lw_prc"))
+                vol = _clean_num(item.get("trde_qty"))
+                tp_m = _clean_num(item.get("trde_prica"))
+                est_val = ((high_p + low_p + open_p + cur_p) / 4.0) * vol / 1e8 if (vol > 0 and cur_p > 0) else 0.0
+                live_quotes[cc] = {
+                    "supply_eok": max(est_val, tp_m / 100.0),
+                    "flu_rt": float(_clean_signed_num(item.get("flu_rt")) or 0.0),
+                    "close": cur_p,
+                }
+        except Exception as qe:
+            logger.debug(f"장중 Top5 기존후보 시세 조회 예외: {qe}")
+
+    kept: List[Dict[str, Any]] = []
+    evicted: List[str] = []
+    for cand in cur_cands:
+        cc = normalize_code(cand.get("code", ""))
+        if not cc:
+            continue
+        if cc in prot:
+            kept.append(cand)
+            continue
+        lq = live_quotes.get(cc)
+        if not lq:
+            kept.append(cand)
+            continue
+
+        prev_tv5 = float(cand.get("tv5_eok", 0.0) or cand.get("tv0_eok", 0.0) or 0.0)
+        req_tv = max(base_tv_min, prev_tv5 * ratio_tv_min)
+        live_tv = float(lq["supply_eok"])
+        cand["tv0_eok"] = round(live_tv, 1)
+        if live_tv >= req_tv and float(lq["flu_rt"]) >= -3.0:
+            kept.append(cand)
+            continue
+
+        # 반등 예외: 이미 SMA 20>40>60 정배열 + TEMA5>60 이면서 최소 거래대금(25억+)이 살아있으면 잔류 허용
+        keep_rebound = False
+        if live_tv >= 25.0 and hasattr(client, "get_1m_candles"):
+            try:
+                df_1m_c = client.get_1m_candles(cc, limit=240)
+                if isinstance(df_1m_c, pd.DataFrame) and len(df_1m_c) >= 60:
+                    ind_c = calculate_1m_tema_indicators(df_1m_c, current_price=float(lq["close"] or 0.0))
+                    if not ind_c.empty:
+                        lc = ind_c.iloc[-1]
+                        if bool(lc.get("is_sma20_40_60_aligned", False)) and bool(lc.get("is_tema5_60_bull", False)):
+                            keep_rebound = True
+            except Exception:
+                pass
+        if keep_rebound:
+            kept.append(cand)
+        else:
+            evicted.append(cc)
+
+    need_slots = max(0, top_n - len(kept))
+    added_cands: List[Dict[str, Any]] = []
+    if need_slots > 0:
+        kept_codes = {normalize_code(c.get("code", "")) for c in kept}
+        excl_codes = prot | kept_codes | set(evicted)
+        try:
+            stocks = collect_market_stocks(client)
+            sources_map, code_to_groups = _collect_multi_source_seeds(client, stocks, include_hts_groups=True)
+            seed_codes = [c for c in sources_map.keys() if c not in excl_codes]
+            stage2_quotes = _prescreen_stage2_ka10095(
+                client, seed_codes, stocks, sources_map, excl_codes, min_supply_eok=base_tv_min
+            )
+            ranked = sorted(
+                stage2_quotes.values(),
+                key=lambda x: (-float(x["prelim_score"]), -float(x["range_pct"]), -float(x["supply_eok"])),
+            )
+            for q in ranked[: max(need_slots * 5, 15)]:
+                if len(added_cands) >= need_slots:
+                    break
+                cc = q["code"]
+                try:
+                    df_d = client.get_daily_candles(cc)
+                    df_1m = client.get_1m_candles(cc, limit=2400)
+                    res = score_1m_volatility_candidate(
+                        code=cc, df_daily=df_d, df_1m=df_1m, current_price=q["close"], quote_meta=q
+                    )
+                    if not res.get("passed"):
+                        continue
+                    venue, nxt_enabled, session_scope = _detect_venue_info(client, cc)
+                    res.update(
+                        {
+                            "name": q["name"],
+                            "market": stocks.get(cc, {}).get("market", "KOSDAQ"),
+                            "venue": venue,
+                            "nxt_enabled": nxt_enabled,
+                            "aftermarket_tradable": True,
+                            "session_scope": session_scope,
+                            "sources": sources_map.get(cc, []),
+                            "hts_groups": code_to_groups.get(cc, [])[:5],
+                            "prelim_score": q["prelim_score"],
+                        }
+                    )
+                    added_cands.append(res)
+                except Exception:
+                    continue
+        except Exception as re_err:
+            logger.debug(f"장중 Top5 신규 후보 충원 예외: {re_err}")
+
+    if not evicted and not added_cands:
+        return {"changed": False, "evicted": [], "added": []}
+
+    merged = (kept + added_cands)[:top_n]
+    new_payload = dict(cur_payload)
+    new_payload["intraday_refreshed_at"] = cur_dt.strftime("%Y-%m-%d %H:%M:%S")
+    new_payload["intraday_refresh_mark"] = mark_label
+    new_payload["codes"] = {m["code"]: m["name"] for m in merged}
+    new_payload["aftermarket_codes"] = {m["code"]: m["name"] for m in merged}
+    new_payload["krx_only_codes"] = {m["code"]: m["name"] for m in merged if not m.get("nxt_enabled")}
+    new_payload["nxt_codes"] = {m["code"]: m["name"] for m in merged if m.get("nxt_enabled")}
+    new_payload["candidates"] = merged
+
+    if not dry_run:
+        csv_out = os.path.splitext(watchlist_path)[0] + ".csv" if watchlist_path != TOP5_JSON_PATH else TOP5_CSV_PATH
+        _save_top5_outputs(new_payload, merged, json_path=watchlist_path, csv_path=csv_out)
+
+    return {
+        "changed": True,
+        "evicted": evicted,
+        "added": [m["code"] for m in added_cands],
+        "payload": new_payload,
+    }
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="조건검색 무의존 상하이격도 Top 5 관심종목 발굴기")
-    parser.add_argument("--top-n", type=int, default=5, help="선별할 종목 수 (기본 5)")
-    parser.add_argument("--deep-limit", type=int, default=25, help="1분봉 정밀 분석 대상 수 (기본 25)")
+    parser = argparse.ArgumentParser(description="HTS 5거래일 중첩·4봉전 방어(기본) 또는 조건검색 무의존 상하이격도 관심종목 발굴기")
+    parser.add_argument("--top-n", type=int, default=10, help="선별할 종목 수 (기본 10, 5~10 이내)")
+    parser.add_argument("--deep-limit", type=int, default=25, help="레거시 모드 1분봉 정밀 분석 대상 수 (기본 25)")
     parser.add_argument("--no-hts", action="store_true", help="HTS 날짜별 그룹 시드 제외")
+    parser.add_argument("--legacy", action="store_true", help="기존 전시장 상하이격도 스캐너 실행")
     parser.add_argument("--skip-if-updated-today", action="store_true", help="금일 정규장 마감 이후 이미 갱신된 경우 재실행 스킵")
     parser.add_argument("--dry-run", action="store_true", help="파일 저장 없이 콘솔 출력만 수행")
     args = parser.parse_args()
@@ -764,4 +980,5 @@ if __name__ == "__main__":
         include_hts_groups=(not args.no_hts),
         dry_run=args.dry_run,
         skip_if_updated_today=args.skip_if_updated_today,
+        use_hts_overlap=(not args.legacy),
     )

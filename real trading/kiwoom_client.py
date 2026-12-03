@@ -87,35 +87,55 @@ class KiwoomRealClient:
 
         # 💡 [Patch] kiwoom_rest_api 라이브러리가 acnt_no를 누락하는 문제를 해결하기 위해
         # 계좌 관련 및 주문 API의 _execute_request에 config.KIWOOM_ACCOUNT_NUM을 강제 주입
-        def _patch_api_instance(api_instance, is_account: bool = False):
-            original_execute = api_instance._execute_request
-            def patched_execute(method: str, resource_url: str = None, **kwargs):
-                _enforce_kiwoom_rate_limit(is_account=is_account)
-                if "json" in kwargs and kwargs["json"] is not None:
-                    kwargs["json"]["acnt_no"] = config.KIWOOM_ACCOUNT_NUM
-                    if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
-                        kwargs["json"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
-                        kwargs["json"]["pwd_tp"] = "00"  # 비밀번호 타입
-                elif "params" in kwargs and kwargs["params"] is not None:
-                    kwargs["params"]["acnt_no"] = config.KIWOOM_ACCOUNT_NUM
-                    if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
-                        kwargs["params"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
-                        kwargs["params"]["pwd_tp"] = "00"
-                elif method.upper() == "GET":
-                    kwargs["params"] = {"acnt_no": config.KIWOOM_ACCOUNT_NUM}
-                    if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
-                        kwargs["params"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
-                        kwargs["params"]["pwd_tp"] = "00"
-                        
-                return original_execute(method, resource_url, **kwargs)
-            api_instance._execute_request = patched_execute
+        self._install_api_instance_patch(self.account_api, is_account=True)
+        self._install_api_instance_patch(self.chart_api, is_account=False)
+        self._install_api_instance_patch(self.order_api, is_account=False)
+        self._install_api_instance_patch(self.rank_api, is_account=False)
+        self._install_api_instance_patch(self.stock_info_api, is_account=False)
+        self._install_api_instance_patch(self.market_condition_api, is_account=False)
 
-        _patch_api_instance(self.account_api, is_account=True)
-        _patch_api_instance(self.chart_api, is_account=False)
-        _patch_api_instance(self.order_api, is_account=False)
-        _patch_api_instance(self.rank_api, is_account=False)
-        _patch_api_instance(self.stock_info_api, is_account=False)
-        _patch_api_instance(self.market_condition_api, is_account=False)
+    @staticmethod
+    def _install_api_instance_patch(api_instance, is_account: bool = False):
+        """kiwoom_rest_api 인스턴스에 계좌번호/비밀번호 주입, 6초 타임아웃 강제 및 조회성 502 1회 재시도 패치를 적용합니다."""
+        original_execute = api_instance._execute_request
+        is_order_api = "ordr" in str(getattr(api_instance, "resource_url", "") or "").lower()
+
+        def patched_execute(method: str, resource_url: str = None, **kwargs):
+            kwargs.setdefault("timeout", 6.0)
+            if "json" in kwargs and kwargs["json"] is not None:
+                kwargs["json"]["acnt_no"] = config.KIWOOM_ACCOUNT_NUM
+                if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
+                    kwargs["json"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
+                    kwargs["json"]["pwd_tp"] = "00"  # 비밀번호 타입
+            elif "params" in kwargs and kwargs["params"] is not None:
+                kwargs["params"]["acnt_no"] = config.KIWOOM_ACCOUNT_NUM
+                if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
+                    kwargs["params"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
+                    kwargs["params"]["pwd_tp"] = "00"
+            elif method.upper() == "GET":
+                kwargs["params"] = {"acnt_no": config.KIWOOM_ACCOUNT_NUM}
+                if hasattr(config, 'KIWOOM_ACCOUNT_PWD') and config.KIWOOM_ACCOUNT_PWD:
+                    kwargs["params"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
+                    kwargs["params"]["pwd_tp"] = "00"
+
+            max_attempts = 1 if is_order_api else 2
+            for attempt in range(max_attempts):
+                _enforce_kiwoom_rate_limit(is_account=is_account)
+                try:
+                    return original_execute(method, resource_url, **kwargs)
+                except Exception as exc:
+                    err_lower = str(exc).lower()
+                    is_transient = (
+                        getattr(exc, "status_code", None) in (502, 503, 504)
+                        or any(tok in err_lower for tok in ("502", "503", "504", "bad gateway", "timed out", "timeout", "readtimeout", "connecterror"))
+                    )
+                    if attempt + 1 < max_attempts and is_transient:
+                        logger.debug(f"Transient Kiwoom API error ({exc}) - retrying once after 0.2s")
+                        time.sleep(0.20)
+                        continue
+                    raise
+
+        api_instance._execute_request = patched_execute
 
     # ═══════════════════════════════════════════════════════════
     # 🔒 종목코드 정규화 (모든 API 호출 전 반드시 이 메서드를 거침)
@@ -701,6 +721,25 @@ class KiwoomRealClient:
             )
             return result
         except Exception as e:
+            err_lower = str(e).lower()
+            is_502 = (
+                getattr(e, "status_code", None) in (502, 503, 504)
+                or any(tok in err_lower for tok in ("502", "503", "504", "bad gateway"))
+            )
+            if is_502:
+                logger.warning(f"Sell order transient HTTP gateway error ({clean_code}): {e} — retrying once after 0.25s")
+                try:
+                    time.sleep(0.25)
+                    return self.order_api.stock_sell_order_request_kt10001(
+                        dmst_stex_tp=dmst_stex_tp,
+                        stk_cd=clean_code,
+                        ord_qty=str(quantity),
+                        trde_tp=actual_order_type,
+                        ord_uv=str(price_int) if price_int is not None and actual_order_type not in ["3", "03"] else ""
+                    )
+                except Exception as retry_err:
+                    logger.error(f"Error placing sell order on retry: {retry_err}")
+                    return None
             logger.error(f"Error placing sell order: {e}")
             return None
 
@@ -828,7 +867,7 @@ class KiwoomRealClient:
                 "tic_scope": str(tick_unit),
                 "upd_stkpc_tp": "1",
             }
-            resp = httpx.post(url, headers=req_headers, json=payload, timeout=10.0)
+            resp = httpx.post(url, headers=req_headers, json=payload, timeout=6.0)
             resp.raise_for_status()
             data = resp.json() if resp.content else {}
             res_cont = str(resp.headers.get("cont-yn", "N")).strip().upper()

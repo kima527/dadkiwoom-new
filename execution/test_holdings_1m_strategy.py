@@ -16,9 +16,9 @@ for p in (PROJECT_ROOT, CURRENT_DIR):
         sys.path.insert(0, p)
 
 from execution.indicators import calculate_1m_tema_indicators, calculate_rsi
-from execution.strategy import ThemeGate60mStrategy, StrategyState
+from execution.strategy import ThemeGate60mStrategy, StrategyState, PositionTracker
 from execution.trading_bot_holdings_only import SafeHoldingsThemeGateBot
-from execution.find_top5_volatile_stocks import score_1m_volatility_candidate
+from execution.find_top5_volatile_stocks import score_1m_volatility_candidate, refresh_intraday_top5
 
 
 def _make_1m_bars_from_closes(closes: list[float], highs=None, lows=None, opens=None, start_dt=None) -> pd.DataFrame:
@@ -86,6 +86,8 @@ def _patched_indicators_df(bars_spec: list[dict]) -> pd.DataFrame:
         df["volume"] = 80_000.0
     if "tema240" not in df.columns:
         df["tema240"] = np.nan
+    if "sma1" not in df.columns:
+        df["sma1"] = df["close"].astype(float)
     if "sma5" not in df.columns:
         df["sma5"] = df["close"]
     if "sma20" not in df.columns:
@@ -94,6 +96,8 @@ def _patched_indicators_df(bars_spec: list[dict]) -> pd.DataFrame:
         df["sma40"] = df["close"] * 0.99
     if "sma60" not in df.columns:
         df["sma60"] = df["close"] * 0.985
+    if "sma120" not in df.columns:
+        df["sma120"] = df["close"] * 0.98
     if "theme_gate" not in df.columns:
         df["theme_gate"] = df["theme_gate_high"] * 0.995
     return df
@@ -188,28 +192,54 @@ class TestHoldings1mStrategy(unittest.TestCase):
             "rsi14",
             "is_rsi70_cross_up",
             "is_rsi_above_70",
+            "sma1",
+            "sma5",
+            "sma40",
+            "sma60",
+            "sma120",
+            "is_sma120_lt_40_60",
+            "is_sma1_120_bull",
+            "is_sma1_120_gc",
+            "bars_since_sma1_120_gc",
+            "is_sma5_120_bull",
+            "is_sma5_120_gc",
+            "bars_since_sma5_120_gc",
+            "is_sma40_120_bull",
+            "is_sma40_120_dc",
+            "is_sma40_120_dead",
             "is_tema5_20_bull",
             "is_sma20_40_60_aligned",
             "is_tema5_60_bull",
             "is_tema5_60_dc",
             "is_tema5_60_dead",
+            "is_tema20_120_bull",
+            "is_tema20_120_gc",
+            "is_tema20_120_dc",
+            "is_tema20_120_dead",
+            "bars_since_tema20_120_gc",
             "is_gate_high_breakout",
+            "atr14",
+            "atr14_pct",
         ):
             self.assertIn(col, calc.columns, f"Missing column {col}")
+        self.assertGreater(float(calc["atr14_pct"].iloc[-1]), 0.0)
 
         last_rsi = float(calc["rsi14"].iloc[-1])
         self.assertGreater(last_rsi, 70.0, f"Expected late surge RSI14 > 70, got {last_rsi}")
         self.assertTrue(bool(calc["is_sma20_40_60_aligned"].iloc[-1]))
-        self.assertTrue(bool(calc["is_tema5_60_bull"].iloc[-1]))
+        self.assertTrue(bool(calc["is_sma40_120_bull"].iloc[-1]))
+        self.assertTrue(bool(calc["is_sma120_lt_40_60"].iloc[-1]))
+        self.assertTrue(bool(calc["is_sma1_120_bull"].iloc[-1]))
+        self.assertTrue(bool(calc["is_sma5_120_bull"].iloc[-1]))
         self.assertTrue(pd.notna(calc["theme_gate_high"].iloc[-1]))
         self.assertTrue(pd.notna(calc["theme_seryek"].iloc[-1]))
         self.assertGreater(float(calc["theme_seryek"].iloc[-1]), 0.0)
 
-        # Verify TEMA 5-60 dead-cross triggers on sharp reversal
-        drop_bars = [surge[-1] - i * 120 for i in range(1, 20)]
+        # Verify SMA 40-120 dead-cross triggers on sustained downtrend
+        drop_bars = [surge[-1] - i * 80 for i in range(1, 80)]
         calc_drop = calculate_1m_tema_indicators(_make_1m_bars_from_closes(closes + drop_bars))
-        self.assertTrue(bool(calc_drop["is_tema5_60_dead"].iloc[-1]))
-        self.assertTrue(bool(calc_drop["is_tema5_60_dc"].any()))
+        self.assertTrue(bool(calc_drop["is_sma40_120_dead"].iloc[-1]))
+        self.assertTrue(bool(calc_drop["is_sma40_120_dc"].any()))
 
         # Verify RSI bounds edge cases
         flat_rsi = calculate_rsi(pd.Series([1000.0] * 30))
@@ -217,88 +247,100 @@ class TestHoldings1mStrategy(unittest.TestCase):
         up_rsi = calculate_rsi(pd.Series([1000.0 + i for i in range(30)]))
         self.assertAlmostEqual(float(up_rsi.iloc[-1]), 100.0, places=4)
 
-    def test_02_lifecycle_sma20_40_60_gate_high_50_rsi70_50_and_tema5_60_dc_exit(self):
+    def test_02_lifecycle_sma120_regime_1gt120_buy1_5gt120_buy2_and_sma40_120_dc_exit(self):
         row_60m, df_daily = _dummy_60m_and_daily()
         strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
 
         def _row(
-            c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi,
-            gc5=False, rsi_cu=False, dc5_60=False, s20=None, s40=None, s60=None,
+            c, o, h, l, s5, s40, s60, s120, rsi=56.0,
+            gc1_120=False, dc40_120=False, bars_gc1=np.nan,
+            t5=None, t20=None, t60=None, t120=None, gh=10030.0, sr=10600.0, gj=10800.0,
         ):
             return {
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
-                "sma20": s20 if s20 is not None else c * 0.995,
-                "sma40": s40 if s40 is not None else c * 0.990,
-                "sma60": s60 if s60 is not None else c * 0.985,
-                "tema5": t5,
-                "tema20": t20,
-                "tema60": t60,
-                "tema120": t120,
+                "sma1": float(c),
+                "sma5": s5,
+                "sma20": (s5 + s40) / 2.0,
+                "sma40": s40,
+                "sma60": s60,
+                "sma120": s120,
+                "tema5": t5 if t5 is not None else c,
+                "tema20": t20 if t20 is not None else c,
+                "tema60": t60 if t60 is not None else s40,
+                "tema120": t120 if t120 is not None else s120,
                 "theme_gate_high": gh,
                 "theme_seryek": sr,
                 "theme_gijun": gj,
                 "rsi14": rsi,
-                "gate_cross_up": gc5,
-                "is_gate_high_breakout": (c > gh),
-                "is_rsi70_cross_up": rsi_cu,
-                "is_rsi_above_70": (rsi >= 70.0),
-                "is_tema5_60_bull": (t5 > t60),
-                "is_tema5_60_dc": dc5_60,
-                "is_tema5_60_dead": (dc5_60 or t5 < t60),
-                "is_tema60_120_gc": False,
-                "is_tema60_120_dc": False,
-                "bars_since_tema60_120_gc": 10.0,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": bars_gc1,
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
             }
 
-        # 20 warmup bars ending at bar 19: TEMA5 > TEMA20 crossed at bar 18 (gate_high = 10200), price still <= 10200 -> NO BUY
-        bars = [_row(10000, 9980, 10020, 9960, 9950, 9980, 9950, 9900, 10200, 10400, 10800, 52.0) for _ in range(18)]
-        bars.append(_row(10150, 10020, 10200, 10000, 10060, 10020, 9980, 9920, 10200, 10400, 10800, 58.0, gc5=True))
-        bars.append(_row(10180, 10150, 10190, 10140, 10100, 10040, 10000, 9930, 10200, 10400, 10800, 61.0))
-
+        # Warmup in pullback under 120 while 120 < 60, 120 < 40 -> NO BUY before 1 > 120
+        bars = [_row(9960, 9950, 9980, 9940, 9970, 10080, 10060, 10000, t60=9990, rsi=48.0) for _ in range(19)]
         with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
-            df_pre = _patched_indicators_df(bars)
-            o0 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10180.0, df_1m=df_pre)
-            self.assertIsNone(o0, "Must not buy before breaking theme_gate_high (10200)")
+            o0 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9960.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNone(o0, "Must not buy before 1 > 120 breakout")
             self.assertEqual(strat.position.state, StrategyState.IDLE)
 
-            # Breaks 급등관문고가선 (10250 > 10200) WITHOUT SMA 20 > 40 > 60 alignment -> MUST NOT BUY
-            unaligned_bars = bars + [
-                _row(10250, 10180, 10260, 10170, 10160, 10080, 10030, 9950, 10200, 10400, 10800, 65.0, s20=10100, s40=10130, s60=10050)
-            ]
-            o_unaligned = strat.evaluate_bar(
-                row_60m, False, True, df_daily=df_daily, current_price=10250.0, df_1m=_patched_indicators_df(unaligned_bars)
+            # Even if 1 > 120 crosses, if SMA 120 >= SMA 60 or SMA 120 >= SMA 40 -> MUST NOT BUY
+            bad_reg = bars + [_row(10060, 9980, 10070, 9970, 9990, 9990, 10050, 10000, t60=10080, gc1_120=True, bars_gc1=0.0)]
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10060.0, df_1m=_patched_indicators_df(bad_reg)))
+            bad_reg2 = bars + [_row(10060, 9980, 10070, 9970, 9990, 10050, 9995, 10000, t60=10080, gc1_120=True, bars_gc1=0.0)]
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10060.0, df_1m=_patched_indicators_df(bad_reg2)))
+
+            # Bottom confirmation filter: 1 > 120 BUT TEMA60 <= max(theme_gate, theme_gate_high) OR TEMA60 declining -> MUST NOT BUY
+            unbottomed = bars + [_row(10040, 9970, 10050, 9960, 9985, 10080, 10060, 10000, t60=10025, gh=10050, gc1_120=True, bars_gc1=0.0)]
+            self.assertIsNone(
+                strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10040.0, df_1m=_patched_indicators_df(unbottomed)),
+                "Must block BUY_1 when TEMA60 has not cleared 급등관문선/고가돌파선",
             )
-            self.assertIsNone(o_unaligned, "BUY_1 must be blocked when SMA 20 > 40 > 60 is not satisfied")
-            self.assertEqual(strat.position.state, StrategyState.IDLE)
+            falling_t60 = bars[:-1] + [
+                _row(10010, 9980, 10020, 9970, 9975, 10080, 10060, 10000, t60=10120, gh=10030),
+                _row(10040, 9990, 10050, 9980, 9985, 10080, 10060, 10000, t60=10080, gh=10030, gc1_120=True, bars_gc1=0.0),
+            ]
+            self.assertIsNone(
+                strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10040.0, df_1m=_patched_indicators_df(falling_t60)),
+                "Must block BUY_1 while TEMA60 is falling down",
+            )
 
-            # Bar 20: close breaks 급등관문고가선 (10250 > 10200) WITH SMA 20 > 40 > 60 -> BUY_1 50% (1 share)
-            bars.append(_row(10250, 10180, 10260, 10170, 10160, 10080, 10030, 9950, 10200, 10400, 10800, 65.0))
-            df_b1 = _patched_indicators_df(bars)
-            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10250.0, df_1m=df_b1)
+            # Tiny < +0.02% buffer touch (10001 vs 10000 = +0.01%) -> noise MUST BE BLOCKED
+            tiny_touch = bars + [_row(10001, 9980, 10010, 9975, 9985, 10080, 10060, 10000, gc1_120=True, bars_gc1=0.0)]
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10001.0, df_1m=_patched_indicators_df(tiny_touch)))
+
+            # Stale late trend (bars_since_sma1_120_gc = 8 with no fresh T60 gate cross) -> MUST NOT CHASE
+            stale_trend = bars[:-1] + [
+                _row(10160, 10140, 10170, 10130, 10110, 10080, 10060, 10000, bars_gc1=7.0),
+                _row(10200, 10180, 10210, 10170, 10150, 10085, 10065, 10000, bars_gc1=8.0),
+            ]
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10200.0, df_1m=_patched_indicators_df(stale_trend)))
+
+            # Bar 19: Fresh 1 > 120 under SMA 120<60 & 120<40 + TEMA60(10080) > gate_high(10030) -> BUY_1 (1 share)
+            bars.append(_row(10040, 9970, 10050, 9960, 9985, 10080, 10060, 10000, gc1_120=True, bars_gc1=0.0))
+            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10040.0, df_1m=_patched_indicators_df(bars))
             self.assertIsNotNone(o1)
             self.assertEqual(o1.action, "BUY_1")
             self.assertEqual(o1.qty, 1)
-            self.assertIn("SMA20", o1.reason)
+            self.assertIn("1(", o1.reason)
             self.assertEqual(strat.position.state, StrategyState.FIRST_BUY_DONE)
-            self.assertEqual(strat.position.entry_mode, "1M_TEMA5_20_GATE_HIGH")
+            self.assertEqual(strat.position.entry_mode, "1M_SMA120_CROSS")
 
-            # RSI > 70 while sma40 <= sma60 -> BUY_2 MUST BE BLOCKED
-            unaligned_b2 = bars + [
-                _row(10320, 10250, 10340, 10240, 10230, 10120, 10060, 9980, 10200, 10400, 10800, 72.5, rsi_cu=True, s20=10250, s40=10100, s60=10140)
-            ]
-            o2_blocked = strat.evaluate_bar(
-                row_60m, False, True, df_daily=df_daily, current_price=10320.0, df_1m=_patched_indicators_df(unaligned_b2)
-            )
-            self.assertIsNone(o2_blocked, "BUY_2 must be blocked when SMA 40 <= SMA 60")
-            self.assertEqual(strat.position.state, StrategyState.FIRST_BUY_DONE)
+            # While SMA5 <= SMA120 (s5=9995 <= s120=10002), BUY_2 must wait
+            wait_b2 = bars + [_row(10080, 10040, 10090, 10030, 9995, 10080, 10060, 10002, bars_gc1=1.0)]
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10080.0, df_1m=_patched_indicators_df(wait_b2)))
 
-            # Bar 21: RSI jumps to 72.5 (> 70) WITH SMA 20 > 40 > 60 -> BUY_2 50% (remaining 1 share)
-            bars.append(_row(10320, 10250, 10340, 10240, 10230, 10120, 10060, 9980, 10200, 10400, 10800, 72.5, rsi_cu=True))
-            df_b2 = _patched_indicators_df(bars)
-            o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10320.0, df_1m=df_b2)
+            # Bar 20: 5 > 120 (s5=10030 > s120=10005, profit ~ +0.40% even without old +0.8% floor) -> BUY_2 (1 share)
+            bars.append(_row(10080, 10040, 10090, 10030, 10030, 10085, 10065, 10005, bars_gc1=1.0))
+            o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10080.0, df_1m=_patched_indicators_df(bars))
             self.assertIsNotNone(o2)
             self.assertEqual(o2.action, "BUY_2")
             self.assertEqual(o2.qty, 1)
@@ -306,94 +348,103 @@ class TestHoldings1mStrategy(unittest.TestCase):
             self.assertEqual(strat.position.state, StrategyState.FULL_POSITION)
             self.assertTrue(strat.position.rsi_buy2_done)
 
-            # Bar 22: Breaks 세력선 & 기준선 (10850 >= 10800) with TEMA 5 > TEMA 60 -> NO partial exit (unified hold!)
-            bars.append(_row(10850, 10550, 10880, 10540, 10620, 10360, 10200, 10050, 10200, 10400, 10800, 81.0))
-            df_gj = _patched_indicators_df(bars)
-            o_hold1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10850.0, df_1m=df_gj)
-            self.assertIsNone(o_hold1, "Must hold 100% across 기준선 when TEMA 5 >= TEMA 60")
-            self.assertEqual(strat.position.total_qty, 2)
-            self.assertEqual(strat.position.state, StrategyState.FULL_POSITION)
-
-            # Bar 23: Pullback below 세력선/기준선 while TEMA 5 >= TEMA 60 (10260 >= 10230) -> STILL HOLDS
-            bars.append(_row(10300, 10850, 10850, 10290, 10260, 10250, 10230, 10240, 10200, 10400, 10800, 51.0))
-            df_hold2 = _patched_indicators_df(bars)
-            o_hold2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10300.0, df_1m=df_hold2)
-            self.assertIsNone(o_hold2, "Must not sell before 1m TEMA 5-60 DC")
+            # Bar 21~22: Post-inflection shakeout pullback test! Even if TEMA20 < TEMA120 OR +1.4%->+0.2% BEP pullback OR -1.8% dip, while SMA40 > SMA120 -> HOLDS 100%!
+            b21 = _row(10200, 10100, 10220, 10090, 10110, 10090, 10070, 10010, t20=10000, t120=10050)
+            b21["theme_gijun"] = 10250.0
+            b21["is_gijun_peak"] = True
+            bars.append(b21)
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10200.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(9880, 10180, 10190, 9870, 10020, 10060, 10055, 10010, t20=9950, t120=10050))
+            o_hold = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9880.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNone(o_hold, "Must NOT shake out on TEMA DC or -1.8% pullback while SMA40 > SMA120")
             self.assertEqual(strat.position.total_qty, 2)
 
-            # Bar 24: Unified Sell TEMA 5-60 Dead Cross (10180 < 10220) -> 100% EXIT (2 shares)
-            bars.append(_row(10180, 10300, 10320, 10160, 10180, 10240, 10220, 10210, 10200, 10400, 10800, 44.0, dc5_60=True))
+            # Bar 23: Live intra-bar SMA 40-120 Dead Cross (s40=9990 < s120=10020) -> 1st tick waits, 2nd confirming tick exits 100%!
+            bars.append(_row(9890, 9910, 9930, 9880, 9950, 9990, 10015, 10020, dc40_120=True))
             df_dc = _patched_indicators_df(bars)
-            o_exit = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10180.0, df_1m=df_dc)
+            o_single_tick = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9890.0, df_1m=df_dc)
+            self.assertIsNone(o_single_tick, "1st intra-bar live SMA 40-120 DC tick must require 2nd confirmation tick")
+            o_exit = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9890.0, df_1m=df_dc)
             self.assertIsNotNone(o_exit)
             self.assertEqual(o_exit.action, "STOP_LOSS")
-            self.assertIn("TEMA 5-60", o_exit.reason)
+            self.assertIn("SMA 40-120", o_exit.reason)
             self.assertEqual(o_exit.qty, 2)
             self.assertEqual(strat.position.total_qty, 0)
-            self.assertEqual(strat.position.state, StrategyState.PROFIT_TAKEN)
+            self.assertEqual(strat.position.state, StrategyState.STOPPED_OUT)
 
-            # Bar 25: Same 5-20 GC wave key must NOT immediately re-enter while PROFIT_TAKEN
-            bars.append(_row(10260, 10180, 10280, 10170, 10250, 10210, 10190, 10150, 10200, 10400, 10800, 58.0))
-            df_re = _patched_indicators_df(bars)
-            o_re = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10260.0, df_1m=df_re)
-            self.assertIsNone(o_re, "Must not re-buy inside same finished 5-20 GC wave")
+            # Same 1>120 bar wave key must NOT immediately re-enter while STOPPED_OUT
+            bars_re = bars + [_row(10050, 9950, 10060, 9940, 10010, 10040, 10035, 10010, bars_gc1=4.0)]
+            o_re = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10050.0, df_1m=_patched_indicators_df(bars_re))
+            self.assertIsNone(o_re, "Must not re-buy stale wave while STOPPED_OUT")
 
-    def test_03_unified_tema5_60_dc_exits_100_percent_in_profit_and_loss(self):
+    def test_03_unified_sma40_120_dc_exits_100_percent_in_profit_and_loss(self):
         row_60m, df_daily = _dummy_60m_and_daily()
         strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=0)  # capital-based 50% sizing
 
-        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc5_60=False):
+        def _row(c, o, h, l, s5, s40, s60, s120, rsi=56.0, gc1_120=False, dc40_120=False):
             return {
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
-                "tema5": t5,
-                "tema20": t20,
-                "tema60": t60,
-                "tema120": t120,
-                "theme_gate_high": gh,
-                "theme_seryek": sr,
-                "theme_gijun": gj,
+                "sma1": float(c),
+                "sma5": s5,
+                "sma20": (s5 + s40) / 2.0,
+                "sma40": s40,
+                "sma60": s60,
+                "sma120": s120,
+                "tema5": c,
+                "tema20": c,
+                "tema60": s40,
+                "tema120": s120,
+                "theme_gate_high": 9980.0,
+                "theme_seryek": 10600.0,
+                "theme_gijun": 10800.0,
                 "rsi14": rsi,
-                "gate_cross_up": gc5,
-                "is_tema5_60_bull": (t5 > t60),
-                "is_tema5_60_dc": dc5_60,
-                "is_tema5_60_dead": (dc5_60 or t5 < t60),
-                "is_tema60_120_dc": False,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": 0.0 if gc1_120 else (1.0 if c > s120 else np.nan),
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
             }
 
-        bars = [_row(10000, 9990, 10020, 9980, 9970, 9990, 9960, 9900, 10100, 10300, 10800, 52.0) for _ in range(18)]
-        bars.append(_row(10080, 10010, 10100, 10000, 10040, 10010, 9980, 9920, 10100, 10300, 10800, 56.0, gc5=True))
-        bars.append(_row(10090, 10080, 10100, 10070, 10070, 10025, 9995, 9930, 10100, 10300, 10800, 59.0))
-        # Break gate_high -> BUY_1 50% of 10,000,000 (~5,000,000 / 10150 = 492 shares)
-        bars.append(_row(10150, 10090, 10160, 10080, 10110, 10045, 10010, 9940, 10100, 10300, 10800, 64.0))
-        # RSI > 70 -> BUY_2 remaining ~50%
-        bars.append(_row(10450, 10150, 10460, 10140, 10260, 10110, 10050, 9960, 10100, 10300, 10800, 73.0, rsi_cu=True))
+        bars = [_row(9960, 9950, 9980, 9940, 9960, 10060, 10050, 10000, rsi=50.0) for _ in range(19)]
+        # Fresh 1 > 120 -> BUY_1 50% (~492 shares @ 10,150)
+        bars.append(_row(10150, 9990, 10160, 9980, 9990, 10070, 10055, 10000, rsi=60.0, gc1_120=True))
+        # 5 > 120 -> BUY_2 remaining ~50%
+        bars.append(_row(10320, 10200, 10340, 10190, 10050, 10085, 10065, 10010, rsi=64.0))
 
         with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
             o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10150.0, df_1m=_patched_indicators_df(bars[:-1]))
+            self.assertIsNotNone(o1)
             self.assertEqual(o1.action, "BUY_1")
             expected_q1 = int((10_000_000 * 0.50) // 10150.0)
             self.assertEqual(o1.qty, expected_q1)
 
-            o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10450.0, df_1m=_patched_indicators_df(bars))
+            o2 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10320.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o2)
             self.assertEqual(o2.action, "BUY_2")
             full_qty = strat.position.total_qty
 
-            # Dips below 기준선 (10800) & 세력선 (10300 -> 10270) while TEMA5 >= TEMA60 -> HOLDS
-            bars.append(_row(10670, 10740, 10760, 10660, 10400, 10350, 10180, 10040, 10100, 10300, 10800, 66.0))
-            o_hold = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10670.0, df_1m=_patched_indicators_df(bars))
-            self.assertIsNone(o_hold, "Unified sell must hold above TEMA 5-60 even on 기준선 rejection")
+            # Surge +1.8% then pullback to +0.25% while SMA40 > SMA120 -> MUST HOLD (no early BEP shakeout!)
+            bars.append(_row(10420, 10350, 10430, 10340, 10200, 10110, 10080, 10020, rsi=68.0))
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10420.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(10260, 10380, 10390, 10250, 10190, 10105, 10080, 10025, rsi=55.0))
+            o_hold = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10260.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNone(o_hold, "Unified SMA 40-120 exit must NOT shake out on +1.8% -> +0.25% pullback while SMA40 > SMA120")
             self.assertEqual(strat.position.total_qty, full_qty)
 
-            # TEMA 5-60 Dead Cross while in profit (10550 > avg ~10300) -> 100% TAKE_PROFIT
-            bars.append(_row(10550, 10670, 10680, 10540, 10200, 10320, 10230, 10060, 10100, 10300, 10800, 48.0, dc5_60=True))
-            o_tp = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10550.0, df_1m=_patched_indicators_df(bars))
+            # Closed-bar + live SMA 40-120 Dead Cross while in profit -> 100% TAKE_PROFIT
+            bars.append(_row(10370, 10420, 10430, 10360, 10140, 10095, 10090, 10105, rsi=50.0, dc40_120=True))
+            bars.append(_row(10340, 10370, 10380, 10330, 10120, 10090, 10085, 10110, rsi=48.0))
+            o_tp = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10340.0, df_1m=_patched_indicators_df(bars))
             self.assertIsNotNone(o_tp)
             self.assertEqual(o_tp.action, "TAKE_PROFIT")
             self.assertEqual(o_tp.qty, full_qty)
-            self.assertIn("TEMA 5-60", o_tp.reason)
+            self.assertIn("SMA 40-120", o_tp.reason)
             self.assertEqual(strat.position.total_qty, 0)
             self.assertEqual(strat.position.state, StrategyState.PROFIT_TAKEN)
 
@@ -425,37 +476,44 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 min_overlap=2,
                 fixed_qty=2,
                 min_cond_stay_sec=0.0,
+                auto_top5_upgrade=False,
             )
         bot.stock_name_cache["005930"] = "삼성전자"
         bot._on_condition_insert("005930", "Traiding")
         bot._on_condition_insert("005930", "traiding")
 
-        def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc5_60=False, s20=None, s40=None, s60=None):
+        def _row(c, o, h, l, s5, s40, s60, s120, rsi=58.0, gc1_120=False, dc40_120=False):
             return {
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
-                "sma20": s20 if s20 is not None else c * 0.995,
-                "sma40": s40 if s40 is not None else c * 0.990,
-                "sma60": s60 if s60 is not None else c * 0.985,
-                "tema5": t5,
-                "tema20": t20,
-                "tema60": t60,
-                "tema120": t120,
-                "theme_gate_high": gh,
-                "theme_seryek": sr,
-                "theme_gijun": gj,
+                "sma1": float(c),
+                "sma5": s5,
+                "sma20": (s5 + s40) / 2.0,
+                "sma40": s40,
+                "sma60": s60,
+                "sma120": s120,
+                "tema5": c,
+                "tema20": c,
+                "tema60": s40,
+                "tema120": s120,
+                "theme_gate_high": 9980.0,
+                "theme_seryek": 10600.0,
+                "theme_gijun": 10800.0,
                 "rsi14": rsi,
-                "gate_cross_up": gc5,
-                "is_tema5_60_dc": dc5_60,
-                "is_tema5_60_dead": (dc5_60 or t5 < t60),
-                "is_tema60_120_dc": False,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": 0.0 if gc1_120 else (1.0 if c > s120 else np.nan),
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
             }
 
-        bars = [_row(10000, 9980, 10010, 9970, 9960, 9980, 9950, 9900, 10100, 10400, 10800, 52.0) for _ in range(18)]
-        bars.append(_row(10080, 10010, 10100, 10000, 10040, 10010, 9980, 9920, 10100, 10400, 10800, 57.0, gc5=True))
-        bars.append(_row(10200, 10100, 10220, 10090, 10130, 10050, 10020, 9950, 10100, 10400, 10800, 64.0))
+        bars = [_row(9960, 9950, 9980, 9940, 9960, 10070, 10050, 10000, rsi=50.0) for _ in range(19)]
+        bars.append(_row(10080, 9990, 10090, 9980, 9990, 10075, 10055, 10000, rsi=58.0, gc1_120=True))
 
         mock_60m_calc = pd.DataFrame([row_60m] * 30)
         mock_daily_calc = df_daily.copy()
@@ -477,44 +535,51 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 bot._m1_cache.clear()
                 bot._last_account_refresh_time = 0.0
 
-            # Cycle 1: BUY_1 (1 share)
+            # Cycle 1: 1 > 120 -> BUY_1 (1 share)
             _sync_market(bars)
             bot.run_cycle()
             self.assertEqual(len(api.buy_orders), 1)
             self.assertEqual(api.buy_orders[0]["qty"], 1)
             self.assertEqual(bot.focus_stock_code, "005930")
 
-            # Cycle 2: RSI > 70 -> BUY_2 (1 share) dispatched through run_cycle!
-            bars.append(_row(10350, 10200, 10360, 10190, 10250, 10110, 10060, 9980, 10100, 10400, 10800, 73.5, rsi_cu=True))
+            # Cycle 2: 5 > 120 while 120 < 60, 120 < 40 -> BUY_2 (1 share)
+            bars.append(_row(10150, 10080, 10160, 10070, 10040, 10085, 10065, 10005, rsi=61.5))
             _sync_market(bars)
             bot.run_cycle()
             self.assertEqual(len(api.buy_orders), 2, f"Expected BUY_2 to execute via run_cycle, got {api.buy_orders}")
             self.assertEqual(api.buy_orders[1]["qty"], 1)
             self.assertEqual(api.holdings["005930"]["qty"], 2)
 
-            # Cycle 3: Above 세력선 & 기준선 (10850 >= 10800) with TEMA 5 > TEMA 60 -> HOLDS ALL 2 shares
-            bars.append(_row(10850, 10350, 10870, 10340, 10550, 10280, 10150, 10020, 10100, 10400, 10800, 80.0))
+            # Cycle 3: Post-inflection wave (기준선 상향 변곡) then minor dip while SMA40 > SMA120 -> HOLDS ALL 2 shares
+            bar_c3 = _row(10020, 10140, 10150, 10010, 10030, 10080, 10060, 10010, rsi=51.0)
+            bar_c3["theme_gijun"] = 10200.0
+            bar_c3["is_gijun_peak"] = True
+            bars.append(bar_c3)
             _sync_market(bars)
             bot.run_cycle()
-            self.assertEqual(len(api.sell_orders), 0, "Unified TEMA 5-60 exit must not partial-sell on 기준선")
+            self.assertEqual(len(api.sell_orders), 0, "Unified SMA 40-120 exit must hold while SMA40 > SMA120")
             self.assertEqual(api.holdings["005930"]["qty"], 2)
             self.assertEqual(bot.strategies["005930"].position.state, StrategyState.FULL_POSITION)
 
-            # Cycle 4: TEMA 5-60 Dead Cross (10120 < 10180) -> Full 2-share exit!
-            bars.append(_row(10100, 10400, 10420, 10080, 10120, 10250, 10180, 10140, 10100, 10400, 10800, 42.0, dc5_60=True))
+            # Cycle 4: Confirmed SMA 40-120 Dead Cross (s40 < s120 across closed+live) -> Full 2-share exit + preserves consecutive_losses!
+            bars.append(_row(9960, 10010, 10020, 9950, 10010, 10005, 10025, 10030, rsi=43.0, dc40_120=True))
+            bars.append(_row(9940, 9960, 9970, 9930, 9990, 9995, 10020, 10030, rsi=41.0))
             _sync_market(bars)
             bot.run_cycle()
-            self.assertEqual(len(api.sell_orders), 1, "Unified TEMA 5-60 DC must liquidate entire position")
+            self.assertEqual(len(api.sell_orders), 1, "SMA 40-120 DC must liquidate entire position")
             self.assertEqual(api.sell_orders[0]["qty"], 2)
             self.assertNotIn("005930", api.holdings)
             self.assertIsNone(bot.focus_stock_code)
+            self.assertEqual(bot.strategies["005930"].position.state, StrategyState.STOPPED_OUT)
+            self.assertEqual(bot.strategies["005930"].position.consecutive_losses, 1)
 
-            # Cycle 5: Pending buy early cancel guard triggers when SMA 20 > 40 > 60 breaks
+            # Cycle 5: Pending buy early cancel guard triggers when SMA 40 < SMA 120 for 1M_SMA120_CROSS
             import time as _t
             cancelled_buys = []
             api.cancel_order = lambda ord_no, code, qty: cancelled_buys.append((ord_no, code, qty))
             api.unexec = [{"stock_code": "005930", "order_no": "B9999", "unfilled_qty": 1}]
             st_chk = bot.strategies["005930"]
+            st_chk.position.entry_mode = "1M_SMA120_CROSS"
             bot.pending_buy_orders["005930"] = {
                 "order_no": "B9999",
                 "qty": 1,
@@ -524,7 +589,7 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 "prev_pos": st_chk.position,
                 "prev_cash": st_chk.cash,
             }
-            bars.append(_row(10280, 10180, 10290, 10170, 10260, 10220, 10180, 10140, 10100, 10400, 10800, 62.0, s20=10150, s40=10180, s60=10120))
+            bars.append(_row(9980, 9990, 10010, 9970, 9995, 9990, 10020, 10040, rsi=45.0, dc40_120=True))
             _sync_market(bars)
             bot.run_cycle()
             api.unexec = []
@@ -636,21 +701,30 @@ class TestHoldings1mStrategy(unittest.TestCase):
                     enable_ws=False,
                     fixed_qty=2,
                     watchlist_file=wl_path,
+                    auto_top5_upgrade=False,
                 )
             self.assertTrue(bot.is_watchlist_mode)
             self.assertEqual(list(bot.watchlist_picks.keys()), ["104620", "003350"])
 
-            def _row(c, o, h, l, t5, t20, t60, t120, gh, sr, gj, rsi, gc5=False, rsi_cu=False, dc60=False):
+            def _row(c, o, h, l, s5, s40, s60, s120, rsi=58.0, gc1_120=False, dc40_120=False):
                 return {
                     "open": o, "high": h, "low": l, "close": c,
-                    "tema5": t5, "tema20": t20, "tema60": t60, "tema120": t120,
-                    "theme_gate_high": gh, "theme_seryek": sr, "theme_gijun": gj,
-                    "rsi14": rsi, "gate_cross_up": gc5, "is_tema60_120_dc": dc60,
+                    "sma1": float(c), "sma5": s5, "sma20": (s5 + s40) / 2.0, "sma40": s40, "sma60": s60, "sma120": s120,
+                    "tema5": c, "tema20": c, "tema60": s40, "tema120": s120,
+                    "theme_gate_high": 9980.0, "theme_seryek": 10600.0, "theme_gijun": 10800.0,
+                    "rsi14": rsi,
+                    "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                    "is_sma1_120_bull": (c > s120),
+                    "is_sma1_120_gc": gc1_120,
+                    "bars_since_sma1_120_gc": 0.0 if gc1_120 else (1.0 if c > s120 else np.nan),
+                    "is_sma5_120_bull": (s5 > s120),
+                    "is_sma40_120_bull": (s40 > s120),
+                    "is_sma40_120_dc": dc40_120,
+                    "is_sma40_120_dead": (dc40_120 or s40 < s120),
                 }
 
-            bars = [_row(10000, 9980, 10010, 9970, 9960, 9980, 9950, 9900, 10100, 10400, 10800, 52.0) for _ in range(18)]
-            bars.append(_row(10080, 10010, 10100, 10000, 10040, 10010, 9980, 9920, 10100, 10400, 10800, 57.0, gc5=True))
-            bars.append(_row(10200, 10100, 10220, 10090, 10130, 10050, 10020, 9950, 10100, 10400, 10800, 64.0))
+            bars = [_row(9960, 9950, 9980, 9940, 9960, 10070, 10050, 10000, rsi=52.0) for _ in range(19)]
+            bars.append(_row(10120, 9990, 10130, 9980, 9985, 10080, 10060, 10000, rsi=60.0, gc1_120=True))
 
             mock_60m_calc = pd.DataFrame([row_60m] * 30)
             mock_daily_calc = df_daily.copy()
@@ -678,7 +752,7 @@ class TestHoldings1mStrategy(unittest.TestCase):
 
                 # Simulate transient get_account_holdings failure before sell -> position must NOT be wiped!
                 api.last_holdings_fetch_ok = False
-                bars.append(_row(10850, 10350, 10870, 10340, 10550, 10280, 10150, 10020, 10100, 10400, 10800, 80.0))
+                bars.append(_row(10200, 10120, 10220, 10110, 9990, 10085, 10065, 10005, rsi=64.0))
                 api.df_1m = _patched_indicators_df(bars)
                 api.df_120t = _make_1m_bars_from_closes([10850.0] * 30)
                 bot._m1_cache.clear()
@@ -910,35 +984,46 @@ class TestHoldings1mStrategy(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, msg=f"{bat_name} failed: stdout={stdout}\nstderr={stderr}")
                 self.assertIn("--no-condition", stdout)
 
-    def test_10_unified_tema5_60_loss_stop_and_no_youtube_remnants(self):
-        # 1) Loss exit on TEMA 5-60 Dead Cross triggers STOP_LOSS with 100% qty
+    def test_10_unified_sma40_120_loss_stop_and_no_youtube_remnants(self):
+        # 1) Loss exit on SMA 40-120 Dead Cross triggers STOP_LOSS with 100% qty
         row_60m, df_daily = _dummy_60m_and_daily()
         strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
 
-        def _row(c, t5, t20, t60, t120, gh, rsi, gc5=False, dc5_60=False):
+        def _row(c, s5, s40, s60, s120, rsi=55.0, gc1_120=False, dc40_120=False):
             return {
                 "open": c, "high": c * 1.002, "low": c * 0.998, "close": c,
-                "sma20": c * 0.995, "sma40": c * 0.990, "sma60": c * 0.985,
-                "tema5": t5, "tema20": t20, "tema60": t60, "tema120": t120,
-                "theme_gate_high": gh, "theme_seryek": c * 1.05, "theme_gijun": c * 1.08,
-                "rsi14": rsi, "gate_cross_up": gc5,
-                "is_tema5_60_bull": (t5 > t60), "is_tema5_60_dc": dc5_60,
-                "is_tema5_60_dead": (dc5_60 or t5 < t60),
+                "sma1": float(c), "sma5": s5, "sma20": (s5 + s40) / 2.0, "sma40": s40, "sma60": s60, "sma120": s120,
+                "tema5": c, "tema20": c, "tema60": s40, "tema120": s120,
+                "theme_gate_high": 9980.0, "theme_seryek": 10600.0, "theme_gijun": 10800.0,
+                "rsi14": rsi,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": 0.0 if gc1_120 else np.nan,
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
             }
 
-        bars = [_row(10000, 9960, 9980, 9950, 9900, 10100, 52.0) for _ in range(18)]
-        bars.append(_row(10080, 10040, 10010, 9980, 9920, 10100, 57.0, gc5=True))
-        bars.append(_row(10200, 10130, 10050, 10020, 9950, 10100, 64.0))
+        bars = [_row(9960, 9970, 10060, 10050, 10000, rsi=52.0) for _ in range(19)]
+        bars.append(_row(10080, 9985, 10070, 10055, 10000, rsi=60.0, gc1_120=True))
         with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
-            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10200.0, df_1m=_patched_indicators_df(bars))
+            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10080.0, df_1m=_patched_indicators_df(bars))
             self.assertIsNotNone(o1)
             self.assertEqual(o1.action, "BUY_1")
-            bars.append(_row(9950, 10010, 10070, 10040, 10000, 10100, 41.0, dc5_60=True))
-            o_sl = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9950.0, df_1m=_patched_indicators_df(bars))
+            b_inf = _row(10120, 9990, 10080, 10060, 10010, rsi=62.0)
+            b_inf["theme_gijun"] = 10180.0
+            b_inf["is_gijun_peak"] = True
+            bars.append(b_inf)
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10120.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(9950, 9980, 10005, 10020, 10030, rsi=43.0, dc40_120=True))
+            bars.append(_row(9940, 9960, 9995, 10015, 10030, rsi=41.0))
+            o_sl = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9940.0, df_1m=_patched_indicators_df(bars))
             self.assertIsNotNone(o_sl)
             self.assertEqual(o_sl.action, "STOP_LOSS")
             self.assertEqual(o_sl.qty, 1)
-            self.assertIn("TEMA 5-60", o_sl.reason)
+            self.assertIn("SMA 40-120", o_sl.reason)
 
         # 2) Verify requirements.txt & .gitignore no longer carry YouTube/Shorts/video tooling
         with open(os.path.join(PROJECT_ROOT, "requirements.txt"), encoding="utf-8") as rf:
@@ -949,6 +1034,748 @@ class TestHoldings1mStrategy(unittest.TestCase):
             gi_text = gf.read().lower()
         self.assertNotIn("*.mp4", gi_text)
         self.assertNotIn("*.glb", gi_text)
+
+    def test_11_shakeout_immunity_hysteresis_and_emergency_crash_protection(self):
+        row_60m, df_daily = _dummy_60m_and_daily()
+
+        def _row(c, s5, s40, s60, s120, rsi=55.0, gc1_120=False, dc40_120=False, o=None):
+            return {
+                "open": o if o is not None else c,
+                "high": c * 1.003,
+                "low": c * 0.997,
+                "close": c,
+                "sma1": float(c),
+                "sma5": s5,
+                "sma20": (s5 + s40) / 2.0,
+                "sma40": s40,
+                "sma60": s60,
+                "sma120": s120,
+                "tema5": c,
+                "tema20": c,
+                "tema60": s40,
+                "tema120": s120,
+                "theme_gate_high": c * 0.99,
+                "theme_seryek": c * 1.04,
+                "theme_gijun": c * 1.06,
+                "rsi14": rsi,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": 0.0 if gc1_120 else np.nan,
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
+                "atr14_pct": 0.60,
+            }
+
+        # 1) Reject 0.00% 1-120 boundary & price <= SMA 120
+        strat0 = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
+        base0 = [_row(9960, 9970, 10060, 10050, 10000, rsi=52.0) for _ in range(19)]
+        with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
+            b_zero_gap = base0 + [_row(10000, 9980, 10060, 10050, 10000, rsi=55.0, gc1_120=True)]
+            self.assertIsNone(strat0.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10000.0, df_1m=_patched_indicators_df(b_zero_gap)))
+            b_below_120 = base0 + [_row(9980, 9970, 10060, 10050, 10000, rsi=54.0, gc1_120=True)]
+            self.assertIsNone(strat0.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9980.0, df_1m=_patched_indicators_df(b_below_120)))
+
+        # 2) Sub-hysteresis 1원 (-0.025%) live intra-bar SMA40-120 flicker must NOT panic sell & holds through +1.4%->+0.25% & -1.9% shakeout dips
+        strat = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
+        bars = [_row(3950, 3955, 3985, 3980, 3960, rsi=52.0) for _ in range(19)]
+        bars.append(_row(4000, 3960, 3985, 3980, 3965, rsi=60.0, gc1_120=True))  # 1>120 under 120<60,40 -> BUY_1
+        with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
+            o1 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=4000.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o1)
+            self.assertEqual(o1.action, "BUY_1")
+
+            # Live intra-bar 1원 (-0.025% < 0.036% hyst_ratio) flicker must hold even across 3 cycles!
+            bars_1won = bars + [_row(3995, 3962, 3969, 3972, 3970, rsi=49.0, dc40_120=True)]
+            for _ in range(3):
+                o_whipsaw = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=3995.0, df_1m=_patched_indicators_df(bars_1won))
+                self.assertIsNone(o_whipsaw, "Sub-hysteresis intra-bar SMA40-120 flicker must NEVER panic sell")
+
+            # +1.4% rally (4056, s5=s120 holds FIRST_BUY_DONE), then 5>120 (4010, s5=3980>3972) triggers BUY_2 -> FULL_POSITION
+            bars.append(_row(4056, 3970, 3995, 3990, 3970, rsi=65.0))
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=4056.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(4010, 3980, 3992, 3988, 3972, rsi=53.0))
+            o2_t11 = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=4010.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o2_t11)
+            self.assertEqual(o2_t11.action, "BUY_2")
+
+            # After FULL_POSITION: +1.4% rally -> +0.25% dip -> -1.9% dip while SMA40 > SMA120 -> MUST HOLD (no early BEP / -1.5% shakeout!)
+            bars.append(_row(4062, 3990, 3996, 3991, 3973, rsi=66.0))
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=4062.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(4015, 3985, 3993, 3989, 3973, rsi=52.0))
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=4015.0, df_1m=_patched_indicators_df(bars)))
+            bars.append(_row(3928, 3960, 3985, 3982, 3972, rsi=44.0))
+            self.assertIsNone(strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=3928.0, df_1m=_patched_indicators_df(bars)))
+
+            # 3) Emergency catastrophe crash (-3.1% <= -3.0%) triggers emergency STOP_LOSS even before slow SMA40 crosses 120
+            bars.append(_row(3875, 3930, 3980, 3978, 3972, rsi=34.0))
+            o_crash = strat.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=3875.0, df_1m=_patched_indicators_df(bars))
+            self.assertIsNotNone(o_crash)
+            self.assertEqual(o_crash.action, "STOP_LOSS")
+            self.assertIn("비상 급락 방어", o_crash.reason)
+
+    def test_12_entry_strength_gate_anti_rechase_alpha_and_account_loss_limit(self):
+        import time as _t
+        from datetime import time as _dtime
+        from types import SimpleNamespace
+
+        api = _MockKiwoomApi()
+        row_60m, df_daily = _dummy_60m_and_daily()
+        with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+            bot = SafeHoldingsThemeGateBot(
+                is_real=True, dry_run=False, condition_name="", enable_ws=False, fixed_qty=2
+            )
+        bot.enforce_entry_strength_gate = True
+        bot.stock_name_cache["005930"] = "삼성전자"
+        strat = bot.strategies["005930"] = ThemeGate60mStrategy(fixed_qty=2)
+        order_b1 = SimpleNamespace(action="BUY_1", price=10200.0, qty=1, reason="test")
+        order_b2 = SimpleNamespace(action="BUY_2", price=10300.0, qty=1, reason="test")
+        liq = {"today_val_eok": 300.0, "prev_day_val_eok": 200.0, "t120_today_bars": 20}
+
+        with patch.object(bot, "evaluate_liquidity_activity", return_value=(True, "OK")):
+            # 1) CLV_WARMUP blocked outside first 60s, allowed only at 09:00:20 with net_buy_3m > 0
+            st_warmup_bad = {"source": "CLV_WARMUP", "rvp_60s": 140.0, "rvp_180s": 120.0, "net_buy_3m": 50_000_000.0, "close_pos_5m": 0.8}
+            ok_late, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 10200.0, "NORMAL_BULL", "NORMAL_BULL", 3.0, 2.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_warmup_bad)
+            self.assertFalse(ok_late)
+            ok_early, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 10200.0, "NORMAL_BULL", "NORMAL_BULL", 3.0, 2.0, _dtime(9, 0, 20), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_warmup_bad)
+            self.assertTrue(ok_early)
+
+            # 2) Weak net_buy_3m (< 3천만) or weak RVP60 (< 115%) blocked even LIVE_WS
+            st_weak = {"source": "LIVE_WS", "rvp_60s": 110.0, "rvp_180s": 110.0, "net_buy_3m": 15_000_000.0, "close_pos_5m": 0.75}
+            ok_weak, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 10200.0, "NORMAL_BULL", "NORMAL_BULL", 3.0, 2.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_weak)
+            self.assertFalse(ok_weak)
+
+            # 3) day_alpha < 0 (-4.0%p V-turnaround) ALLOWED for BUY_1 when live strength passes, BLOCKED for BUY_2 if < -2.0%p
+            st_strong = {"source": "LIVE_WS", "rvp_60s": 145.0, "rvp_180s": 120.0, "net_buy_3m": 80_000_000.0, "close_pos_5m": 0.80}
+            ok_neg_b1, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 10200.0, "NORMAL_BULL", "NORMAL_BULL", 1.5, -4.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_strong)
+            self.assertTrue(ok_neg_b1, "V-turnaround BUY_1 must still be allowed even when day_alpha < 0")
+            ok_neg_b2, _ = bot._validate_entry_gates("005930", "삼성전자", order_b2, 10300.0, "NORMAL_BULL", "NORMAL_BULL", 1.5, -4.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_strong)
+            self.assertFalse(ok_neg_b2)
+
+            # 4) 15s unfilled cancel triggers 60s canceled_buy_guard against chasing higher limit (5440 -> 5490)
+            api.unexec = [{"stock_code": "005930", "order_no": "B777", "unfilled_qty": 1}]
+            bot.pending_buy_orders["005930"] = {
+                "order_no": "B777", "action": "BUY_1", "qty": 1, "price": 5440.0,
+                "timestamp": _t.time() - 20.0, "prev_pos": PositionTracker(), "prev_cash": 10_000_000.0, "order": None,
+            }
+            bot._check_and_cleanup_unfilled_orders({})
+            api.unexec = []
+            ok_rechase, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 5490.0, "NORMAL_BULL", "NORMAL_BULL", 3.0, 2.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_strong)
+            self.assertFalse(ok_rechase, "Must block chasing above canceled limit price for 60s")
+
+            # 5) Account-level daily realized loss <= -2.5% blocks all entries across watchlist
+            bot.canceled_buy_guard.clear()
+            bot.account_realized_pnl_pct_today = -2.6
+            ok_acc_limit, _ = bot._validate_entry_gates("005930", "삼성전자", order_b1, 10200.0, "NORMAL_BULL", "NORMAL_BULL", 3.0, 2.0, _dtime(9, 15, 0), "KRX", True, strat, df_daily, api.df_60m, api.df_120t, liq, st_strong)
+            self.assertFalse(ok_acc_limit, "Account daily realized PnL <= -2.5% circuit breaker must block entries")
+
+    def test_13_screener_wall_rejection_tv5_floor_and_intraday_refresh(self):
+        d_rows = [
+            {"date": f"202611{i+1:02d}", "open": 8000.0 + i * 120.0, "high": (8000.0 + i * 120.0) * 1.10, "low": (8000.0 + i * 120.0) * 0.96, "close": (8000.0 + i * 120.0) * 1.07, "volume": 2_500_000.0}
+            for i in range(25)
+        ]
+        df_daily = pd.DataFrame(d_rows)
+        base = [10000 - i * 4 for i in range(60)]
+        wave1 = [9760 + i * 28 for i in range(40)]
+        pullback = [10840 - i * 14 for i in range(30)]
+        surge = [10420 + i * 32 for i in range(50)]
+        df_1m = _make_1m_bars_from_closes(base + wave1 + pullback + surge)
+        p0 = float(df_1m["close"].iloc[-1])
+
+        # 1) Reject 5d avg turnover < 30 eok even when 1-day supply spikes > 100 eok
+        d_low_tv5 = df_daily.copy()
+        d_low_tv5.loc[d_low_tv5.index[:-1], "volume"] = 1_000.0
+        res_tv5 = score_1m_volatility_candidate("999010", d_low_tv5, df_1m, current_price=p0, quote_meta={"day_ret_pct": 8.0, "supply_eok": 150.0, "sel_bid": 100})
+        self.assertFalse(res_tv5["passed"])
+        self.assertEqual(res_tv5["reason"], "low_liquidity_lt_100eok")
+
+        # 2) Reject bull_cloud_share < 0.35 unconditionally
+        ind_mock = calculate_1m_tema_indicators(df_1m, current_price=p0)
+        ind_mock["is_yellow_cloud"] = False
+        ind_mock.iloc[-5:, ind_mock.columns.get_loc("is_yellow_cloud")] = True
+        with patch("execution.find_top5_volatile_stocks.calculate_1m_tema_indicators", return_value=ind_mock):
+            res_cloud = score_1m_volatility_candidate("999011", df_daily, df_1m, current_price=p0, quote_meta={"day_ret_pct": 6.0, "supply_eok": 200.0, "sel_bid": 100})
+        self.assertFalse(res_cloud["passed"])
+        self.assertEqual(res_cloud["reason"], "1m_bearish_dump")
+
+        # 3) Reject trapped_below_gijun_wall when 기준선 is > 3.5% overhead
+        ind_wall = calculate_1m_tema_indicators(df_1m, current_price=p0)
+        ind_wall["is_yellow_cloud"] = True
+        ind_wall["theme_gijun"] = p0 * 1.06
+        ind_wall["theme_seryek"] = p0 * 1.02
+        with patch("execution.find_top5_volatile_stocks.calculate_1m_tema_indicators", return_value=ind_wall):
+            res_wall = score_1m_volatility_candidate("999012", df_daily, df_1m, current_price=p0, quote_meta={"day_ret_pct": 6.0, "supply_eok": 200.0, "sel_bid": 100})
+        self.assertFalse(res_wall["passed"])
+        self.assertEqual(res_wall["reason"], "trapped_below_gijun_wall")
+
+        # 4) refresh_intraday_top5 evicts dead-turnover stock at 10:00 while preserving protected holdings
+        class _StubClient:
+            def __init__(self):
+                class _StockApi:
+                    @staticmethod
+                    def watchlist_stock_information_request_ka10095(stock_code):
+                        return {
+                            "return_code": 0,
+                            "atn_stk_infr": [
+                                {"stk_cd": "003350", "stk_nm": "한국화장품제조", "cur_prc": "15000", "open_pric": "14900", "high_pric": "15100", "low_pric": "14800", "trde_qty": "1000", "trde_prica": "150", "flu_rt": "1.0", "sel_bid": "100"},
+                                {"stk_cd": "014910", "stk_nm": "세명전기", "cur_prc": "8000", "open_pric": "8000", "high_pric": "8050", "low_pric": "7950", "trde_qty": "50000", "trde_prica": "400", "flu_rt": "0.5", "sel_bid": "100"},
+                            ],
+                        }
+                class _RC:
+                    stock_info_api = _StockApi()
+                self.real_client = _RC()
+            @staticmethod
+            def get_1m_candles(cc, limit=240):
+                return df_1m
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump({
+                "candidates": [
+                    {"code": "003350", "name": "한국화장품제조", "tv5_eok": 120.0, "score": 80.0},
+                    {"code": "014910", "name": "세명전기", "tv5_eok": 200.0, "score": 78.0},
+                ]
+            }, tf, ensure_ascii=False)
+            wl_path = tf.name
+        try:
+            with (
+                patch("execution.find_top5_volatile_stocks.collect_market_stocks", return_value={}),
+                patch("execution.find_top5_volatile_stocks._collect_multi_source_seeds", return_value=({}, {})),
+            ):
+                ref = refresh_intraday_top5(
+                    watchlist_path=wl_path, protected_codes={"003350"}, top_n=5,
+                    client=_StubClient(), mark_label="10:00", now_dt=datetime(2026, 12, 3, 10, 0, 5),
+                )
+            self.assertTrue(ref["changed"])
+            self.assertEqual(ref["evicted"], ["014910"])
+            self.assertIn("003350", ref["payload"]["codes"])
+            self.assertNotIn("014910", ref["payload"]["codes"])
+        finally:
+            for ext in ("", ".csv"):
+                p_rm = os.path.splitext(wl_path)[0] + ".csv" if ext else wl_path
+                if os.path.exists(p_rm):
+                    os.unlink(p_rm)
+
+    def test_14_futures_regime_502_preservation_and_kiwoom_timeout_retry(self):
+        import importlib
+
+        adapter_mod = importlib.import_module("real_api_adapter")
+        kc_mod = importlib.import_module("kiwoom_client")
+
+        # 1) Futures regime preserves prior valid CAUTION_DEFENSE when API raises HTTP 502 instead of caching 0.00% NORMAL_BULL
+        adapter = adapter_mod.RealAPIAdapter.__new__(adapter_mod.RealAPIAdapter)
+        call_state = {"calls": 0}
+        class _StubFutStockApi:
+            @staticmethod
+            def basic_stock_information_request_ka10001(stock_code):
+                call_state["calls"] += 1
+                if call_state["calls"] <= 4:
+                    if stock_code in ("069500", "229200"):
+                        return {"flu_rt": "-1.15", "cur_prc": "10000", "open_pric": "10100", "high_pric": "10120"}
+                    return {"flu_rt": "1.15", "cur_prc": "10000", "open_pric": "9900", "high_pric": "10020"}
+                raise RuntimeError("API Error (HTTP 502): Bad Gateway")
+        class _StubRC:
+            stock_info_api = _StubFutStockApi()
+        adapter.real_client = _StubRC()
+        with patch.object(adapter_mod, "datetime") as mock_adt:
+            mock_adt.now.return_value = datetime(2026, 12, 3, 10, 0, 0)
+            r1 = adapter.get_futures_market_regime(cache_ttl=25.0)
+            self.assertEqual(r1["KOSPI"]["regime"], "CAUTION_DEFENSE")
+            self.assertTrue(r1["KOSPI"]["fetch_ok"])
+
+            # Expire cache TTL and trigger 502 error -> must preserve CAUTION_DEFENSE!
+            adapter._futures_regime_ts -= 30.0
+            r2 = adapter.get_futures_market_regime(cache_ttl=25.0)
+            self.assertEqual(r2["KOSPI"]["regime"], "CAUTION_DEFENSE")
+            self.assertTrue(r2["KOSPI"].get("stale_preserved"))
+
+        # 2) KiwoomRealClient._install_api_instance_patch enforces 6.0s timeout & retries read APIs once on 502 (never order_api)
+        class _DummyApi:
+            def __init__(self, url, fail_once=True):
+                self.resource_url = url
+                self.calls = 0
+                self.fail_once = fail_once
+                self.last_kwargs = {}
+            def _execute_request(self, method, resource_url=None, **kwargs):
+                self.calls += 1
+                self.last_kwargs = dict(kwargs)
+                if self.fail_once and self.calls == 1:
+                    raise RuntimeError("API Error (HTTP 502): Bad Gateway")
+                return {"return_code": 0}
+
+        stk_api = _DummyApi("/api/dostk/stkinfo", fail_once=True)
+        ord_api = _DummyApi("/api/dostk/ordr", fail_once=True)
+
+        with (
+            patch.object(kc_mod, "_enforce_kiwoom_rate_limit"),
+            patch.object(kc_mod.config, "KIWOOM_ACCOUNT_NUM", "12345678", create=True),
+        ):
+            kc_mod.KiwoomRealClient._install_api_instance_patch(stk_api, is_account=False)
+            kc_mod.KiwoomRealClient._install_api_instance_patch(ord_api, is_account=False)
+
+            res_info = stk_api._execute_request("POST", json={"stk_cd": "005930"})
+            self.assertEqual(res_info["return_code"], 0)
+            self.assertEqual(stk_api.calls, 2, "Read API must retry once on transient HTTP 502")
+            self.assertEqual(stk_api.last_kwargs.get("timeout"), 6.0)
+
+            with self.assertRaises(RuntimeError):
+                ord_api._execute_request("POST", json={"stk_cd": "005930"})
+            self.assertEqual(ord_api.calls, 1, "Order API must NEVER double-retry POST inside _execute_request")
+            self.assertEqual(ord_api.last_kwargs.get("timeout"), 6.0)
+
+    def test_15_hts_5day_overlap_and_4bar_defense_selector_and_10_cap(self):
+        from execution.find_hts_overlap_defense_stocks import (
+            evaluate_4bar_defense_setup,
+            filter_hts_recent_overlap,
+            run_hts_overlap_defense_scan,
+        )
+
+        # 1) Recent 5 trading-day groups overlap ranking (5 > 4 > 3 > 2, exclude 1-only and 6th+ old group)
+        groups_meta = [
+            {"name": "12-02", "codes": ["111111", "222222", "333333", "666666"]},
+            {"name": "11-30", "codes": ["111111", "222222", "333333", "444444"]},
+            {"name": "11-27", "codes": ["111111", "222222", "444444", "555555"]},
+            {"name": "11-26", "codes": ["111111", "222222", "555555"]},
+            {"name": "11-24", "codes": ["111111"]},
+            {"name": "11-23", "codes": ["666666", "444444"]},  # 6th group -> ignored!
+        ]
+        st1, gnames = filter_hts_recent_overlap(groups_meta, lookback_days=5, min_overlap=2)
+        self.assertEqual(gnames, ["12-02", "11-30", "11-27", "11-26", "11-24"])
+        codes_order = [r["code"] for r in st1]
+        self.assertEqual(codes_order[0], "111111")  # 5 overlap
+        self.assertEqual(codes_order[1], "222222")  # 4 overlap
+        self.assertNotIn("666666", codes_order)     # only 1 in recent 5 days
+
+        # 2) 4-bar defense rule (settled -4 bar bullish + subsequent 3 closed days >= max(open, mid))
+        def _daily_df(bars):
+            return pd.DataFrame(bars)
+
+        now_intra = datetime(2026, 12, 3, 13, 30, 0)
+        # Anchor (11-27): open=10000, high=11000, low=9800, close=10800 -> mid=10400, defense=10400
+        # Live today (12-03) included as unclosed last bar -> settled[-4] is 11-27!
+        ok_bars = [
+            {"date": "20261126", "open": 9500, "high": 10000, "low": 9400, "close": 9900, "volume": 100000},
+            {"date": "20261127", "open": 10000, "high": 11000, "low": 9800, "close": 10800, "volume": 500000},
+            {"date": "20261130", "open": 10700, "high": 10900, "low": 10300, "close": 10500, "volume": 200000},
+            {"date": "20261201", "open": 10500, "high": 10750, "low": 10350, "close": 10420, "volume": 180000},
+            {"date": "20261202", "open": 10420, "high": 10800, "low": 10380, "close": 10650, "volume": 220000},
+            {"date": "20261203", "open": 10650, "high": 10750, "low": 10500, "close": 10700, "volume": 120000},
+        ]
+        r_ok = evaluate_4bar_defense_setup(_daily_df(ok_bars), current_price=10700.0, now_dt=now_intra)
+        self.assertTrue(r_ok["passed"], f"Expected 3d defense above mid(10400) to pass, got {r_ok}")
+        self.assertEqual(r_ok["anchor_date"], "20261127")
+        self.assertEqual(r_ok["defense_line"], 10400.0)
+
+        # Break midpoint on day 2 (12-01 close=10350 < mid 10400, even though > open 10000) -> MUST REJECT!
+        broke_mid_bars = [dict(x) for x in ok_bars]
+        broke_mid_bars[3]["close"] = 10350
+        r_mid = evaluate_4bar_defense_setup(_daily_df(broke_mid_bars), current_price=10700.0, now_dt=now_intra)
+        self.assertFalse(r_mid["passed"])
+        self.assertEqual(r_mid["reason"], "broke_4bar_midpoint")
+
+        # Bearish 4bar anchor -> MUST REJECT!
+        bear_anchor_bars = [dict(x) for x in ok_bars]
+        bear_anchor_bars[1]["open"] = 10900
+        bear_anchor_bars[1]["close"] = 10500
+        r_bear = evaluate_4bar_defense_setup(_daily_df(bear_anchor_bars), current_price=10700.0, now_dt=now_intra)
+        self.assertFalse(r_bear["passed"])
+        self.assertEqual(r_bear["reason"], "4bar_anchor_not_bullish")
+
+        # Break open when long lower tail has open > mid -> MUST REJECT!
+        tail_anchor_bars = [dict(x) for x in ok_bars]
+        tail_anchor_bars[1] = {"date": "20261127", "open": 10500, "high": 10900, "low": 9500, "close": 10850, "volume": 500000}
+        tail_anchor_bars[3]["close"] = 10400  # > mid(10200), < open(10500)
+        r_open = evaluate_4bar_defense_setup(_daily_df(tail_anchor_bars), current_price=10700.0, now_dt=now_intra)
+        self.assertFalse(r_open["passed"])
+        self.assertEqual(r_open["reason"], "broke_4bar_open")
+
+        # 3) SafeHoldingsThemeGateBot._reload_watchlist accepts up to 10 picks (not truncated to 5)
+        api = _MockKiwoomApi()
+        ten_cands = [{"code": f"10000{i}", "name": f"방어주{i}", "score": 80.0 - i, "target_tag": f"🎯HTS{5 - (i // 2)}중첩"} for i in range(8)]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump({"source": "hts_5d_overlap_4bar_defense", "candidates": ten_cands}, tf, ensure_ascii=False)
+            wl_path = tf.name
+        try:
+            with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+                bot = SafeHoldingsThemeGateBot(
+                    is_real=True, dry_run=False, condition_name="", enable_ws=False, fixed_qty=2, watchlist_file=wl_path
+                )
+            self.assertEqual(len(bot.watchlist_picks), 8, "Bot must monitor all 5~10 defense watchlist picks without 5-stock truncation")
+            # Ensure intraday Top5 refresh does not clobber hts_5d_overlap_4bar_defense watchlist
+            self.assertFalse(bot.maybe_intraday_refresh_top5(now_dt=datetime(2026, 12, 3, 10, 0, 5)))
+        finally:
+            if os.path.exists(wl_path):
+                os.unlink(wl_path)
+
+        # 4) End-to-end run_hts_overlap_defense_scan dry_run ranks overlap count first and excludes broken stocks
+        class _StubDefenseClient:
+            last_holdings_fetch_ok = True
+            @staticmethod
+            def get_account_holdings():
+                return {"999999": {"qty": 1}}
+            @staticmethod
+            def get_daily_candles(code):
+                if code == "222222":
+                    return _daily_df(broke_mid_bars)
+                return _daily_df(ok_bars)
+            @staticmethod
+            def get_1m_candles(code, limit=300):
+                return _make_1m_bars_from_closes([10650.0 + i * 2 for i in range(120)])
+
+        mock_stocks = {
+            "111111": {"code": "111111", "name": "강한중첩주", "market": "KOSDAQ"},
+            "222222": {"code": "222222", "name": "중심선이탈주", "market": "KOSDAQ"},
+            "333333": {"code": "333333", "name": "이중첩방어주", "market": "KOSPI"},
+        }
+        with (
+            patch("execution.find_hts_overlap_defense_stocks.load_hts_portfolio_groups", return_value=(groups_meta, {})),
+            patch("execution.find_hts_overlap_defense_stocks.collect_market_stocks", return_value=mock_stocks),
+            patch("execution.find_hts_overlap_defense_stocks._fetch_ka10095_quotes", return_value={
+                "111111": {"name": "강한중첩주", "close": 10700.0, "day_ret_pct": 1.0, "supply_eok": 120.0},
+                "222222": {"name": "중심선이탈주", "close": 10700.0, "day_ret_pct": 1.0, "supply_eok": 200.0},
+                "333333": {"name": "이중첩방어주", "close": 10700.0, "day_ret_pct": 1.0, "supply_eok": 100.0},
+            }),
+        ):
+            payload = run_hts_overlap_defense_scan(
+                top_n=10, dry_run=True, client=_StubDefenseClient(), now_dt=now_intra
+            )
+        self.assertEqual(payload["source"], "hts_5d_overlap_4bar_defense")
+        cand_codes = [c["code"] for c in payload["candidates"]]
+        self.assertEqual(cand_codes, ["111111", "333333"])
+        self.assertNotIn("222222", cand_codes)
+
+    def test_16_manual_pinned_5stock_watchlist_allows_base_marker_and_protects_1share(self):
+        api = _MockKiwoomApi()
+        pinned_stocks = [
+            ("006340", "대원전선", 11690.0),
+            ("003350", "한국화장품제조", 15000.0),
+            ("007660", "이수페타시스", 84700.0),
+            ("020120", "키다리스튜디오", 3685.0),
+            ("100790", "미래에셋벤처투자", 21500.0),
+        ]
+        # User already holds 1 scouting share of all 5 stocks
+        api.holdings = {
+            c: {"name": nm, "qty": 1, "buy_price": px, "current_price": px}
+            for c, nm, px in pinned_stocks
+        }
+        row_60m, df_daily = _dummy_60m_and_daily()
+        api.df_60m = pd.DataFrame(
+            [
+                {"open": 11500, "high": 11750, "low": 11450, "close": 11680, "volume": 200000, "datetime": "20261203150000"}
+                for _ in range(30)
+            ]
+        )
+        api.df_daily = df_daily
+        api.df_120t = _make_1m_bars_from_closes([11680.0] * 30)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(
+                {
+                    "source": "manual_user_watchlist",
+                    "pinned": True,
+                    "candidates": [
+                        {
+                            "code": c,
+                            "name": nm,
+                            "score": 100.0 - i,
+                            "allow_base_marker_entry": True,
+                            "pinned": True,
+                            "target_tag": f"🎯지정#{i+1}(20-120)",
+                        }
+                        for i, (c, nm, _) in enumerate(pinned_stocks)
+                    ],
+                },
+                tf,
+                ensure_ascii=False,
+            )
+            wl_path = tf.name
+
+        try:
+            with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+                bot = SafeHoldingsThemeGateBot(
+                    is_real=True,
+                    dry_run=False,
+                    condition_name="",
+                    enable_ws=False,
+                    fixed_qty=2,
+                    watchlist_file=wl_path,
+                    auto_top5_upgrade=False,
+                )
+
+            self.assertEqual(list(bot.watchlist_picks.keys()), [c for c, _, _ in pinned_stocks])
+            for c, _, _ in pinned_stocks:
+                self.assertTrue(bot.watchlist_picks[c].get("allow_base_marker_entry"))
+
+            # Pinned manual watchlist must NOT be overwritten by intraday or post-close auto-upgrades
+            self.assertFalse(bot.maybe_intraday_refresh_top5(now_dt=datetime(2026, 12, 3, 10, 0, 5)))
+            self.assertFalse(bot.maybe_auto_upgrade_top5(now_dt=datetime(2026, 12, 3, 15, 35, 0)))
+
+            def _row_by_code(code, base_px, step):
+                return {
+                    "open": base_px, "high": base_px * 1.003, "low": base_px * 0.997, "close": base_px,
+                    "sma1": float(base_px), "sma5": base_px * 0.996, "sma20": base_px * 1.002,
+                    "sma40": base_px * 1.006, "sma60": base_px * 1.004, "sma120": base_px * 1.001,
+                    "tema5": base_px, "tema20": base_px * 0.995, "tema60": base_px * 0.997, "tema120": base_px * 0.999,
+                    "theme_gate_high": base_px * 0.992, "theme_seryek": base_px * 1.03, "theme_gijun": base_px * 1.05,
+                    "rsi14": 54.0,
+                    "is_sma120_lt_40_60": True, "is_sma1_120_bull": False, "is_sma1_120_gc": False,
+                    "bars_since_sma1_120_gc": np.nan, "is_sma5_120_bull": False,
+                    "is_sma40_120_bull": True, "is_sma40_120_dc": False, "is_sma40_120_dead": False,
+                }
+
+            # Build per-code 1m feeds: 006340 triggers fresh 1>120 under SMA 120<60,40 while others stay below SMA 120
+            bars_006340 = [_row_by_code("006340", 11600, i) for i in range(19)]
+            bars_006340.append({
+                "open": 11610, "high": 11720, "low": 11600, "close": 11700,
+                "sma1": 11700.0, "sma5": 11610.0, "sma20": 11660.0, "sma40": 11700.0, "sma60": 11680.0, "sma120": 11630.0,
+                "tema5": 11680, "tema20": 11660, "tema60": 11645, "tema120": 11640,
+                "theme_gate_high": 11600, "theme_seryek": 11900, "theme_gijun": 12100, "rsi14": 60.0,
+                "is_sma120_lt_40_60": True, "is_sma1_120_bull": True, "is_sma1_120_gc": True,
+                "bars_since_sma1_120_gc": 0.0, "is_sma5_120_bull": False,
+                "is_sma40_120_bull": True, "is_sma40_120_dc": False, "is_sma40_120_dead": False,
+            })
+
+            other_bars = [_row_by_code("OTHER", 10000, i) for i in range(20)]
+            api.get_1m_candles = lambda code, limit=2400: _patched_indicators_df(bars_006340 if code == "006340" else other_bars)
+
+            mock_60m_calc = pd.DataFrame([row_60m] * 30)
+            mock_daily_calc = df_daily.copy()
+            mock_daily_calc["daily_dead_cross"] = False
+            mock_daily_calc["daily_trend_bull"] = True
+
+            with (
+                patch("execution.trading_bot_holdings_only.get_market_session", return_value=(True, "KRX정규장", "KRX")),
+                patch("execution.trading_bot_holdings_only.calculate_all_60m_indicators", return_value=mock_60m_calc),
+                patch("execution.trading_bot_holdings_only.calculate_daily_tema_deadcross", return_value=mock_daily_calc),
+                patch("execution.trading_bot_holdings_only.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+                patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+                patch.object(bot, "evaluate_liquidity_activity", return_value=(True, "OK")),
+            ):
+                # Cycle 1: 006340 buys BUY_1 (1 share) despite pre-existing 1-share marker -> holdings qty becomes 2
+                api.df_120t = _make_1m_bars_from_closes([11700.0] * 30)
+                bot.run_cycle()
+                self.assertEqual(bot.base_holdings_qty.get("006340"), 1)
+                self.assertEqual(len(api.buy_orders), 1)
+                self.assertEqual(api.buy_orders[0]["code"], "006340")
+                self.assertEqual(api.buy_orders[0]["qty"], 1)
+                self.assertEqual(api.holdings["006340"]["qty"], 2)
+
+                # Cycle 2: BUY_2 when 5 > 120 (SMA5 11680 > SMA120 11640) + 기준선 변곡 -> total holdings qty = 3 (1 base + 2 bot)
+                bars_006340.append({
+                    "open": 11700, "high": 11820, "low": 11690, "close": 11790,
+                    "sma1": 11790.0, "sma5": 11680.0, "sma20": 11690.0, "sma40": 11720.0, "sma60": 11695.0, "sma120": 11640.0,
+                    "tema5": 11820, "tema20": 11760, "tema60": 11690, "tema120": 11650,
+                    "theme_gate_high": 11600, "theme_seryek": 11900, "theme_gijun": 11820, "is_gijun_peak": True, "rsi14": 62.0,
+                    "is_sma120_lt_40_60": True, "is_sma1_120_bull": True, "is_sma1_120_gc": False,
+                    "bars_since_sma1_120_gc": 1.0, "is_sma5_120_bull": True,
+                    "is_sma40_120_bull": True, "is_sma40_120_dc": False, "is_sma40_120_dead": False,
+                })
+                api.df_120t = _make_1m_bars_from_closes([11790.0] * 30)
+                bot._m1_cache.clear()
+                bot._last_account_refresh_time = 0.0
+                bot.run_cycle()
+                self.assertEqual(len(api.buy_orders), 2)
+                self.assertEqual(api.buy_orders[1]["qty"], 1)
+                self.assertEqual(api.holdings["006340"]["qty"], 3)
+
+                # Cycle 3: Confirmed SMA 40-120 DC exits ONLY the 2 bot shares, leaving the 1 base share intact!
+                bars_006340.append({
+                    "open": 11790, "high": 11790, "low": 11600, "close": 11630,
+                    "sma1": 11630.0, "sma5": 11660.0, "sma20": 11665.0, "sma40": 11650.0, "sma60": 11680.0, "sma120": 11670.0,
+                    "tema5": 11640, "tema20": 11670, "tema60": 11660, "tema120": 11710,
+                    "theme_gate_high": 11600, "theme_seryek": 11900, "theme_gijun": 11820, "rsi14": 44.0,
+                    "is_sma120_lt_40_60": False, "is_sma1_120_bull": False, "is_sma1_120_gc": False,
+                    "bars_since_sma1_120_gc": np.nan, "is_sma5_120_bull": False,
+                    "is_sma40_120_bull": False, "is_sma40_120_dc": True, "is_sma40_120_dead": True,
+                })
+                bars_006340.append({
+                    "open": 11630, "high": 11650, "low": 11580, "close": 11600,
+                    "sma1": 11600.0, "sma5": 11630.0, "sma20": 11640.0, "sma40": 11640.0, "sma60": 11670.0, "sma120": 11675.0,
+                    "tema5": 11620, "tema20": 11650, "tema60": 11640, "tema120": 11710,
+                    "theme_gate_high": 11600, "theme_seryek": 11900, "theme_gijun": 11820, "rsi14": 42.0,
+                    "is_sma120_lt_40_60": False, "is_sma1_120_bull": False, "is_sma1_120_gc": False,
+                    "bars_since_sma1_120_gc": np.nan, "is_sma5_120_bull": False,
+                    "is_sma40_120_bull": False, "is_sma40_120_dc": False, "is_sma40_120_dead": True,
+                })
+                api.df_120t = _make_1m_bars_from_closes([11600.0] * 30)
+                bot._m1_cache.clear()
+                bot._last_account_refresh_time = 0.0
+                bot.run_cycle()
+                self.assertEqual(len(api.sell_orders), 1)
+                self.assertEqual(api.sell_orders[0]["qty"], 2, "Must sell ONLY the 2 bot shares and preserve 1 base share")
+                self.assertEqual(api.holdings["006340"]["qty"], 1, "Pre-existing 1-share scouting marker must remain untouched")
+        finally:
+            if os.path.exists(wl_path):
+                os.unlink(wl_path)
+
+    def test_17_hybrid_tema60_lower_gs_partial_tp_and_pre_inflection_2pct_buffer(self):
+        row_60m, df_daily = _dummy_60m_and_daily()
+
+        def _row(
+            c, s5, s40, s60, s120, t60, gj, sr, rsi=56.0,
+            gc1_120=False, dc40_120=False, gj_peak=False, sr_cross=False,
+        ):
+            return {
+                "open": c, "high": c * 1.002, "low": c * 0.998, "close": c,
+                "sma1": float(c), "sma5": s5, "sma20": (s5 + s40) / 2.0, "sma40": s40, "sma60": s60, "sma120": s120,
+                "tema5": c, "tema20": c, "tema60": t60, "tema120": s120,
+                "theme_gate_high": 9980.0, "theme_gijun": gj, "theme_seryek": sr,
+                "is_gijun_peak": gj_peak, "seryek_cross_up": sr_cross,
+                "rsi14": rsi,
+                "is_sma120_lt_40_60": (s120 > 0 and s120 < s60 and s120 < s40),
+                "is_sma1_120_bull": (c > s120),
+                "is_sma1_120_gc": gc1_120,
+                "bars_since_sma1_120_gc": 0.0 if gc1_120 else (1.0 if c > s120 else np.nan),
+                "is_sma5_120_bull": (s5 > s120),
+                "is_sma40_120_bull": (s40 > s120),
+                "is_sma40_120_dc": dc40_120,
+                "is_sma40_120_dead": (dc40_120 or s40 < s120),
+                "atr14_pct": 0.40,
+            }
+
+        # 0) Bottom-confirmation filter: block when TEMA60 <= max(theme_gate, theme_gate_high), trigger BUY_1 once TEMA60 breaks above both
+        strat_btm = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
+        b_btm = [_row(9960, 9970, 10070, 10050, 10000, 9990, 10300.0, 10400.0) for _ in range(19)]
+        for idx in range(len(b_btm)):
+            b_btm[idx]["theme_gate_high"] = 10025.0
+        # Bar 19: 1 > 120 crosses, but TEMA60(10,005) still <= gate_high(10,025) -> MUST BLOCK falling knife
+        b_wait_t60 = dict(_row(10040, 9985, 10075, 10055, 10000, 10005, 10300.0, 10400.0, gc1_120=True))
+        b_wait_t60["theme_gate_high"] = 10025.0
+        b_btm.append(b_wait_t60)
+        with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
+            self.assertIsNone(
+                strat_btm.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10040.0, df_1m=_patched_indicators_df(b_btm)),
+                "BUY_1 must wait while TEMA60 is still below 급등관문·고가돌파선",
+            )
+            # Later (even 4 bars past 1>120 GC): TEMA60 turns up cleanly across gate_high(10,025) -> fires BUY_1!
+            b_btm_ok = dict(_row(10070, 10000, 10080, 10060, 10005, 10045, 10300.0, 10400.0, gc1_120=False))
+            b_btm_ok["bars_since_sma1_120_gc"] = 4.0
+            b_btm_ok["theme_gate_high"] = 10025.0
+            b_btm.append(b_btm_ok)
+            o_btm = strat_btm.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10070.0, df_1m=_patched_indicators_df(b_btm))
+            self.assertIsNotNone(o_btm, "Delayed TEMA60 > gate/gate_high cross should trigger BUY_1")
+            self.assertEqual(o_btm.action, "BUY_1")
+            self.assertIn("관문·고가", o_btm.reason)
+
+        # 1) Pre-inflection -2% buffer: even if SMA40 < SMA120 at -1.39%, holds until <= -2.00%
+        strat_pre = ThemeGate60mStrategy(initial_capital=10_000_000, fixed_qty=2)
+        b_pre = [_row(9960, 9970, 10070, 10050, 10000, 9990, 10300.0, 10400.0) for _ in range(19)]
+        b_pre.append(_row(10040, 9985, 10075, 10055, 10000, 10010, 10300.0, 10400.0, gc1_120=True))
+        with patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()):
+            self.assertEqual(
+                strat_pre.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=10040.0, df_1m=_patched_indicators_df(b_pre)).action,
+                "BUY_1",
+            )
+            self.assertFalse(strat_pre.position.gs_inflection_seen)
+            # -1.39% pullback with early SMA40 < SMA120 before any 기준·세력선 inflection -> HOLDS inside -2% buffer
+            b_pre.append(_row(9900, 9940, 9990, 10030, 10010, 9920, 10300.0, 10400.0, dc40_120=True))
+            self.assertIsNone(strat_pre.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9900.0, df_1m=_patched_indicators_df(b_pre)))
+            b_pre.append(_row(9890, 9930, 9985, 10025, 10010, 9910, 10300.0, 10400.0))
+            self.assertIsNone(
+                strat_pre.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9890.0, df_1m=_patched_indicators_df(b_pre)),
+                "Before 기준선/세력선 inflection, losses inside -2% buffer must hold even if SMA40 < SMA120",
+            )
+            # Breaching -2.00% (-2.19% @ 9820) triggers STOP_LOSS cleanly
+            b_pre.append(_row(9820, 9900, 9975, 10020, 10010, 9850, 10300.0, 10400.0))
+            o_buf = strat_pre.evaluate_bar(row_60m, False, True, df_daily=df_daily, current_price=9820.0, df_1m=_patched_indicators_df(b_pre))
+            self.assertIsNotNone(o_buf)
+            self.assertEqual(o_buf.action, "STOP_LOSS")
+            self.assertIn("여유구간", o_buf.reason)
+
+        # 2) Post-inflection hybrid exit end-to-end via bot.run_cycle():
+        #    BUY_1 (1주) -> BUY_2 (1주) -> TEMA60 < min(기준선, 세력선) => 50% PARTIAL_TAKE_PROFIT (1주)
+        #    -> remaining 1주 rides until SMA 40-120 DC => final TAKE_PROFIT (1주)
+        api = _MockKiwoomApi()
+        api.df_60m = pd.DataFrame(
+            [{"open": 9900, "high": 10100, "low": 9850, "close": 10050, "volume": 200000, "datetime": "20261202100000"} for _ in range(30)]
+        )
+        api.df_daily = df_daily
+        api.df_120t = _make_1m_bars_from_closes([10040.0] * 30)
+        with patch("execution.trading_bot_holdings_only.RealAPIAdapter", return_value=api):
+            bot = SafeHoldingsThemeGateBot(
+                is_real=True, dry_run=False, condition_name="Traiding,traiding", enable_ws=False, min_overlap=2, fixed_qty=2, min_cond_stay_sec=0.0, auto_top5_upgrade=False
+            )
+        bot.stock_name_cache["005930"] = "삼성전자"
+        bot._on_condition_insert("005930", "Traiding")
+        bot._on_condition_insert("005930", "traiding")
+
+        bars = [_row(9960, 9970, 10070, 10050, 10000, 9990, 10300.0, 10400.0) for _ in range(19)]
+        bars.append(_row(10040, 9985, 10075, 10055, 10000, 10010, 10300.0, 10400.0, gc1_120=True))
+
+        mock_60m_calc = pd.DataFrame([row_60m] * 30)
+        mock_daily_calc = df_daily.copy()
+        mock_daily_calc["daily_dead_cross"] = False
+        mock_daily_calc["daily_trend_bull"] = True
+
+        with (
+            patch("execution.trading_bot_holdings_only.get_market_session", return_value=(True, "KRX정규장", "KRX")),
+            patch("execution.trading_bot_holdings_only.calculate_all_60m_indicators", return_value=mock_60m_calc),
+            patch("execution.trading_bot_holdings_only.calculate_daily_tema_deadcross", return_value=mock_daily_calc),
+            patch("execution.trading_bot_holdings_only.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+            patch("execution.strategy.calculate_1m_tema_indicators", side_effect=lambda d, current_price=0: d.copy()),
+            patch.object(bot, "evaluate_liquidity_activity", return_value=(True, "OK")),
+        ):
+            def _sync(b):
+                api.df_1m = _patched_indicators_df(b)
+                api.df_120t = _make_1m_bars_from_closes([float(b[-1]["close"])] * 30)
+                bot._m1_cache.clear()
+                bot._last_account_refresh_time = 0.0
+
+            # BUY_1 (1주 @ 10,040)
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.buy_orders), 1)
+
+            # BUY_2 (1주 @ 10,080 -> avg 10,060, 2주)
+            bars.append(_row(10080, 10030, 10080, 10060, 10005, 10050, 10300.0, 10400.0))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.buy_orders), 2)
+            self.assertEqual(api.holdings["005930"]["qty"], 2)
+
+            # Rally + inflection: 기준선=10,200 (gj_peak=True), 세력선=10,240 (sr_cross=True), TEMA60=10,260 >= lower_gs(10,200) -> holds & arms
+            bars.append(_row(10300, 10180, 10100, 10080, 10010, 10260, 10200.0, 10240.0, rsi=66.0, gj_peak=True, sr_cross=True))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.sell_orders), 0)
+            self.assertTrue(bot.strategies["005930"].position.gs_inflection_seen)
+            self.assertTrue(bot.strategies["005930"].position.t60_above_gs_armed)
+
+            # TEMA60 dips under higher 세력선(10,240) to 10,210, still > lower 기준선(10,200) -> MUST STILL HOLD 2 shares
+            bars.append(_row(10230, 10210, 10120, 10090, 10020, 10210, 10200.0, 10240.0, rsi=60.0))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.sell_orders), 0)
+
+            # Confirmed TEMA60 < min(10,200, 10,240) = 10,200 while profitable (+0.99%) and SMA40(10,120) > SMA120(10,025) -> 50% PARTIAL_TAKE_PROFIT (1주)!
+            bars.append(_row(10180, 10190, 10125, 10095, 10022, 10180, 10200.0, 10240.0, rsi=55.0))
+            bars.append(_row(10160, 10170, 10120, 10095, 10025, 10165, 10200.0, 10240.0, rsi=52.0))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.sell_orders), 1)
+            self.assertEqual(api.sell_orders[0]["qty"], 1, "Must sell 50% (1 of 2 shares) on TEMA60 < min(기준선, 세력선)")
+            self.assertEqual(api.holdings["005930"]["qty"], 1)
+            st_rem = bot.strategies["005930"].position
+            self.assertEqual(st_rem.state, StrategyState.REENTRY_HOLDING)
+            self.assertTrue(st_rem.partial_tp_done)
+            self.assertEqual(st_rem.total_qty, 1)
+
+            # Residual 1주 holds while TEMA60 < 10,200 and SMA40 > SMA120
+            bars.append(_row(10150, 10140, 10110, 10090, 10028, 10120, 10200.0, 10240.0, rsi=50.0))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.sell_orders), 1)
+
+            # Final SMA 40-120 Dead Cross -> liquidates remaining 1주!
+            bars.append(_row(10120, 10110, 10015, 10040, 10030, 10080, 10200.0, 10240.0, rsi=46.0, dc40_120=True))
+            bars.append(_row(10100, 10090, 10005, 10035, 10030, 10060, 10200.0, 10240.0, rsi=44.0))
+            _sync(bars)
+            bot.run_cycle()
+            self.assertEqual(len(api.sell_orders), 2)
+            self.assertEqual(api.sell_orders[1]["qty"], 1)
+            self.assertNotIn("005930", api.holdings)
+            self.assertEqual(bot.strategies["005930"].position.state, StrategyState.PROFIT_TAKEN)
 
 
 if __name__ == "__main__":
