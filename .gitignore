@@ -26,7 +26,12 @@ backtest_trades.json
 backtest_summary.json
 MovingAveragelineTraid/execution/trade_states.json
 execution/swing_60m_state.json
+execution/daily_5lines_state.json
+execution/daily_5lines_plan.json
+execution/scalp_120t_state.json
+execution/scalp_120t_trades.jsonl
 logs/
+scratch/
 
 # IDEs & Temporary directories
 .vscode/

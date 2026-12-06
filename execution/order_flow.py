@@ -761,6 +761,7 @@ class ExecutionStrengthEngine:
         enforce_min_turnover: bool = True,
         prior_5d_1m_amt: Optional[float] = None,
         opening_3m_mode: bool = False,
+        mutate_state: bool = True,
     ) -> Dict[str, Any]:
         """
         Evaluate whether fundamental buying pressure & box breakout energy justify entry.
@@ -791,8 +792,12 @@ class ExecutionStrengthEngine:
 
         with self._lock:
             st = self._states.get(cc)
-            if st is not None and st.session_key and st.session_key != sess_key:
-                st.reset_for_session(sess_key, sess_open_ts)
+            session_mismatch = bool(st is not None and st.session_key and st.session_key != sess_key)
+            if session_mismatch:
+                if mutate_state:
+                    st.reset_for_session(sess_key, sess_open_ts)
+                else:
+                    st = None
 
             v_ref, _ = self._get_effective_v_ref(st, base_v_ref, prior_5d_1m_amt, ts, is_nxt)
             s = 0.2 if is_nxt else min(1.0, rho_t)
@@ -808,8 +813,26 @@ class ExecutionStrengthEngine:
 
             live_coverage = 0.0
             tick_count = 0
+            b60_val = 0.0
+            s60_val = 0.0
+            b180_val = 0.0
+            s180_val = 0.0
             if st is not None and st.tick_count > 0:
-                self._decay_to(st, ts)
+                if mutate_state:
+                    self._decay_to(st, ts)
+                    b60_val, s60_val = st.b_60, st.s_60
+                    b180_val, s180_val = st.b_180, st.s_180
+                else:
+                    b60_val, s60_val = st.b_60, st.s_60
+                    b180_val, s180_val = st.b_180, st.s_180
+                    if st.last_decay_ts > 0 and ts > st.last_decay_ts:
+                        dt_ro = ts - st.last_decay_ts
+                        d60_ro = math.exp(-LN2_60 * dt_ro)
+                        d180_ro = math.exp(-LN2_180 * dt_ro)
+                        b60_val *= d60_ro
+                        s60_val *= d60_ro
+                        b180_val *= d180_ro
+                        s180_val *= d180_ro
                 live_coverage = max(0.0, ts - st.first_tick_ts)
                 tick_count = st.tick_count
 
@@ -822,13 +845,17 @@ class ExecutionStrengthEngine:
             c0_180 = c0_scale * c0
 
             if rvp_valid and st is not None:
-                rvp_60s = ((st.b_60 + c0) / max(st.s_60 + c0, 1e-9)) * 100.0
-                rvp_180s = ((st.b_180 + c0_180) / max(st.s_180 + c0_180, 1e-9)) * 100.0
+                rvp_60s = ((b60_val + c0) / max(s60_val + c0, 1e-9)) * 100.0
+                rvp_180s = ((b180_val + c0_180) / max(s180_val + c0_180, 1e-9)) * 100.0
                 sec_cutoff = int(ts) - 180
-                while st.buckets and st.buckets[0][0] < sec_cutoff:
-                    st.buckets.popleft()
-                buy_3m = sum(b[1] for b in st.buckets)
-                sell_3m = sum(b[2] for b in st.buckets)
+                if mutate_state:
+                    while st.buckets and st.buckets[0][0] < sec_cutoff:
+                        st.buckets.popleft()
+                    buy_3m = sum(b[1] for b in st.buckets)
+                    sell_3m = sum(b[2] for b in st.buckets)
+                else:
+                    buy_3m = sum(b[1] for b in st.buckets if b[0] >= sec_cutoff)
+                    sell_3m = sum(b[2] for b in st.buckets if b[0] >= sec_cutoff)
                 v_3m = buy_3m + sell_3m
                 net_buy_3m = buy_3m - sell_3m
                 source = "LIVE_WS"

@@ -1,3 +1,4 @@
+import html
 import os
 import time
 import requests
@@ -19,18 +20,19 @@ class RealtimeNewsAgent:
     - 긴급 악재(CB발행, 횡령, 유상증자 등) 포착 시 선제적 매수 즉각 차단(Emergency Block)
     """
 
-    def __init__(self, api_key: str = None, cache_ttl_sec: int = 600):
+    def __init__(self, api_key: str = None, cache_ttl_sec: int = 600, init_ai: bool = True):
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         }
         self.api_url = "https://m.stock.naver.com/api/news/stock"
         self.cache_ttl_sec = cache_ttl_sec
         self.news_cache = {}  # { code: { 'score': int, 'bonus': float, 'catalyst': str, 'headline': str, 'block': bool, 'time': float } }
+        self.headline_cache = {}
 
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         self.ai_client = None
 
-        if self.api_key:
+        if init_ai and self.api_key:
             try:
                 from google import genai
                 self.ai_client = genai.Client(api_key=self.api_key)
@@ -56,6 +58,45 @@ class RealtimeNewsAgent:
         self.catalysts_negative = [
             "약세", "하락", "차익실현", "우려", "부진", "실적 악화", "매도", "축소"
         ]
+
+    def fetch_recent_headlines(self, code: str, limit: int = 5) -> list:
+        """네이버 모바일 증권 API에서 최신 뉴스 헤드라인 목록을 TTL 캐시와 함께 조회합니다."""
+        clean = str(code or "").replace("_AL", "").replace("_NX", "").strip()
+        if clean.startswith("A") and len(clean) == 7:
+            clean = clean[1:]
+        if not clean:
+            return []
+
+        now = time.time()
+        lim = max(1, int(limit))
+        cached = self.headline_cache.get(clean)
+        if cached and (now - cached['time'] < self.cache_ttl_sec):
+            return list(cached['headlines'][:lim])
+
+        try:
+            url = f"{self.api_url}/{clean}?pageSize={lim}"
+            res = requests.get(url, headers=self.headers, timeout=4)
+            if res.status_code != 200:
+                return []
+
+            data = res.json()
+            items = []
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+                items = data[0].get('items', []) or []
+            elif isinstance(data, dict):
+                items = data.get('items', []) or []
+
+            headlines = []
+            for it in items[:lim]:
+                title = html.unescape(str(it.get('title', '') or '')).strip()
+                if title:
+                    headlines.append(title)
+
+            self.headline_cache[clean] = {'time': now, 'headlines': headlines}
+            return list(headlines)
+        except Exception as e:
+            logger.debug(f"최신 뉴스 헤드라인 조회 예외 ({clean}): {e}")
+            return []
 
     def fetch_news_score(self, code: str, stock_name: str = "") -> dict:
         """

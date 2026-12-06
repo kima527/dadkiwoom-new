@@ -522,6 +522,26 @@ class RealAPIAdapter:
             logger.error(f"종목명 조회 에러 ({stock_code}): {e}")
             return f"Stock_{stock_code}"
 
+    def get_investor_net_buy(self, stock_code: str, date: Optional[str] = None) -> Dict[str, int]:
+        """
+        종목별 투자자(외국인·기관·개인·프로그램) 당일 순매수(ka10059, 백만원 단위 int) 조회.
+        예외/빈 응답 시 4개 필드 모두 0을 반환합니다.
+        """
+        empty = {
+            "foreign_net_buy_krw_m": 0,
+            "inst_net_buy_krw_m": 0,
+            "retail_net_buy_krw_m": 0,
+            "program_net_buy_krw_m": 0,
+        }
+        try:
+            if hasattr(self.real_client, "get_investor_net_buy"):
+                res = self.real_client.get_investor_net_buy(stock_code, date=date)
+                if isinstance(res, dict):
+                    return {k: int(res.get(k, 0) or 0) for k in empty}
+        except Exception as e:
+            logger.debug(f"투자자별 순매수 조회 에러 ({stock_code}): {e}")
+        return empty
+
     def get_market_cap(self, stock_code: str) -> float:
         """
         종목의 시가총액(원 단위)을 조회합니다. (캐시 활용)

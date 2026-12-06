@@ -1459,6 +1459,87 @@ class KiwoomRealClient:
             logger.debug(f"ka10003 체결 내역 조회 예외 ({stock_code}): {e}")
             return []
 
+    @staticmethod
+    def _parse_signed_int(raw_val) -> int:
+        """키움 TR 부호 포함 숫자 문자열(예: '+60195', '-61779', '--28837')을 부호 유지 int로 파싱합니다."""
+        s = str(raw_val or "").replace(",", "").strip()
+        if not s:
+            return 0
+        neg = s.startswith("-")
+        s_num = s.lstrip("+-").strip()
+        if not s_num:
+            return 0
+        try:
+            val = int(round(float(s_num)))
+            return -val if neg else val
+        except (ValueError, TypeError):
+            return 0
+
+    def get_investor_net_buy(self, stock_code: str, date: str = None) -> dict:
+        """
+        종목별 투자자·기관 매매동향(ka10059, 금액=백만원 단위) 당일 순매수 조회.
+        응답 오류·타임아웃·장전 빈 응답 시 예외 없이 4개 필드 모두 0을 반환합니다.
+        """
+        empty = {
+            "foreign_net_buy_krw_m": 0,
+            "inst_net_buy_krw_m": 0,
+            "retail_net_buy_krw_m": 0,
+            "program_net_buy_krw_m": 0,
+        }
+        try:
+            clean_code = self._sanitize_code(stock_code)
+            if not clean_code:
+                return dict(empty)
+            query_dt = str(date or datetime.now().strftime("%Y%m%d")).replace("-", "").replace("/", "").strip()[:8]
+            res = self.stock_info_api.stock_data_by_investor_institution_request_ka10059(
+                date=query_dt,
+                stock_code=clean_code,
+                amount_quantity_type="1",
+                trade_type="0",
+                unit_type="1",
+            )
+            if not isinstance(res, dict):
+                return dict(empty)
+            if "return_code" in res and res.get("return_code") not in (0, "0", None):
+                return dict(empty)
+            rows = res.get("stk_invsr_orgn")
+            if not isinstance(rows, list) or not rows:
+                return dict(empty)
+
+            target_row = None
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                row_dt = str(row.get("dt", "") or "").replace("-", "").replace("/", "").strip()[:8]
+                if row_dt and row_dt == query_dt:
+                    target_row = row
+                    break
+            if target_row is None:
+                valid_rows = [r for r in rows if isinstance(r, dict)]
+                if not valid_rows:
+                    return dict(empty)
+                valid_rows.sort(
+                    key=lambda r: str(r.get("dt", "") or "").replace("-", "").replace("/", "").strip()[:8],
+                    reverse=True,
+                )
+                target_row = valid_rows[0]
+
+            prog_raw = None
+            for k in ("prgrm_trde", "prgrm", "program", "prgrm_net_buy", "prg_trde"):
+                if k in target_row and target_row.get(k) not in (None, ""):
+                    prog_raw = target_row.get(k)
+                    break
+
+            return {
+                "foreign_net_buy_krw_m": self._parse_signed_int(target_row.get("frgnr_invsr")),
+                "inst_net_buy_krw_m": self._parse_signed_int(target_row.get("orgn")),
+                "retail_net_buy_krw_m": self._parse_signed_int(target_row.get("ind_invsr")),
+                "program_net_buy_krw_m": self._parse_signed_int(prog_raw),
+            }
+        except Exception as e:
+            logger.debug(f"ka10059 투자자별 순매수 조회 예외 ({stock_code}): {e}")
+            return dict(empty)
+
 KiwoomClient = KiwoomRealClient
 
 if __name__ == "__main__":

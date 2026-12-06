@@ -52,6 +52,33 @@ from execution.indicators import (
 )
 from execution.order_flow import ExecutionStrengthEngine, get_session_info
 
+try:
+    from execution.multi_agent_trader import (
+        HOLY_GRAIL_WATCHLIST_PATH,
+        MultiAgentShadowSidecar,
+        StockMarketSnapshot,
+        build_stock_market_snapshot,
+    )
+    HAS_MULTI_AGENT_SHADOW = True
+except Exception as _ma_err:
+    HOLY_GRAIL_WATCHLIST_PATH = os.path.join(CURRENT_DIR, "holy_grail_watchlist.json")
+    MultiAgentShadowSidecar = None
+    StockMarketSnapshot = None
+    build_stock_market_snapshot = None
+    HAS_MULTI_AGENT_SHADOW = False
+    _MA_SHADOW_ERR = _ma_err
+
+try:
+    from news_agent import RealtimeNewsAgent
+    HAS_NEWS_AGENT = True
+except Exception:
+    try:
+        from MovingAveragelineTraid.execution.news_agent import RealtimeNewsAgent
+        HAS_NEWS_AGENT = True
+    except Exception:
+        RealtimeNewsAgent = None
+        HAS_NEWS_AGENT = False
+
 # real trading/config.py 를 sys.modules['config']에 바인딩 (어댑터 로드 이전 필수)
 _real_cfg_path = os.path.join(REAL_TRADING_PATH, "config.py")
 if os.path.exists(_real_cfg_path):
@@ -437,9 +464,10 @@ def evaluate_60m_signals(
     max_gc_bars_ago: int = 2,
     max_chase_pct: float = 2.5,
     max_seryek_bars_ago: int = 1,
+    gate_high_band_pct: float = 1.5,
 ) -> Dict[str, Any]:
     """
-    60분봉 TEMA 5-20 / 5-60 크로스 및 60분봉 급등관문선·기준선(theme_gijun)·세력선(theme_seryek) 산출
+    60분봉 TEMA 5-20 / 5-60 크로스 및 60분봉 급등관문선·급등관문고가선·기준선(theme_gijun)·세력선(theme_seryek) 산출
     """
     empty = {
         "valid": False,
@@ -454,6 +482,9 @@ def evaluate_60m_signals(
         "gap_pct": 0.0,
         "gap_5_60_pct": 0.0,
         "gate_60m": 0.0,
+        "gate_high_60m": 0.0,
+        "dist_gate_high_60m_pct": 0.0,
+        "is_near_gate_high_60m": False,
         "gijun_60m": 0.0,
         "seryek_60m": 0.0,
         "dist_seryek_60m_pct": 0.0,
@@ -500,6 +531,16 @@ def evaluate_60m_signals(
     gate_val = 0.0
     if "theme_gate" in df_ind.columns and pd.notna(df_ind["theme_gate"].iloc[-1]):
         gate_val = float(df_ind["theme_gate"].iloc[-1])
+
+    gate_high_val = 0.0
+    if "theme_gate_high" in df_ind.columns and pd.notna(df_ind["theme_gate_high"].iloc[-1]):
+        gate_high_val = float(df_ind["theme_gate_high"].iloc[-1])
+    dist_gate_high_60m_pct = ((price_cur - gate_high_val) / gate_high_val * 100.0) if gate_high_val > 0 else 0.0
+    is_near_gate_high_60m = bool(
+        gate_high_band_pct > 0
+        and gate_high_val > 0
+        and abs(dist_gate_high_60m_pct) <= float(gate_high_band_pct)
+    )
 
     gijun_val = 0.0
     if "theme_gijun" in df_ind.columns and pd.notna(df_ind["theme_gijun"].iloc[-1]):
@@ -615,6 +656,9 @@ def evaluate_60m_signals(
         "gap_pct": gap_pct,
         "gap_5_60_pct": gap_5_60_pct,
         "gate_60m": gate_val,
+        "gate_high_60m": gate_high_val,
+        "dist_gate_high_60m_pct": dist_gate_high_60m_pct,
+        "is_near_gate_high_60m": is_near_gate_high_60m,
         "gijun_60m": gijun_val,
         "seryek_60m": seryek_val,
         "dist_seryek_60m_pct": dist_seryek_60m_pct,
@@ -644,18 +688,24 @@ def evaluate_60m_exit(
     take_profit_pct: float = 0.0,
     entry_price: float = 0.0,
     ref_gijun_60m: Optional[float] = None,
-    min_profit_pct: float = 0.5,
+    min_profit_pct: float = 1.5,
     was_in_profit: Optional[bool] = None,
     was_t5_above_t60: Optional[bool] = None,
     state_out: Optional[Dict[str, Any]] = None,
+    bep_armed: Optional[bool] = None,
+    bep_trigger_pct: float = 1.2,
+    bep_floor_pct: float = 0.4,
+    hard_stop_pct: float = 4.0,
 ) -> Tuple[bool, str, bool]:
     """
     60분봉 보유 청산 판정:
       1) 선택 목표 수익률(`take_profit_pct > 0`) 도달 시 전량 시장가 익절
-      2) 수익 발생 전(`effective_profitable == False`, 누적 수익 >= min_profit_pct 미도달):
+      2) 본전 보호선: 고점 `+1.2%` 도달 시 `bep_armed=True` 활성화, 이후 `+0.4%` 이하로 회귀 시 즉시 익절
+      3) 비상 하드 손절 캡: 수익(`+1.5%`) 도달 전(`effective_profitable == False`) 진입가 대비 `-4.0%` 이하 급락 시 즉시 손절
+      4) 수익 발생 전(`effective_profitable == False`, 누적 수익 >= min_profit_pct 미도달):
          - TEMA 5-20 DC는 유예하고 **TEMA 5-60 데드크로스**를 손절라인으로 적용
          - (단, 진입 시부터 TEMA5 < TEMA60 이고 아직 60선 상향 돌파 이력이 없는 미돌파 구간은 5-20 DC 폴백)
-      3) 수익 발생 후(`effective_profitable == True`, 또는 매수가 미상 레거시):
+      5) 수익 발생 후(`effective_profitable == True`, 또는 매수가 미상 레거시):
          - 60분봉 TEMA 5-20 데드크로스 시 즉시 전량 시장가 추세 청산
          - 5-20 DC 미발생 & 현재 수익중(`>= min_profit_pct`) 상태에서 60분봉 기준선 상향 변곡 발생 시 전량 익절
     """
@@ -667,6 +717,8 @@ def evaluate_60m_exit(
     if has_entry and live_price > 0:
         pnl_pct = (live_price - entry_price) / entry_price * 100.0
 
+    cur_bep_hit = bool(has_entry and live_price > 0 and bep_trigger_pct > 0 and pnl_pct >= float(bep_trigger_pct))
+    updated_bep_armed = bool(bep_armed) or cur_bep_hit
     cur_profitable = bool(has_entry and live_price > 0 and pnl_pct >= float(min_profit_pct))
     effective_profitable = bool(was_in_profit or cur_profitable) if has_entry else True
 
@@ -689,6 +741,7 @@ def evaluate_60m_exit(
 
     if state_out is not None:
         state_out["was_in_profit"] = bool(was_in_profit or cur_profitable)
+        state_out["bep_armed"] = updated_bep_armed
         state_out["was_t5_above_t60"] = updated_t5_above_t60
         state_out["stop_mode"] = stop_mode
 
@@ -696,7 +749,22 @@ def evaluate_60m_exit(
         if pnl_pct >= float(take_profit_pct):
             return True, f"목표 수익률(+{take_profit_pct:.1f}%) 도달 익절({pnl_pct:+.2f}%)", updated_above
 
+    if updated_bep_armed and has_entry and live_price > 0 and bep_trigger_pct > 0:
+        if pnl_pct <= float(bep_floor_pct):
+            return (
+                True,
+                f"본전보호선(+{float(bep_floor_pct):.1f}%) 방어 청산(고점+{float(bep_trigger_pct):.1f}% 도달 후 {pnl_pct:+.2f}%)",
+                updated_above,
+            )
+
     if not effective_profitable:
+        if hard_stop_pct and hard_stop_pct > 0 and has_entry and live_price > 0:
+            if pnl_pct <= -abs(float(hard_stop_pct)):
+                return (
+                    True,
+                    f"비상 하드손절(-{abs(float(hard_stop_pct)):.1f}% 캡 도달 · {pnl_pct:+.2f}%)",
+                    updated_above,
+                )
         if has_5_60_data and updated_t5_above_t60:
             if sig_60m.get("dc_5_60_sell_signal"):
                 reason_560 = sig_60m.get("dc_5_60_reason") or "60분봉 TEMA 5-60 데드크로스"
@@ -877,22 +945,33 @@ def score_60m_entry_candidate(
 
 
 class Swing60mBot:
-    """계좌 보유 마커(1주) 종목 + HTS 조건검색식 `Swing60m` 전용 60분봉 TEMA 5-20 1종목 풀매수·전량매도 봇"""
+    """계좌 보유 마커(1주) 종목 + HTS 조건검색식 `Swing60m` 전용 60분봉 TEMA 5-20 멀티슬롯(기본 2슬롯×49%) 스윙 봇"""
 
     def __init__(
         self,
         dry_run: bool = False,
         enable_ws: bool = True,
-        max_budget_pct: float = 99.2,
+        max_budget_pct: float = 49.0,
+        max_slots: int = 2,
         allow_krx_aftermarket: bool = True,
         gijun_buffer_pct: float = 0.002,
         take_profit_pct: float = 0.0,
+        min_profit_pct: float = 1.5,
+        bep_trigger_pct: float = 1.2,
+        bep_floor_pct: float = 0.4,
+        hard_stop_pct: float = 4.0,
+        gate_high_band_pct: float = 1.5,
         condition_name: str = "Swing60m",
         strict_condition: bool = False,
         api: Optional[Any] = None,
         watchlist_path: Optional[str] = None,
         only_watchlist: bool = False,
         require_seryek_breakout: bool = True,
+        enable_shadow_ai: Optional[bool] = None,
+        shadow_watchlist_path: str = HOLY_GRAIL_WATCHLIST_PATH,
+        shadow_ttl_sec: float = 300.0,
+        shadow_live: bool = False,
+        shadow_client: Optional[Any] = None,
     ):
         if not HAS_REAL_API and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_REAL_API_ERR}")
@@ -900,9 +979,15 @@ class Swing60mBot:
         self.dry_run = dry_run
         self.enable_ws = enable_ws and HAS_WS_CLIENT and (api is None)
         self.max_budget_pct = max(10.0, min(99.8, float(max_budget_pct)))
+        self.max_slots = max(1, min(10, int(max_slots)))
         self.allow_krx_aftermarket = allow_krx_aftermarket
         self.gijun_buffer_pct = max(0.0, float(gijun_buffer_pct))
         self.take_profit_pct = max(0.0, float(take_profit_pct))
+        self.min_profit_pct = max(0.0, float(min_profit_pct))
+        self.bep_trigger_pct = max(0.0, float(bep_trigger_pct))
+        self.bep_floor_pct = float(bep_floor_pct)
+        self.hard_stop_pct = max(0.0, float(hard_stop_pct))
+        self.gate_high_band_pct = max(0.0, float(gate_high_band_pct))
         self.condition_name = (condition_name or "").strip()
         self.strict_condition = bool(strict_condition)
         self._explicit_watchlist_path = watchlist_path
@@ -918,14 +1003,18 @@ class Swing60mBot:
         )
         self.krx_map, self.nxt_map = load_watchlist_config(self._active_watchlist_path)
         self.strength_engine = ExecutionStrengthEngine()
+        self._api_lock = threading.RLock()
         self.live_ticks: Dict[str, Dict[str, float]] = {}
         self.live_orderbooks: Dict[str, Dict[str, float]] = {}
         self._v_ref_cache: Dict[str, float] = {}
         self._daily_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._m60_cache: Dict[str, Tuple[float, int, pd.DataFrame]] = {}
+        self._m1_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
+        self._investor_flow_cache: Dict[str, Tuple[float, Dict[str, int]]] = {}
         self._ka10003_seeded: set[str] = set()
         self._held_codes: set[str] = set()
         self._last_session_key: str = ""
+        self._shadow_now_dt: Optional[datetime] = None
         self._tick_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._flow_worker_thread: Optional[threading.Thread] = None
         self._cond_lock = threading.Lock()
@@ -938,8 +1027,27 @@ class Swing60mBot:
         if self.enable_ws:
             self._start_ws_daemon()
 
+        self.news_agent = RealtimeNewsAgent(init_ai=False) if HAS_NEWS_AGENT else None
+        self.shadow_sidecar: Optional[Any] = None
+        shadow_enabled = (
+            bool(enable_shadow_ai)
+            if enable_shadow_ai is not None
+            else bool(HAS_MULTI_AGENT_SHADOW and api is None)
+        )
+        if shadow_enabled and HAS_MULTI_AGENT_SHADOW and MultiAgentShadowSidecar is not None:
+            self.shadow_sidecar = MultiAgentShadowSidecar(
+                snapshot_fetcher=self._build_shadow_snapshot,
+                watchlist_path=shadow_watchlist_path,
+                live=shadow_live,
+                ttl_sec=shadow_ttl_sec,
+                client=shadow_client,
+                auto_fallback_local=True,
+            )
+            self.shadow_sidecar.start()
+
     def _default_state(self) -> Dict[str, Any]:
         return {
+            "positions": [],
             "active_code": None,
             "active_name": "",
             "marker_qty": 0,
@@ -949,6 +1057,7 @@ class Swing60mBot:
             "entry_venue": "",
             "was_above_60m_gijun": False,
             "was_in_profit": False,
+            "bep_armed": False,
             "was_t5_above_t60": None,
             "ref_gijun_60m": None,
             "pending_buy": None,
@@ -957,6 +1066,89 @@ class Swing60mBot:
             "sold_today_date": "",
             "sold_today": [],
         }
+
+    def _get_positions(self) -> List[Dict[str, Any]]:
+        """멀티슬롯 보유 리스트 조회 (레거시 active_code 단일 필드 자동 호환)"""
+        raw_list = self.state.get("positions")
+        valid_positions: List[Dict[str, Any]] = []
+        if isinstance(raw_list, list) and len(raw_list) > 0:
+            for item in raw_list:
+                if isinstance(item, dict) and item.get("code"):
+                    item["code"] = normalize_code(item["code"])
+                    valid_positions.append(item)
+            if valid_positions:
+                return valid_positions
+
+        legacy_code = normalize_code(self.state.get("active_code") or "")
+        if legacy_code:
+            legacy_pos = {
+                "code": legacy_code,
+                "name": self.state.get("active_name", legacy_code),
+                "marker_qty": self.state.get("marker_qty", 1),
+                "bot_qty": int(self.state.get("bot_qty", 0) or 0),
+                "entry_price": float(self.state.get("entry_price", 0.0) or 0.0),
+                "entry_time": self.state.get("entry_time", ""),
+                "entry_venue": self.state.get("entry_venue", "KRX"),
+                "was_above_60m_gijun": bool(self.state.get("was_above_60m_gijun", False)),
+                "was_in_profit": bool(self.state.get("was_in_profit", False)),
+                "bep_armed": bool(self.state.get("bep_armed", False)),
+                "was_t5_above_t60": self.state.get("was_t5_above_t60"),
+                "ref_gijun_60m": self.state.get("ref_gijun_60m"),
+            }
+            self.state["positions"] = [legacy_pos]
+            return [legacy_pos]
+        return []
+
+    def _sync_legacy_fields_from_positions(self) -> None:
+        """positions[0] 상태를 레거시 단일 슬롯 state 필드와 동기화"""
+        pos_list = self.state.get("positions")
+        if isinstance(pos_list, list) and len(pos_list) > 0:
+            p0 = pos_list[0]
+            self.state["active_code"] = p0.get("code")
+            self.state["active_name"] = p0.get("name", "")
+            self.state["marker_qty"] = p0.get("marker_qty", 0)
+            self.state["bot_qty"] = p0.get("bot_qty", 0)
+            self.state["entry_price"] = p0.get("entry_price", 0.0)
+            self.state["entry_time"] = p0.get("entry_time", "")
+            self.state["entry_venue"] = p0.get("entry_venue", "")
+            self.state["was_above_60m_gijun"] = bool(p0.get("was_above_60m_gijun", False))
+            self.state["was_in_profit"] = bool(p0.get("was_in_profit", False))
+            self.state["bep_armed"] = bool(p0.get("bep_armed", False))
+            self.state["was_t5_above_t60"] = p0.get("was_t5_above_t60")
+            self.state["ref_gijun_60m"] = p0.get("ref_gijun_60m")
+        else:
+            self.state["active_code"] = None
+            self.state["active_name"] = ""
+            self.state["marker_qty"] = 0
+            self.state["bot_qty"] = 0
+            self.state["entry_price"] = 0.0
+            self.state["entry_time"] = ""
+            self.state["entry_venue"] = ""
+            self.state["was_above_60m_gijun"] = False
+            self.state["was_in_profit"] = False
+            self.state["bep_armed"] = False
+            self.state["was_t5_above_t60"] = None
+            self.state["ref_gijun_60m"] = None
+
+    def _upsert_position(self, pos: Dict[str, Any], save: bool = True) -> None:
+        cc = normalize_code(pos.get("code", ""))
+        if not cc:
+            return
+        pos["code"] = cc
+        positions = [p for p in self._get_positions() if normalize_code(p.get("code", "")) != cc]
+        positions.append(pos)
+        self.state["positions"] = positions
+        self._sync_legacy_fields_from_positions()
+        if save:
+            self._save_state()
+
+    def _remove_position(self, code: str, save: bool = True) -> None:
+        cc = normalize_code(code)
+        positions = [p for p in self._get_positions() if normalize_code(p.get("code", "")) != cc]
+        self.state["positions"] = positions
+        self._sync_legacy_fields_from_positions()
+        if save:
+            self._save_state()
 
     def _load_state(self) -> Dict[str, Any]:
         st = self._default_state()
@@ -1238,9 +1430,17 @@ class Swing60mBot:
             pass
         return "KRX"
 
-    def _get_state_marker_qty(self) -> int:
+    def _get_state_marker_qty(self, code: Optional[str] = None) -> int:
         """저장된 마커 수량 안전 조회 (무마커 0주가 '0 or 1'로 1주로 왜곡되는 현상 방지)"""
-        raw = self.state.get("marker_qty")
+        raw = None
+        if code:
+            cc = normalize_code(code)
+            for p in self._get_positions():
+                if normalize_code(p.get("code", "")) == cc:
+                    raw = p.get("marker_qty")
+                    break
+        if raw is None:
+            raw = self.state.get("marker_qty")
         if raw is None or raw == "":
             return 1
         try:
@@ -1269,7 +1469,7 @@ class Swing60mBot:
         for code, name in self.krx_map.items():
             universe[code] = {"code": code, "name": name, "venue": "KRX", "held_qty": 0, "current_price": 0.0}
 
-        active_code = normalize_code(self.state.get("active_code") or "")
+        active_codes = {normalize_code(p.get("code", "")) for p in self._get_positions()}
         held_codes: set[str] = set()
         for raw_c, h in (holdings or {}).items():
             cc = normalize_code(raw_c)
@@ -1283,7 +1483,7 @@ class Swing60mBot:
                 universe[cc]["current_price"] = float(h.get("current_price", 0) or 0)
                 if h.get("name"):
                     universe[cc]["name"] = str(h["name"])
-            elif (not self.only_watchlist) or (cc == active_code):
+            elif (not self.only_watchlist) or (cc in active_codes):
                 universe[cc] = {
                     "code": cc,
                     "name": str(h.get("name") or cc),
@@ -1308,61 +1508,81 @@ class Swing60mBot:
         self.ws_client.sync_custom_stream_sync(items)
 
     def _seed_ka10003_if_needed(self, code: str, now_dt: Optional[datetime] = None, pref_ex: str = "") -> None:
-        if code in self._ka10003_seeded or not hasattr(self.api, "get_recent_ticks_ka10003"):
-            return
-        dt = now_dt or datetime.now()
-        now_t = dt.time()
-        # 동시호가 휴지기(08:50~09:00, 15:30~15:40) 중에는 시딩 보류
-        if dtime(8, 50, 0) <= now_t < dtime(9, 0, 0) or dtime(15, 30, 0) <= now_t < dtime(15, 40, 0):
-            return
-        try:
-            ticks = self.api.get_recent_ticks_ka10003(code, limit=120)
-            v_ref = self._v_ref_cache.get(code, 5_000_000.0)
-            is_ext_sess = (dtime(8, 0, 0) <= now_t < dtime(8, 50, 0)) or (dtime(15, 40, 0) <= now_t < dtime(20, 0, 0))
-            is_nxt_flag = (pref_ex == "NXT") if pref_ex else (self.get_venue(code) == "NXT" and is_ext_sess)
-            inserted = 0
-            if ticks:
-                inserted = self.strength_engine.seed_from_ka10003(
-                    code,
-                    ticks,
-                    v_ref_1m=v_ref,
-                    now_ts=dt.timestamp(),
-                    is_nxt=is_nxt_flag,
-                    prior_5d_1m_amt=v_ref,
-                )
-            _, sess_open_ts, _, _ = get_session_info(dt.timestamp(), is_nxt=is_nxt_flag)
-            if inserted > 0 or sess_open_ts <= 0.0 or (dt.timestamp() - sess_open_ts) > 240.0:
-                self._ka10003_seeded.add(code)
-        except Exception:
-            pass
+        with self._api_lock:
+            if code in self._ka10003_seeded or not hasattr(self.api, "get_recent_ticks_ka10003"):
+                return
+            dt = now_dt or datetime.now()
+            now_t = dt.time()
+            # 동시호가 휴지기(08:50~09:00, 15:30~15:40) 중에는 시딩 보류
+            if dtime(8, 50, 0) <= now_t < dtime(9, 0, 0) or dtime(15, 30, 0) <= now_t < dtime(15, 40, 0):
+                return
+            try:
+                ticks = self.api.get_recent_ticks_ka10003(code, limit=120)
+                v_ref = self._v_ref_cache.get(code, 5_000_000.0)
+                is_ext_sess = (dtime(8, 0, 0) <= now_t < dtime(8, 50, 0)) or (dtime(15, 40, 0) <= now_t < dtime(20, 0, 0))
+                is_nxt_flag = (pref_ex == "NXT") if pref_ex else (self.get_venue(code) == "NXT" and is_ext_sess)
+                inserted = 0
+                if ticks:
+                    inserted = self.strength_engine.seed_from_ka10003(
+                        code,
+                        ticks,
+                        v_ref_1m=v_ref,
+                        now_ts=dt.timestamp(),
+                        is_nxt=is_nxt_flag,
+                        prior_5d_1m_amt=v_ref,
+                    )
+                _, sess_open_ts, _, _ = get_session_info(dt.timestamp(), is_nxt=is_nxt_flag)
+                if inserted > 0 or sess_open_ts <= 0.0 or (dt.timestamp() - sess_open_ts) > 240.0:
+                    self._ka10003_seeded.add(code)
+            except Exception:
+                pass
 
     def _get_daily_df(self, code: str) -> pd.DataFrame:
-        now_ts = time.time()
-        cached = self._daily_cache.get(code)
-        if cached and (now_ts - cached[0]) < 120.0:
-            return cached[1]
-        df = None
-        rc = getattr(self.api, "real_client", None)
-        if rc and hasattr(rc, "get_daily_candles"):
-            raw_d = rc.get_daily_candles(code, last_n_days=600)
-            if raw_d:
-                df = pd.DataFrame(raw_d)
-        if df is None or df.empty:
-            df = self.api.get_daily_candles(code)
-        if df is not None and not df.empty:
-            self._daily_cache[code] = (now_ts, df)
-        return df if df is not None else pd.DataFrame()
+        with self._api_lock:
+            now_ts = time.time()
+            cached = self._daily_cache.get(code)
+            if cached and (now_ts - cached[0]) < 120.0:
+                return cached[1]
+            df = None
+            rc = getattr(self.api, "real_client", None)
+            if rc and hasattr(rc, "get_daily_candles"):
+                raw_d = rc.get_daily_candles(code, last_n_days=600)
+                if raw_d:
+                    df = pd.DataFrame(raw_d)
+            if df is None or df.empty:
+                df = self.api.get_daily_candles(code)
+            if df is not None and not df.empty:
+                self._daily_cache[code] = (now_ts, df)
+            return df if df is not None else pd.DataFrame()
 
     def _get_60m_df(self, code: str) -> pd.DataFrame:
-        now_dt = datetime.now()
-        now_ts = time.time()
-        cached = self._m60_cache.get(code)
-        if cached and cached[1] == now_dt.hour and (now_ts - cached[0]) < 20.0:
-            return cached[2]
-        df = self.api.get_60m_candles(code)
-        if df is not None and not df.empty:
-            self._m60_cache[code] = (now_ts, now_dt.hour, df)
-        return df if df is not None else pd.DataFrame()
+        with self._api_lock:
+            now_dt = datetime.now()
+            now_ts = time.time()
+            cached = self._m60_cache.get(code)
+            if cached and cached[1] == now_dt.hour and (now_ts - cached[0]) < 20.0:
+                return cached[2]
+            df = self.api.get_60m_candles(code)
+            if df is not None and not df.empty:
+                self._m60_cache[code] = (now_ts, now_dt.hour, df)
+            return df if df is not None else pd.DataFrame()
+
+    def _get_1m_df(self, code: str) -> pd.DataFrame:
+        """Shadow AI 체결강도 CLV 워밍업용 1분봉 캐시 조회 (API 보유 시 60초 TTL)."""
+        with self._api_lock:
+            now_ts = time.time()
+            cached = self._m1_cache.get(code)
+            if cached and (now_ts - cached[0]) < 60.0:
+                return cached[1]
+            if not hasattr(self.api, "get_1m_candles"):
+                return pd.DataFrame()
+            try:
+                df = self.api.get_1m_candles(code, last_n_days=2, limit=30)
+            except Exception:
+                df = pd.DataFrame()
+            if df is not None and not df.empty:
+                self._m1_cache[code] = (now_ts, df)
+            return df if df is not None else pd.DataFrame()
 
     def _get_live_quote(self, code: str, venue: str, exchange_hint: str, fallback_price: float = 0.0) -> Tuple[float, float, float]:
         """(cur_price, best_ask, best_bid) 조회"""
@@ -1375,24 +1595,154 @@ class Swing60mBot:
         if ws_px > 0 and ws_ask > 0 and ws_bid > 0:
             return ws_px, ws_ask, ws_bid
 
-        rc = getattr(self.api, "real_client", None)
-        if rc:
-            try:
-                from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
-                mc = MarketCondition(base_url=rc.base_url, token_manager=rc.token_manager)
-                q_code = (code + "_NX") if (venue == "NXT" and exchange_hint == "NXT") else code
-                q = mc.stock_quote_request_ka10004(stock_code=q_code)
-                if (not q or not q.get("sel_fpr_bid")) and q_code != code:
-                    q = mc.stock_quote_request_ka10004(stock_code=code)
-                if q and q.get("return_code", 0) == 0:
-                    ask = abs(float(str(q.get("sel_fpr_bid", "0")).replace("+", "").replace("-", "").strip() or 0))
-                    bid = abs(float(str(q.get("buy_fpr_bid", "0")).replace("+", "").replace("-", "").strip() or 0))
-                    px = ws_px or ask or bid or fallback_price
-                    return px, (ask or px), (bid or px)
-            except Exception:
-                pass
+        with self._api_lock:
+            rc = getattr(self.api, "real_client", None)
+            if rc:
+                try:
+                    from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
+                    mc = MarketCondition(base_url=rc.base_url, token_manager=rc.token_manager)
+                    q_code = (code + "_NX") if (venue == "NXT" and exchange_hint == "NXT") else code
+                    q = mc.stock_quote_request_ka10004(stock_code=q_code)
+                    if (not q or not q.get("sel_fpr_bid")) and q_code != code:
+                        q = mc.stock_quote_request_ka10004(stock_code=code)
+                    if q and q.get("return_code", 0) == 0:
+                        ask = abs(float(str(q.get("sel_fpr_bid", "0")).replace("+", "").replace("-", "").strip() or 0))
+                        bid = abs(float(str(q.get("buy_fpr_bid", "0")).replace("+", "").replace("-", "").strip() or 0))
+                        px = ws_px or ask or bid or fallback_price
+                        return px, (ask or px), (bid or px)
+                except Exception:
+                    pass
         px = ws_px or fallback_price
         return px, px, px
+
+    def _get_investor_net_buy(self, code: str, ttl_sec: Optional[float] = None) -> Dict[str, int]:
+        """사이드카 큐에 편입된 후보 종목에 한해 _api_lock 보호 + TTL 캐시로 ka10059 수급을 조회합니다."""
+        empty = {
+            "foreign_net_buy_krw_m": 0,
+            "inst_net_buy_krw_m": 0,
+            "retail_net_buy_krw_m": 0,
+            "program_net_buy_krw_m": 0,
+        }
+        cc = normalize_code(code)
+        if not cc:
+            return dict(empty)
+        eff_ttl = float(
+            ttl_sec
+            if ttl_sec is not None
+            else (getattr(self.shadow_sidecar, "ttl_sec", 300.0) if self.shadow_sidecar is not None else 300.0)
+        )
+        with self._api_lock:
+            now_ts = time.time()
+            cached = self._investor_flow_cache.get(cc)
+            if cached and (now_ts - cached[0]) < eff_ttl:
+                return dict(cached[1])
+            flow: Optional[Dict[str, Any]] = None
+            try:
+                if hasattr(self.api, "get_investor_net_buy"):
+                    flow = self.api.get_investor_net_buy(cc)
+                else:
+                    rc = getattr(self.api, "real_client", None)
+                    if rc is not None and hasattr(rc, "get_investor_net_buy"):
+                        flow = rc.get_investor_net_buy(cc)
+            except Exception:
+                flow = None
+            parsed = (
+                {k: int(flow.get(k, 0) or 0) for k in empty}
+                if isinstance(flow, dict)
+                else dict(empty)
+            )
+            self._investor_flow_cache[cc] = (now_ts, parsed)
+            return dict(parsed)
+
+    def _build_shadow_snapshot(self, code: str, candidate: Dict[str, Any]) -> Optional[Any]:
+        """백그라운드 AI Shadow 스레드용 StockMarketSnapshot 빌더 (swing_60m_state.json 미변경)."""
+        if build_stock_market_snapshot is None:
+            return None
+        now = self._shadow_now_dt or datetime.now()
+        cc = normalize_code(code)
+        name = str(candidate.get("name") or self.nxt_map.get(cc) or self.krx_map.get(cc) or cc).strip()
+
+        overrides = self.state.get("venue_overrides") or {}
+        if cc in self.nxt_map:
+            venue = "NXT"
+        elif cc in self.krx_map:
+            venue = "KRX"
+        else:
+            venue = str(overrides.get(cc, "KRX"))
+        _, _, pref_ex = get_venue_session_state(venue, now, self.allow_krx_aftermarket)
+
+        df_daily = self._get_daily_df(cc)
+        df_60m = self._get_60m_df(cc)
+        fb_px = float(candidate.get("price", 0.0) or 0.0)
+        cur_px, _, _ = self._get_live_quote(cc, venue, pref_ex or venue, fallback_price=fb_px)
+        if cur_px <= 0 and df_60m is not None and not df_60m.empty and "close" in df_60m.columns:
+            cur_px = float(df_60m["close"].iloc[-1])
+
+        df_60m_live = inject_live_price_60m(df_60m, current_price=cur_px, now_dt=now) if (df_60m is not None and not df_60m.empty) else df_60m
+        d_metrics = calculate_daily_seryek_gijun_lines(
+            df_daily,
+            current_price=(cur_px if cur_px > 0 else None),
+            as_of_date=now.strftime("%Y%m%d"),
+        )
+        if d_metrics.get("prev5_tv_eok", 0.0) > 0:
+            v_ref_val = (float(d_metrics["prev5_tv_eok"]) * 1e8) / 390.0
+            with self._api_lock:
+                self._v_ref_cache[cc] = v_ref_val
+        else:
+            v_ref_val = self._v_ref_cache.get(cc, 5_000_000.0)
+
+        is_nxt_flow = (venue == "NXT" and pref_ex == "NXT")
+        rvp_raw = self.strength_engine.evaluate_entry_strength(
+            cc,
+            df_1m=None,
+            v_ref_1m=v_ref_val,
+            is_nxt=is_nxt_flow,
+            now_ts=now.timestamp(),
+            prior_5d_1m_amt=v_ref_val,
+            mutate_state=False,
+        )
+        if not bool(rvp_raw.get("rvp_valid", rvp_raw.get("source") == "LIVE_WS")):
+            df_1m = self._get_1m_df(cc)
+            if df_1m is not None and not df_1m.empty:
+                rvp_raw = self.strength_engine.evaluate_entry_strength(
+                    cc,
+                    df_1m=df_1m,
+                    v_ref_1m=v_ref_val,
+                    is_nxt=is_nxt_flow,
+                    now_ts=now.timestamp(),
+                    prior_5d_1m_amt=v_ref_val,
+                    mutate_state=False,
+                )
+        exec_strength = float(rvp_raw.get("rvp_60s", 100.0) or 100.0)
+
+        headlines: List[str] = []
+        if self.news_agent is not None:
+            try:
+                if hasattr(self.news_agent, "fetch_recent_headlines"):
+                    headlines = list(self.news_agent.fetch_recent_headlines(cc, limit=5) or [])
+                elif hasattr(self.news_agent, "fetch_news_score"):
+                    ns = self.news_agent.fetch_news_score(cc, name) or {}
+                    hl = str(ns.get("headline", "") or "").strip()
+                    if hl:
+                        headlines = [hl]
+            except Exception:
+                headlines = []
+
+        inv_flow = self._get_investor_net_buy(cc)
+
+        return build_stock_market_snapshot(
+            code=cc,
+            name=name,
+            df_daily=df_daily,
+            df_60m=df_60m_live,
+            current_price=cur_px,
+            execution_strength=exec_strength,
+            recent_news=headlines,
+            fallback_candidate=candidate,
+            as_of_date=now.strftime("%Y%m%d"),
+            sector_peers_summary=candidate.get("sector_peers_summary"),
+            investor_flow=inv_flow,
+        )
 
     def _place_buy_with_fallback(self, code: str, qty: int, price: int, preferred_ex: str) -> Tuple[Optional[str], str]:
         ord_no = self.api.place_buy_order(code, qty, price=price, order_type="00", exchange_override=preferred_ex)
@@ -1429,22 +1779,27 @@ class Swing60mBot:
         self, pb: Dict[str, Any], holdings: Dict[str, dict], filled_bot_qty: int, now_dt: datetime
     ) -> None:
         """체결 확정된 매수 포지션 상태 기록 (과거 1주 마커 매입가 혼입 방지를 위해 신규 주문단가 pb['price'] 우선)"""
-        code = pb["code"]
+        code = normalize_code(pb["code"])
         marker_qty = int(pb.get("marker_qty", 0) or 0)
         order_px = float(pb.get("price", 0.0) or 0.0)
         broker_avg_px = float(holdings.get(code, {}).get("buy_price", 0.0) or 0.0)
+        entry_px = order_px if order_px > 0 else broker_avg_px
 
-        self.state["active_code"] = code
-        self.state["active_name"] = pb.get("name", code)
-        self.state["marker_qty"] = marker_qty
-        self.state["bot_qty"] = filled_bot_qty
-        self.state["entry_price"] = order_px if order_px > 0 else broker_avg_px
-        self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-        self.state["entry_venue"] = pb.get("venue", "NXT")
-        self.state["was_above_60m_gijun"] = bool(pb.get("init_above_60m_gijun", False))
-        self.state["was_in_profit"] = False
-        self.state["was_t5_above_t60"] = bool(pb.get("init_t5_above_t60", False))
-        self.state["ref_gijun_60m"] = float(pb.get("init_gijun_60m", 0.0) or 0.0)
+        pos_entry = {
+            "code": code,
+            "name": pb.get("name", code),
+            "marker_qty": marker_qty,
+            "bot_qty": filled_bot_qty,
+            "entry_price": entry_px,
+            "entry_time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "entry_venue": pb.get("venue", "NXT"),
+            "was_above_60m_gijun": bool(pb.get("init_above_60m_gijun", False)),
+            "was_in_profit": False,
+            "bep_armed": False,
+            "was_t5_above_t60": bool(pb.get("init_t5_above_t60", False)),
+            "ref_gijun_60m": float(pb.get("init_gijun_60m", 0.0) or 0.0),
+        }
+        self._upsert_position(pos_entry, save=False)
 
     def _reconcile_pending_orders(self, holdings: Dict[str, dict], now_dt: datetime) -> bool:
         """미체결 매수/매도 주문 감시 (매수 20초 초과 취소, 매도 10초 초과 호가 정정). 작업 있으면 True 반환."""
@@ -1469,12 +1824,13 @@ class Swing60mBot:
                 # 주문 완료(전량 체결 또는 취소)
                 if filled_bot_qty > 0:
                     self._activate_filled_position(pb, holdings, filled_bot_qty, now_dt)
+                    matched_pos = next((p for p in self._get_positions() if normalize_code(p.get("code", "")) == normalize_code(code)), {})
                     logger.info(
-                        f"✅ [풀매수 실체결 확정] [{self.state['active_name']}({code})] "
-                        f"봇진입 {filled_bot_qty}주 @ {self.state['entry_price']:,.0f}원 (마커 {marker_qty}주 보존)"
+                        f"✅ [풀매수 실체결 확정] [{matched_pos.get('name', code)}({code})] "
+                        f"봇진입 {filled_bot_qty}주 @ {matched_pos.get('entry_price', 0.0):,.0f}원 (마커 {marker_qty}주 보존)"
                     )
                 else:
-                    logger.info(f"ℹ️ [매수 미체결 종료] [{pb.get('name', code)}({code})] 체결 수량 없음 ➔ IDLE 복귀")
+                    logger.info(f"ℹ️ [매수 미체결 종료] [{pb.get('name', code)}({code})] 체결 수량 없음 ➔ 슬롯 복귀")
                 self.state["pending_buy"] = None
                 self._save_state()
                 return True
@@ -1495,9 +1851,10 @@ class Swing60mBot:
                     filled_bot_qty = max(0, held_qty - marker_qty)
                 if filled_bot_qty > 0:
                     self._activate_filled_position(pb, holdings, filled_bot_qty, now_dt)
+                    matched_pos = next((p for p in self._get_positions() if normalize_code(p.get("code", "")) == normalize_code(code)), {})
                     logger.info(
-                        f"✅ [부분체결 확정] [{self.state['active_name']}({code})] "
-                        f"봇진입 {filled_bot_qty}주 @ {self.state['entry_price']:,.0f}원 유지"
+                        f"✅ [부분체결 확정] [{matched_pos.get('name', code)}({code})] "
+                        f"봇진입 {filled_bot_qty}주 @ {matched_pos.get('entry_price', 0.0):,.0f}원 유지"
                     )
                 self.state["pending_buy"] = None
                 self._save_state()
@@ -1508,13 +1865,15 @@ class Swing60mBot:
             ord_no = str(ps["order_no"])
             u = unfilled_by_no.get(ord_no)
             held_qty = int(holdings.get(code, {}).get("qty", 0) or 0)
-            marker_qty = self._get_state_marker_qty()
+            marker_qty = self._get_state_marker_qty(code)
             rem_bot_qty = max(0, held_qty - marker_qty)
 
             if u is None and rem_bot_qty == 0:
                 logger.info(f"🎉 [전량 매도 완료 · 슬롯 개방] [{ps.get('name', code)}({code})] 기본 {marker_qty}주 마커 보존 · 당일 재매수 금지 적용")
                 self._record_sold_today(code, now_dt)
-                self._clear_active_position()
+                self._remove_position(code, save=False)
+                self.state["pending_sell"] = None
+                self._save_state()
                 return True
 
             elapsed = time.time() - float(ps.get("timestamp", 0.0))
@@ -1545,7 +1904,11 @@ class Swing60mBot:
                     self._save_state()
             elif u is None and rem_bot_qty > 0:
                 # 주문번호는 종결됐으나 봇 수량이 남아있으면 pending_sell만 해제해 다음 틱에 마저 매도
-                self.state["bot_qty"] = rem_bot_qty
+                cc_ps = normalize_code(code)
+                for p in self._get_positions():
+                    if normalize_code(p.get("code", "")) == cc_ps:
+                        p["bot_qty"] = rem_bot_qty
+                self._sync_legacy_fields_from_positions()
                 self.state["pending_sell"] = None
                 self._save_state()
             return True
@@ -1553,17 +1916,8 @@ class Swing60mBot:
         return False
 
     def _clear_active_position(self) -> None:
-        self.state["active_code"] = None
-        self.state["active_name"] = ""
-        self.state["marker_qty"] = 0
-        self.state["bot_qty"] = 0
-        self.state["entry_price"] = 0.0
-        self.state["entry_time"] = ""
-        self.state["entry_venue"] = ""
-        self.state["was_above_60m_gijun"] = False
-        self.state["was_in_profit"] = False
-        self.state["was_t5_above_t60"] = None
-        self.state["ref_gijun_60m"] = None
+        self.state["positions"] = []
+        self._sync_legacy_fields_from_positions()
         self.state["pending_buy"] = None
         self.state["pending_sell"] = None
         self._save_state()
@@ -1583,17 +1937,21 @@ class Swing60mBot:
         active_code가 비어 있으나 당일 봇 매수 후 미청산 상태로 계좌에 남은 고아 포지션을
         당일 체결내역(ka10076) 대조를 통해 안전 복구하여 60m 청산 감시로 즉시 편입한다.
         """
+        cur_positions = self._get_positions()
         if (
             self.dry_run
-            or self.state.get("active_code")
+            or len(cur_positions) >= self.max_slots
             or self.state.get("pending_buy")
             or self.state.get("pending_sell")
         ):
             return False
 
+        active_codes = {normalize_code(p.get("code", "")) for p in cur_positions}
         watched_multi: Dict[str, int] = {}
         for raw_c, h in (holdings or {}).items():
             cc = normalize_code(raw_c)
+            if cc in active_codes:
+                continue
             qty = int(h.get("qty", 0) or 0)
             if qty >= 2 and (cc in self.krx_map or cc in self.nxt_map or cc in sold_today_set):
                 watched_multi[cc] = qty
@@ -1658,24 +2016,27 @@ class Swing60mBot:
         cur_px = float(h_info.get("current_price", 0.0) or 0.0)
 
         df_60m = self._get_60m_df(rec_code)
-        sig60 = evaluate_60m_signals(df_60m, current_price=cur_px, now_dt=now_dt)
+        sig60 = evaluate_60m_signals(df_60m, current_price=cur_px, now_dt=now_dt, gate_high_band_pct=self.gate_high_band_pct)
         gijun_60m = float(sig60.get("gijun_60m", 0.0) or 0.0) if sig60.get("valid") else 0.0
         live_px = float(sig60.get("price", 0.0) or cur_px) if sig60.get("valid") else cur_px
 
-        self.state["active_code"] = rec_code
-        self.state["active_name"] = rec_name
-        self.state["marker_qty"] = marker_qty
-        self.state["bot_qty"] = bot_qty
-        self.state["entry_price"] = round(entry_px, 2)
-        self.state["entry_time"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-        self.state["entry_venue"] = rec_venue
-        self.state["was_above_60m_gijun"] = bool(gijun_60m > 0 and live_px >= gijun_60m)
-        self.state["was_in_profit"] = bool(entry_px > 0 and live_px >= entry_px * 1.005)
-        self.state["was_t5_above_t60"] = None
-        self.state["ref_gijun_60m"] = gijun_60m if gijun_60m > 0 else None
+        rec_pos = {
+            "code": rec_code,
+            "name": rec_name,
+            "marker_qty": marker_qty,
+            "bot_qty": bot_qty,
+            "entry_price": round(entry_px, 2),
+            "entry_time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "entry_venue": rec_venue,
+            "was_above_60m_gijun": bool(gijun_60m > 0 and live_px >= gijun_60m),
+            "was_in_profit": bool(entry_px > 0 and live_px >= entry_px * (1.0 + self.min_profit_pct / 100.0)),
+            "bep_armed": bool(entry_px > 0 and self.bep_trigger_pct > 0 and live_px >= entry_px * (1.0 + self.bep_trigger_pct / 100.0)),
+            "was_t5_above_t60": None,
+            "ref_gijun_60m": gijun_60m if gijun_60m > 0 else None,
+        }
         if isinstance(self.state.get("sold_today"), list):
             self.state["sold_today"] = [c for c in self.state["sold_today"] if normalize_code(c) != rec_code]
-        self._save_state()
+        self._upsert_position(rec_pos, save=True)
 
         logger.warning(
             f"🔄 [고아 포지션 자동 복구] [{rec_name}({rec_code})] 계좌 {held_qty}주 중 "
@@ -1685,6 +2046,7 @@ class Swing60mBot:
 
     def run_cycle(self, now_dt: Optional[datetime] = None) -> None:
         now = now_dt or datetime.now()
+        self._shadow_now_dt = now_dt
         self._reset_cond_picks_if_new_day(now)
         sold_today_set = self._sync_sold_today(now)
         sess_key, _, _, _ = get_session_info(now.timestamp(), is_nxt=False)
@@ -1698,6 +2060,8 @@ class Swing60mBot:
         time.sleep(0.35)
 
         self._refresh_watchlist_if_needed(now)
+        if self.shadow_sidecar is not None:
+            self.shadow_sidecar.enqueue_from_watchlist(now_ts=now.timestamp())
         universe = self._get_watched_universe(holdings)
         self._sync_ws_stream(universe, now)
 
@@ -1706,122 +2070,164 @@ class Swing60mBot:
 
         self._recover_orphaned_position(holdings, sold_today_set, now)
 
-        # ── [CASE 1] 현재 1종목 풀매수 포지션 보유 중 ➔ 60분봉 TEMA 5-20 DC / 60m 기준선 상향 변곡 익절 감시 ──
-        active_code = self.state.get("active_code")
-        if active_code:
-            info = universe.get(active_code, {"code": active_code, "name": self.state.get("active_name", active_code), "venue": self.get_venue(active_code), "held_qty": 0, "current_price": 0.0})
-            h_active = holdings.get(active_code) or next((v for k, v in holdings.items() if normalize_code(k) == active_code), {})
-            held_qty = int(h_active.get("qty", 0) or 0)
-            marker_qty = self._get_state_marker_qty()
-            avail_sell = max(0, held_qty - marker_qty)
-            bot_qty = min(int(self.state.get("bot_qty", avail_sell) or avail_sell), avail_sell)
+        # ── [CASE 1] 보유 슬롯 청산 감시 (최대 max_slots 종목) ──
+        positions = self._get_positions()
+        if positions:
+            for slot_idx, pos in enumerate(list(positions), start=1):
+                active_code = normalize_code(pos.get("code") or "")
+                if not active_code:
+                    continue
+                info = universe.get(
+                    active_code,
+                    {
+                        "code": active_code,
+                        "name": pos.get("name", active_code),
+                        "venue": self.get_venue(active_code),
+                        "held_qty": 0,
+                        "current_price": 0.0,
+                    },
+                )
+                h_active = holdings.get(active_code) or next(
+                    (v for k, v in holdings.items() if normalize_code(k) == active_code), {}
+                )
+                held_qty = int(h_active.get("qty", 0) or 0)
+                marker_qty = self._get_state_marker_qty(active_code)
+                avail_sell = max(0, held_qty - marker_qty)
+                bot_qty = min(int(pos.get("bot_qty", avail_sell) or avail_sell), avail_sell)
 
-            if bot_qty <= 0 and not self.dry_run:
-                if hasattr(self.api, "last_holdings_fetch_ok"):
-                    time.sleep(0.4)
-                    verify_ok, verify_holdings = self._fetch_verified_holdings()
-                    if not verify_ok:
-                        logger.warning(f"⚠️ [{info['name']}({active_code})] 보유 0주 재확인 중 잔고 조회 실패 ➔ 슬롯 정리 보류")
+                if bot_qty <= 0 and not self.dry_run:
+                    if hasattr(self.api, "last_holdings_fetch_ok"):
+                        time.sleep(0.4)
+                        verify_ok, verify_holdings = self._fetch_verified_holdings()
+                        if not verify_ok:
+                            logger.warning(f"⚠️ [{info['name']}({active_code})] 보유 0주 재확인 중 잔고 조회 실패 ➔ 슬롯 정리 보류")
+                            return
+                        h_verify = verify_holdings.get(active_code) or next(
+                            (v for k, v in verify_holdings.items() if normalize_code(k) == active_code), {}
+                        )
+                        held_qty = int(h_verify.get("qty", 0) or 0)
+                        avail_sell = max(0, held_qty - marker_qty)
+                        bot_qty = min(int(pos.get("bot_qty", avail_sell) or avail_sell), avail_sell)
+                    if bot_qty <= 0:
+                        logger.info(
+                            f"ℹ️ [포지션 자동 정리] [{info['name']}({active_code})] 계좌 보유({held_qty}주) <= 마커({marker_qty}주) ➔ 슬롯 개방(당일 재매수 금지)"
+                        )
+                        self._record_sold_today(active_code, now)
+                        self._remove_position(active_code)
                         return
-                    h_verify = verify_holdings.get(active_code) or next((v for k, v in verify_holdings.items() if normalize_code(k) == active_code), {})
-                    held_qty = int(h_verify.get("qty", 0) or 0)
-                    avail_sell = max(0, held_qty - marker_qty)
-                    bot_qty = min(int(self.state.get("bot_qty", avail_sell) or avail_sell), avail_sell)
-                if bot_qty <= 0:
-                    logger.info(f"ℹ️ [포지션 자동 정리] [{info['name']}({active_code})] 계좌 보유({held_qty}주) <= 마커({marker_qty}주) ➔ 슬롯 개방(당일 재매수 금지)")
-                    self._record_sold_today(active_code, now)
-                    self._clear_active_position()
+
+                tradable, sess_label, pref_ex = get_venue_session_state(info["venue"], now, self.allow_krx_aftermarket)
+                cur_px, _, best_bid = self._get_live_quote(
+                    active_code, info["venue"], pref_ex or info["venue"], info.get("current_price", 0.0)
+                )
+                df_60m = self._get_60m_df(active_code)
+                sig60 = evaluate_60m_signals(
+                    df_60m,
+                    current_price=cur_px,
+                    now_dt=now,
+                    gate_high_band_pct=self.gate_high_band_pct,
+                )
+
+                if not sig60["valid"]:
+                    logger.warning(f"⚠️ [{info['name']}({active_code})] 60분봉 데이터 부족으로 청산 판단 보류")
+                    continue
+
+                entry_px = float(pos.get("entry_price", 0.0) or 0.0)
+                cur_gijun_60m = float(sig60.get("gijun_60m", 0.0) or 0.0)
+                if pos.get("ref_gijun_60m") is None:
+                    pos["ref_gijun_60m"] = cur_gijun_60m
+                    self._upsert_position(pos, save=True)
+                ref_gijun = float(pos.get("ref_gijun_60m") or 0.0)
+
+                exit_meta: Dict[str, Any] = {}
+                should_sell, reason, updated_above = evaluate_60m_exit(
+                    sig60,
+                    live_price=sig60["price"],
+                    was_above_60m_gijun=bool(pos.get("was_above_60m_gijun", False)),
+                    gijun_buffer_pct=self.gijun_buffer_pct,
+                    take_profit_pct=self.take_profit_pct,
+                    entry_price=entry_px,
+                    ref_gijun_60m=ref_gijun,
+                    min_profit_pct=self.min_profit_pct,
+                    was_in_profit=bool(pos.get("was_in_profit", False)),
+                    was_t5_above_t60=pos.get("was_t5_above_t60"),
+                    state_out=exit_meta,
+                    bep_armed=bool(pos.get("bep_armed", False)),
+                    bep_trigger_pct=self.bep_trigger_pct,
+                    bep_floor_pct=self.bep_floor_pct,
+                    hard_stop_pct=self.hard_stop_pct,
+                )
+                state_dirty = False
+                if updated_above != bool(pos.get("was_above_60m_gijun", False)):
+                    pos["was_above_60m_gijun"] = updated_above
+                    state_dirty = True
+                new_in_profit = bool(exit_meta.get("was_in_profit", False))
+                if new_in_profit != bool(pos.get("was_in_profit", False)):
+                    pos["was_in_profit"] = new_in_profit
+                    state_dirty = True
+                new_bep_armed = bool(exit_meta.get("bep_armed", False))
+                if new_bep_armed != bool(pos.get("bep_armed", False)):
+                    pos["bep_armed"] = new_bep_armed
+                    state_dirty = True
+                new_t5_above_t60 = exit_meta.get("was_t5_above_t60")
+                if new_t5_above_t60 is not None and new_t5_above_t60 != pos.get("was_t5_above_t60"):
+                    pos["was_t5_above_t60"] = new_t5_above_t60
+                    state_dirty = True
+                if (not should_sell) and cur_gijun_60m > 0 and (ref_gijun <= 0 or cur_gijun_60m < ref_gijun):
+                    pos["ref_gijun_60m"] = cur_gijun_60m
+                    ref_gijun = cur_gijun_60m
+                    state_dirty = True
+                if state_dirty:
+                    self._upsert_position(pos, save=True)
+
+                pnl_pct = ((sig60["price"] - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
+                stop_mode = exit_meta.get("stop_mode", "5-20DC")
+                tp_tag = f"·목표+{self.take_profit_pct:.1f}%" if self.take_profit_pct > 0 else ""
+                bep_tag = f"·BEP(+{self.bep_floor_pct:.1f}%)" if new_bep_armed else ""
+                scan_tag = "신규스캔중단" if len(positions) >= self.max_slots else f"슬롯{slot_idx}/{self.max_slots}"
+                t60_val = float(sig60.get("tema60", 0.0) or 0.0)
+                g560 = float(sig60.get("gap_5_60_pct", 0.0) or 0.0)
+                logger.info(
+                    f"🔒 [보유 청산감시({scan_tag}·손절:{stop_mode}{bep_tag}{tp_tag})] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
+                    f"봇수량:{bot_qty}주(마커:{marker_qty}주) | 현재:{sig60['price']:,.0f}({pnl_pct:+.2f}%) | "
+                    f"60m T5:{sig60['tema5']:,.0f} vs T20:{sig60['tema20']:,.0f}({sig60['gap_pct']:+.2f}%) T60:{t60_val:,.0f}({g560:+.2f}%) | "
+                    f"60m기준선:{cur_gijun_60m:,.0f}(기준:{ref_gijun:,.0f}·안착:{updated_above})"
+                )
+
+                if should_sell:
+                    if not tradable:
+                        logger.info(f"⏳ [매도 신호 대기] [{info['name']}({active_code})] {reason} ➔ 현재 {sess_label} (개시 즉시 전량 매도)")
+                        continue
+                    if self.dry_run:
+                        logger.info(f"💻 [DRY-RUN 전량 매도] [{info['name']}({active_code})] {bot_qty}주(마커 {marker_qty}주 보존 · 당일 재매수 금지) | 사유: {reason}")
+                        self._record_sold_today(active_code, now)
+                        self._remove_position(active_code)
+                        return
+
+                    ord_no, used_ex, exec_px = self._place_sell_with_fallback(
+                        active_code, bot_qty, sig60["price"], best_bid, pref_ex
+                    )
+                    if ord_no:
+                        logger.warning(f"🚨 [전량 매도 발송] [{info['name']}({active_code})] {bot_qty}주 @ {exec_px:,.0f}원 ({used_ex} · 당일 재매수 금지 등록) | 사유: {reason}")
+                        self._record_sold_today(active_code, now)
+                        self.state["pending_sell"] = {
+                            "order_no": str(ord_no),
+                            "code": active_code,
+                            "name": info["name"],
+                            "qty": bot_qty,
+                            "price": exec_px,
+                            "exchange": used_ex,
+                            "timestamp": time.time(),
+                        }
+                        self._save_state()
                     return
 
-            tradable, sess_label, pref_ex = get_venue_session_state(info["venue"], now, self.allow_krx_aftermarket)
-            cur_px, _, best_bid = self._get_live_quote(active_code, info["venue"], pref_ex or info["venue"], info.get("current_price", 0.0))
-            df_60m = self._get_60m_df(active_code)
-            sig60 = evaluate_60m_signals(df_60m, current_price=cur_px, now_dt=now)
-
-            if not sig60["valid"]:
-                logger.warning(f"⚠️ [{info['name']}({active_code})] 60분봉 데이터 부족으로 청산 판단 보류")
+            positions = self._get_positions()
+            if len(positions) >= self.max_slots:
                 return
 
-            entry_px = float(self.state.get("entry_price", 0.0) or 0.0)
-            cur_gijun_60m = float(sig60.get("gijun_60m", 0.0) or 0.0)
-            if self.state.get("ref_gijun_60m") is None:
-                self.state["ref_gijun_60m"] = cur_gijun_60m
-                self._save_state()
-            ref_gijun = float(self.state.get("ref_gijun_60m") or 0.0)
-
-            exit_meta: Dict[str, Any] = {}
-            should_sell, reason, updated_above = evaluate_60m_exit(
-                sig60,
-                live_price=sig60["price"],
-                was_above_60m_gijun=bool(self.state.get("was_above_60m_gijun", False)),
-                gijun_buffer_pct=self.gijun_buffer_pct,
-                take_profit_pct=self.take_profit_pct,
-                entry_price=entry_px,
-                ref_gijun_60m=ref_gijun,
-                was_in_profit=bool(self.state.get("was_in_profit", False)),
-                was_t5_above_t60=self.state.get("was_t5_above_t60"),
-                state_out=exit_meta,
-            )
-            state_dirty = False
-            if updated_above != bool(self.state.get("was_above_60m_gijun", False)):
-                self.state["was_above_60m_gijun"] = updated_above
-                state_dirty = True
-            new_in_profit = bool(exit_meta.get("was_in_profit", False))
-            if new_in_profit != bool(self.state.get("was_in_profit", False)):
-                self.state["was_in_profit"] = new_in_profit
-                state_dirty = True
-            new_t5_above_t60 = exit_meta.get("was_t5_above_t60")
-            if new_t5_above_t60 is not None and new_t5_above_t60 != self.state.get("was_t5_above_t60"):
-                self.state["was_t5_above_t60"] = new_t5_above_t60
-                state_dirty = True
-            if (not should_sell) and cur_gijun_60m > 0 and (ref_gijun <= 0 or cur_gijun_60m < ref_gijun):
-                self.state["ref_gijun_60m"] = cur_gijun_60m
-                ref_gijun = cur_gijun_60m
-                state_dirty = True
-            if state_dirty:
-                self._save_state()
-
-            pnl_pct = ((sig60["price"] - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
-            stop_mode = exit_meta.get("stop_mode", "5-20DC")
-            tp_tag = f"·목표+{self.take_profit_pct:.1f}%" if self.take_profit_pct > 0 else ""
-            t60_val = float(sig60.get("tema60", 0.0) or 0.0)
-            g560 = float(sig60.get("gap_5_60_pct", 0.0) or 0.0)
-            logger.info(
-                f"🔒 [보유 청산감시(신규스캔중단·손절:{stop_mode}{tp_tag})] [{info['name']}({active_code})][{info['venue']}·{sess_label}] "
-                f"봇수량:{bot_qty}주(마커:{marker_qty}주) | 현재:{sig60['price']:,.0f}({pnl_pct:+.2f}%) | "
-                f"60m T5:{sig60['tema5']:,.0f} vs T20:{sig60['tema20']:,.0f}({sig60['gap_pct']:+.2f}%) T60:{t60_val:,.0f}({g560:+.2f}%) | "
-                f"60m기준선:{cur_gijun_60m:,.0f}(기준:{ref_gijun:,.0f}·안착:{updated_above})"
-            )
-
-            if should_sell:
-                if not tradable:
-                    logger.info(f"⏳ [매도 신호 대기] [{info['name']}({active_code})] {reason} ➔ 현재 {sess_label} (개시 즉시 전량 매도)")
-                    return
-                if self.dry_run:
-                    logger.info(f"💻 [DRY-RUN 전량 매도] [{info['name']}({active_code})] {bot_qty}주(마커 {marker_qty}주 보존 · 당일 재매수 금지) | 사유: {reason}")
-                    self._record_sold_today(active_code, now)
-                    self._clear_active_position()
-                    return
-
-                ord_no, used_ex, exec_px = self._place_sell_with_fallback(
-                    active_code, bot_qty, sig60["price"], best_bid, pref_ex
-                )
-                if ord_no:
-                    logger.warning(f"🚨 [전량 매도 발송] [{info['name']}({active_code})] {bot_qty}주 @ {exec_px:,.0f}원 ({used_ex} · 당일 재매수 금지 등록) | 사유: {reason}")
-                    self._record_sold_today(active_code, now)
-                    self.state["pending_sell"] = {
-                        "order_no": str(ord_no),
-                        "code": active_code,
-                        "name": info["name"],
-                        "qty": bot_qty,
-                        "price": exec_px,
-                        "exchange": used_ex,
-                        "timestamp": time.time(),
-                    }
-                    self._save_state()
-            return
-
-        # ── [CASE 2] IDLE 슬롯 비어 있음 ➔ 조건검색/감시풀 평가 후 60m TEMA 5-20 GC 1위 종목 풀매수 ──
+        # ── [CASE 2] 여유 슬롯 존재 ➔ 조건검색/감시풀 평가 후 60m 대장주 매수 ──
+        active_codes = {normalize_code(p.get("code") or "") for p in positions}
         in_reg = dtime(9, 0, 0) <= now.time() < dtime(15, 30, 0)
         cond_stream_ready = self._is_condition_stream_ready()
         if not self.condition_name:
@@ -1839,6 +2245,8 @@ class Swing60mBot:
 
         gc_candidates = []
         for code, info in universe.items():
+            if code in active_codes:
+                continue
             name = info["name"]
             venue = info["venue"]
             is_sold_today = code in sold_today_set
@@ -1863,7 +2271,12 @@ class Swing60mBot:
             if not is_sold_today:
                 self._seed_ka10003_if_needed(code, now_dt=now, pref_ex=pref_ex)
 
-            sig60 = evaluate_60m_signals(df_60m, current_price=cur_px, now_dt=now)
+            sig60 = evaluate_60m_signals(
+                df_60m,
+                current_price=cur_px,
+                now_dt=now,
+                gate_high_band_pct=self.gate_high_band_pct,
+            )
             if not sig60["valid"]:
                 continue
 
@@ -1962,6 +2375,13 @@ class Swing60mBot:
             if not tradable or not cond_ok or not entry_sig_ready:
                 continue
 
+            if self.gate_high_band_pct > 0 and sig60.get("is_near_gate_high_60m"):
+                logger.info(
+                    f"    ⏭️ [{name}] {entry_sig_label} 발생했으나 60m 급등관문고가선"
+                    f"({sig60['gate_high_60m']:,.0f}원) ±{self.gate_high_band_pct:.1f}%({sig60['dist_gate_high_60m_pct']:+.2f}%) 저항 근접 회피"
+                )
+                continue
+
             stab_blocked, stab_reason = get_open_stabilization_block(now, venue)
             if stab_blocked:
                 logger.info(f"    ⏭️ [{name}] {entry_sig_label} 대기 ({stab_reason})")
@@ -2026,7 +2446,16 @@ class Swing60mBot:
             held_val = sum(float(v.get("qty", 0)) * float(v.get("current_price", 0)) for v in (holdings or {}).values())
             cash_100 = max(0.0, est_tot - held_val)
 
-        order_budget = cash_100 * (self.max_budget_pct / 100.0)
+        held_bot_val = sum(
+            max(0, int(p.get("bot_qty", 0) or 0))
+            * float((holdings.get(p.get("code", "")) or {}).get("current_price") or p.get("entry_price") or 0.0)
+            for p in positions
+        )
+        total_bot_eq = cash_100 + held_bot_val
+        if self.max_slots <= 1:
+            order_budget = cash_100 * (self.max_budget_pct / 100.0)
+        else:
+            order_budget = min(cash_100 * 0.992, total_bot_eq * (self.max_budget_pct / 100.0))
         buy_qty = int(order_budget // buy_price)
         if buy_qty <= 0:
             logger.warning(f"⚠️ [{w_name}({w_code})] 1등 선정되었으나 현금 100% 주문가능액({cash_100:,.0f}원) < 매수가({buy_price:,}원)")
@@ -2076,7 +2505,8 @@ class Swing60mBot:
         entry_mode = "방식A:60m세력선돌파(TEMA5>20)" if self.require_seryek_breakout else "TEMA 5-20 GC"
         logger.info(
             f"🚀 [60분봉 스윙 봇 가동 ({entry_mode})] 주기: {interval_sec}초 | 감시:{wl_name}{wl_mode} | {cond_disp} | "
-            f"NXT(08:00~20:00) / KRX(09:00~15:19:30 + 15:40~20:00 애프터 SOR) | 1종목 현금 {self.max_budget_pct:.1f}% 풀매수"
+            f"NXT(08:00~20:00) / KRX(09:00~15:19:30 + 15:40~20:00 애프터 SOR) | "
+            f"{self.max_slots}슬롯 × {self.max_budget_pct:.1f}% | 래치+{self.min_profit_pct:.1f}%·BEP+{self.bep_trigger_pct:.1f}→+{self.bep_floor_pct:.1f}%·캡-{self.hard_stop_pct:.1f}%·고가대역±{self.gate_high_band_pct:.1f}%"
         )
         try:
             while True:
@@ -2089,17 +2519,26 @@ class Swing60mBot:
                 time.sleep(sleep_sec)
         except KeyboardInterrupt:
             logger.info("🛑 사용자 요청으로 60분봉 스윙 봇을 종료합니다.")
+        finally:
+            if self.shadow_sidecar is not None:
+                self.shadow_sidecar.stop()
 
 
 if __name__ == "__main__":
     import argparse
 
     configure_swing_logger()
-    parser = argparse.ArgumentParser(description="마커/tomorrow_watchlist 기반 60분봉 TEMA 5-20 1종목 풀매수 전용 봇")
+    parser = argparse.ArgumentParser(description="마커/tomorrow_watchlist 기반 60분봉 TEMA 5-20 멀티슬롯 스윙 봇")
     parser.add_argument("--once", action="store_true", help="1회 스캔/평가 후 종료")
     parser.add_argument("--dry-run", action="store_true", help="모의 검증 모드(주문 미전송)")
     parser.add_argument("--interval", type=int, default=10, help="감시 주기(초, 기본 10초)")
-    parser.add_argument("--max-budget-pct", type=float, default=99.2, help="주문가능현금 대비 투자 비중(%%, 기본 99.2)")
+    parser.add_argument("--max-budget-pct", type=float, default=49.0, help="총자산 대비 슬롯당 투자 비중(%%, 기본 49.0)")
+    parser.add_argument("--max-slots", type=int, default=2, help="최대 동시 보유 슬롯 수(기본 2)")
+    parser.add_argument("--min-profit-pct", type=float, default=1.5, help="수익 발생 래치(%%, 기본 1.5)")
+    parser.add_argument("--bep-trigger-pct", type=float, default=1.2, help="본전 보호선 활성화 수익률(%%, 기본 1.2)")
+    parser.add_argument("--bep-floor-pct", type=float, default=0.4, help="본전 보호선 청산 하한(%%, 기본 0.4)")
+    parser.add_argument("--hard-stop-pct", type=float, default=4.0, help="수익 발생 전 비상 하드 손절 캡(%%, 기본 4.0)")
+    parser.add_argument("--gate-high-band-pct", type=float, default=1.5, help="60m 급등관문고가선 ±%% 저항 근접 진입 회피(기본 1.5, 0이면 해제)")
     parser.add_argument("--no-ws", action="store_true", help="실시간 웹소켓 비활성화")
     parser.add_argument("--no-aftermarket-krx", action="store_true", help="15:40~20:00 KRX 종목 SOR 매매 비활성화")
     parser.add_argument("--take-profit-pct", type=float, default=0.0, help="목표 수익 실현 %% (기본 0=비활성화·60m 데드크로스/기준선 추세추종)")
@@ -2108,6 +2547,10 @@ if __name__ == "__main__":
     parser.add_argument("--watchlist", type=str, default=None, help="감시종목 JSON 경로 (미지정 시 tomorrow_watchlist.json 활성 시 자동 우선 사용)")
     parser.add_argument("--only-watchlist", action="store_true", help="계좌 내 기존 1주 마커 종목은 감시에서 제외하고 워치리스트 파일 종목만 매매")
     parser.add_argument("--no-seryek-breakout", action="store_true", help="방식 A(60m 급등관문·기준선 위 세력선 돌파 필수) 해제하고 기존 TEMA 5-20 GC 단독 모드 사용")
+    parser.add_argument("--no-shadow-ai", action="store_true", help="멀티 에이전트 Shadow AI 백그라운드 사이드카 비활성화")
+    parser.add_argument("--shadow-live", action="store_true", help="Shadow AI를 .env GEMINI_API_KEY 실전 Gemini LLM 모드로 실행(오류 시 로컬 규칙 자동 폴백)")
+    parser.add_argument("--shadow-mock", action="store_true", help="Shadow AI를 토큰 없는 로컬 규칙 모드로 강제 실행(기본값)")
+    parser.add_argument("--shadow-ttl", type=float, default=300.0, help="Shadow AI TTL 캐시 유지 시간(초, 기본 300초)")
     args = parser.parse_args()
 
     _lock_fp = None
@@ -2134,15 +2577,30 @@ if __name__ == "__main__":
         dry_run=args.dry_run,
         enable_ws=(not args.no_ws),
         max_budget_pct=args.max_budget_pct,
+        max_slots=args.max_slots,
         allow_krx_aftermarket=(not args.no_aftermarket_krx),
         take_profit_pct=args.take_profit_pct,
+        min_profit_pct=args.min_profit_pct,
+        bep_trigger_pct=args.bep_trigger_pct,
+        bep_floor_pct=args.bep_floor_pct,
+        hard_stop_pct=args.hard_stop_pct,
+        gate_high_band_pct=args.gate_high_band_pct,
         condition_name=args.condition,
         strict_condition=args.strict_condition,
         watchlist_path=args.watchlist,
         only_watchlist=args.only_watchlist,
         require_seryek_breakout=(not args.no_seryek_breakout),
+        enable_shadow_ai=(not args.no_shadow_ai),
+        shadow_ttl_sec=args.shadow_ttl,
+        shadow_live=bool(args.shadow_live and not args.shadow_mock),
     )
     if args.once:
-        bot.run_cycle()
+        try:
+            bot.run_cycle()
+            if bot.shadow_sidecar is not None:
+                bot.shadow_sidecar.flush(timeout=25.0)
+        finally:
+            if bot.shadow_sidecar is not None:
+                bot.shadow_sidecar.stop()
     else:
         bot.start_loop(interval_sec=args.interval)

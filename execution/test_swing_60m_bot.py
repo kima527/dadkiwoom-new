@@ -312,7 +312,8 @@ def test_mocked_full_cycle_marker_preservation():
     assert len(fake_api.orders) == 1, f"Expected exactly 1 buy order at 08:30, got {fake_api.orders}"
     side, code, qty, px, otype, ex = fake_api.orders[0]
     assert side == "BUY" and code == "323280" and otype == "00" and ex == "NXT"
-    assert qty > 50, f"Expected full-buy qty (~85 shares), got {qty}"
+    exp_qty_49 = int((4_490_000.0 * 0.49) // px)
+    assert qty == exp_qty_49 and qty >= 40, f"Expected default 49% slot buy qty ({exp_qty_49}), got {qty}"
     assert bot.state["pending_buy"]["marker_qty"] == 1
 
     # 2) Simulate fill completion -> active_code=323280, held = 1 + qty
@@ -707,9 +708,14 @@ def test_60m_gijun_upward_inflection_take_profit():
     sell_tp, reason_tp, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=50000.0, ref_gijun_60m=48000.0)
     assert sell_tp and "상향 변곡" in reason_tp, f"Expected gijun upward inflection take profit: {(sell_tp, reason_tp)}"
 
-    #    - 손실중(entry=58,000 -> live=55,200, -4.8%)에는 상향 변곡 익절 미작동
-    sell_loss, _, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=58000.0, ref_gijun_60m=48000.0)
-    assert not sell_loss, "Must NOT take-profit-exit when position is in loss"
+    #    - 소폭 손실(-1.95%, -4.0% 하드손절 미도달)에서는 상향 변곡 익절 미작동
+    sell_loss, _, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=56300.0, ref_gijun_60m=48000.0)
+    assert not sell_loss, "Must NOT take-profit-exit when position is in slight loss"
+    #    - -4.83%(entry=58,000 -> live=55,200)는 상향 변곡 익절이 아닌 -4.0% 비상 하드손절로 청산(hard_stop_pct=0이면 보유)
+    sell_hard, reason_hard, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=58000.0, ref_gijun_60m=48000.0)
+    assert sell_hard and "비상 하드손절" in reason_hard, f"Expected emergency hard stop at -4.83%: {(sell_hard, reason_hard)}"
+    sell_nocap, _, _ = evaluate_60m_exit(sig_up, 55200.0, False, entry_price=58000.0, ref_gijun_60m=48000.0, hard_stop_pct=0.0)
+    assert not sell_nocap, "Must NOT take-profit-exit in loss when hard_stop_pct=0.0"
 
     #    - 하향 변곡(58,000 -> 53,000)은 상향 변곡이 아니므로 유지
     sig_down = dict(sig_up, gijun_60m=53000.0)
@@ -1076,9 +1082,24 @@ def test_mode_a_60m_seryek_breakout():
     bot_a.run_cycle(now_dt=dt_0830)
     assert len(api_block.orders) == 0, f"Mode A must block pure GC without 60m seryek breakout: {api_block.orders}"
 
-    # 3) --no-seryek-breakout(require_seryek_breakout=False) 전환 시 기존 순수 GC 단독 모드 정상 동작
-    bot_legacy = Swing60mBot(
+    # 3) --no-seryek-breakout(require_seryek_breakout=False) 전환 시 기본 gate_high_band_pct=1.5 저항대 회피 + 비활성(0.0) 시 순수 GC 단독 진입 검증
+    bot_legacy_band = Swing60mBot(
         dry_run=False, enable_ws=False, api=api_block, condition_name="", require_seryek_breakout=False
+    )
+    bot_legacy_band._clear_active_position()
+    bot_legacy_band.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
+    bot_legacy_band.live_orderbooks["323280"] = {"ask1": 51200.0, "bid1": 51200.0, "ts": _t.time()}
+    _warmup_rvp(bot_legacy_band, "323280", dt_0830, is_nxt=True, price=51200.0)
+    bot_legacy_band.run_cycle(now_dt=dt_0830)
+    assert len(api_block.orders) == 0, f"Default ±1.5% gate_high band must block 51,200 near 51,154: {api_block.orders}"
+
+    bot_legacy = Swing60mBot(
+        dry_run=False,
+        enable_ws=False,
+        api=api_block,
+        condition_name="",
+        require_seryek_breakout=False,
+        gate_high_band_pct=0.0,
     )
     bot_legacy._clear_active_position()
     bot_legacy.live_ticks["323280"] = {"price": 51200.0, "ts": _t.time()}
@@ -1108,21 +1129,224 @@ def test_mode_a_60m_seryek_breakout():
     print("PASS test_mode_a_60m_seryek_breakout")
 
 
+def test_new_risk_controls_and_2slot_49pct():
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+
+    # 1) 수익 래치 1.5% 상향 (+1.0%에서는 was_in_profit 미전환 -> 5-20 DC 유예, +1.6%에서 5-20 DC 전환)
+    sig_dc = {
+        "valid": True,
+        "price": 50500.0,
+        "tema5": 50200.0,
+        "tema20": 50300.0,
+        "tema60": 49000.0,
+        "gijun_60m": 49200.0,
+        "is_gc_bull": False,
+        "is_5_60_bull": True,
+        "dc_sell_signal": True,
+        "dc_reason": "60분봉 TEMA 5-20 데드크로스",
+        "dc_5_60_sell_signal": False,
+        "dc_5_60_reason": "",
+    }
+    st_hold = {}
+    sell_10, _, _ = evaluate_60m_exit(
+        sig_dc,
+        50500.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+        state_out=st_hold,
+    )
+    wip_10 = bool(st_hold.get("was_in_profit", False))
+    assert (not sell_10) and (not wip_10), f"+1.0% must defer 5-20 DC under 1.5% latch: {(sell_10, st_hold)}"
+
+    st_latch = {}
+    sell_16, reason_16, _ = evaluate_60m_exit(
+        dict(sig_dc, price=50800.0),
+        50800.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+        state_out=st_latch,
+    )
+    wip_16 = bool(st_latch.get("was_in_profit", False))
+    assert sell_16 and wip_16 and "데드크로스" in reason_16, f"+1.6% must latch profit & trigger 5-20 DC: {(sell_16, reason_16, st_latch)}"
+
+    # 2) 본전 보호선(+1.2% 도달 -> bep_armed=True -> +0.4% 이하 회귀 시 즉시 매도)
+    sig_hold = dict(sig_dc, dc_sell_signal=False, is_gc_bull=True, tema5=51000.0, tema20=50100.0, price=50650.0)
+    st_bep = {}
+    sell_bep_arm, _, _ = evaluate_60m_exit(
+        sig_hold,
+        50650.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+        bep_armed=False,
+        state_out=st_bep,
+    )
+    assert (not sell_bep_arm) and st_bep.get("bep_armed") is True, f"+1.3% must arm BEP without selling: {st_bep}"
+
+    sell_bep_hit, reason_bep, _ = evaluate_60m_exit(
+        dict(sig_hold, price=50150.0),
+        50150.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+        bep_armed=bool(st_bep.get("bep_armed")),
+        state_out=st_bep,
+    )
+    assert sell_bep_hit and "본전보호선" in reason_bep, f"Pullback to +0.3% after +1.3% must trigger BEP sell: {(sell_bep_hit, reason_bep)}"
+
+    # 3) 비상 하드손절 캡(-4.0%): -3.5%에서는 5-60 DC 대기, -4.1%에서는 즉시 손절
+    sell_m35, _, _ = evaluate_60m_exit(
+        dict(sig_hold, price=48250.0),
+        48250.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+    )
+    assert not sell_m35, "-3.5% must hold waiting for 5-60 DC"
+    sell_m41, reason_m41, _ = evaluate_60m_exit(
+        dict(sig_hold, price=47950.0),
+        47950.0,
+        was_above_60m_gijun=True,
+        was_in_profit=False,
+        entry_price=50000.0,
+    )
+    assert sell_m41 and "비상 하드손절" in reason_m41, f"-4.1% must trigger -4.0% hard stop: {(sell_m41, reason_m41)}"
+
+    # 4) 60분봉 theme_gate_high ±1.5% 저항 근접 회피 검증
+    df_60m = _make_60m_df(_make_seryek_gc_60m_closes(), start_dt=datetime(2026, 11, 20, 9, 0))
+    sig_ok = evaluate_60m_signals(df_60m, current_price=51200.0, now_dt=datetime(2026, 11, 26, 9, 30), gate_high_band_pct=1.5)
+    assert sig_ok["valid"] and sig_ok["gate_high_60m"] > 0
+    assert not sig_ok["is_near_gate_high_60m"]
+
+    # theme_gate_high(48,441원) ±1.5% 내부 가격(+0.5% 근접 = 48,683원)에서 회피 플래그 True, band=0.0일 때 False 검증
+    near_px = float(round(sig_ok["gate_high_60m"] * 1.005))
+    sig_near = evaluate_60m_signals(df_60m, current_price=near_px, now_dt=datetime(2026, 11, 26, 9, 30), gate_high_band_pct=1.5)
+    assert sig_near["is_near_gate_high_60m"] is True, f"Expected near theme_gate_high ±1.5% flag: {sig_near}"
+    sig_band_off = evaluate_60m_signals(df_60m, current_price=near_px, now_dt=datetime(2026, 11, 26, 9, 30), gate_high_band_pct=0.0)
+    assert sig_band_off["is_near_gate_high_60m"] is False
+
+    # 5) 2슬롯 × 49% 동시 진입 & 단독 슬롯 청산(나머지 슬롯 유지) 검증
+    fake_api = _FakeAPI()
+    fake_api.holdings["042510"]["buy_price"] = 51300.0
+    fake_api.holdings["042510"]["current_price"] = 51200.0
+    bot = Swing60mBot(dry_run=False, enable_ws=False, api=fake_api, condition_name="")
+    bot._clear_active_position()
+    assert bot.max_slots == 2 and abs(bot.max_budget_pct - 49.0) < 1e-6
+    assert abs(bot.min_profit_pct - 1.5) < 1e-6
+    assert abs(bot.bep_trigger_pct - 1.2) < 1e-6 and abs(bot.bep_floor_pct - 0.4) < 1e-6
+    assert abs(bot.hard_stop_pct - 4.0) < 1e-6 and abs(bot.gate_high_band_pct - 1.5) < 1e-6
+
+    dt_0930 = datetime(2026, 11, 26, 9, 30, 0)
+    now_ep = _t.time()
+    for cd in ("323280", "042510"):
+        bot.live_ticks[cd] = {"price": 51200.0, "ts": now_ep}
+        bot.live_orderbooks[cd] = {"ask1": 51200.0, "bid1": 51200.0, "ts": now_ep}
+        _warmup_rvp(bot, cd, dt_0930, is_nxt=False, price=51200.0)
+    bot.live_ticks["181710"] = {"price": 49500.0, "ts": now_ep}
+    bot.live_orderbooks["181710"] = {"ask1": 49500.0, "bid1": 49500.0, "ts": now_ep}
+
+    # 사이클 1 -> 1번 슬롯 매수(49% 비중)
+    bot.run_cycle(now_dt=dt_0930)
+    assert len(fake_api.orders) == 1 and fake_api.orders[0][0] == "BUY", f"Expected slot 1 buy: {fake_api.orders}"
+    code1 = fake_api.orders[0][1]
+    qty1 = fake_api.orders[0][2]
+    px1 = fake_api.orders[0][3]
+    fake_api.holdings[code1]["qty"] = 1 + qty1
+    fake_api.cash_100 -= qty1 * px1
+
+    # 사이클 2 -> 1번 슬롯 체결 확정 (positions=1)
+    dt_0931 = datetime(2026, 11, 26, 9, 31, 0)
+    bot.run_cycle(now_dt=dt_0931)
+    assert len(bot.state["positions"]) == 1 and bot.state["positions"][0]["code"] == code1
+
+    # 사이클 3 -> 1번 슬롯 보유 감시 + 남은 1슬롯에 다른 종목 추가 매수(총 2슬롯 진입)
+    dt_0932 = datetime(2026, 11, 26, 9, 32, 0)
+    bot.run_cycle(now_dt=dt_0932)
+    assert len(fake_api.orders) == 2 and fake_api.orders[1][0] == "BUY", f"Expected slot 2 concurrent buy: {fake_api.orders}"
+    code2 = fake_api.orders[1][1]
+    qty2 = fake_api.orders[1][2]
+    px2 = fake_api.orders[1][3]
+    assert code2 != code1, f"Slot 2 must pick different code from slot 1 ({code1}): {code2}"
+    fake_api.holdings[code2]["qty"] = 1 + qty2
+    fake_api.cash_100 -= qty2 * px2
+
+    # 사이클 4 -> 2번 슬롯 체결 확정 (positions=2)
+    dt_0933 = datetime(2026, 11, 26, 9, 33, 0)
+    bot.run_cycle(now_dt=dt_0933)
+    assert len(bot.state["positions"]) == 2
+
+    # 사이클 5 -> 2슬롯 모두 보유 확정 -> 3번째 신규 매수 없음
+    dt_0934 = datetime(2026, 11, 26, 9, 34, 0)
+    bot.run_cycle(now_dt=dt_0934)
+    assert len(bot.state["positions"]) == 2 and len(fake_api.orders) == 2
+
+    # code1만 60분봉 DC 전환 -> code1만 전량 매도되고 code2 슬롯은 유지되어야 함
+    class _SellOneSideAPI:
+        @staticmethod
+        def wrap():
+            orig_get = fake_api.get_60m_candles
+
+            def _get_60m(c):
+                if c == code1:
+                    return fake_api.m60_dc.copy()
+                return orig_get(c)
+
+            fake_api.get_60m_candles = _get_60m
+
+    _SellOneSideAPI.wrap()
+    bot._m60_cache.pop(code1, None)
+    bot.live_ticks[code1] = {"price": 49500.0, "ts": _t.time()}
+    dt_0935 = datetime(2026, 11, 26, 9, 35, 0)
+    bot.run_cycle(now_dt=dt_0935)
+    assert len(fake_api.orders) == 3 and fake_api.orders[2][:3] == ("SELL", code1, qty1)
+    fake_api.holdings[code1]["qty"] = 1
+    bot.run_cycle(now_dt=dt_0935)
+    rem_codes = [p["code"] for p in bot.state["positions"]]
+    assert rem_codes == [code2], f"After closing slot 1 ({code1}), slot 2 ({code2}) must remain intact: {rem_codes}"
+
+    if os.path.exists(os.path.join(CURRENT_DIR, "swing_60m_state.json")):
+        os.remove(os.path.join(CURRENT_DIR, "swing_60m_state.json"))
+    print(f"PASS test_new_risk_controls_and_2slot_49pct (slot1={code1} {qty1}주, slot2={code2} {qty2}주)")
+
+
 if __name__ == "__main__":
-    test_venue_session_rules()
-    test_daily_seryek_gijun_formula()
-    test_60m_tema_gc_and_live_injection()
-    test_exit_60m_dc_and_no_backup_gijun()
-    test_9stock_leader_ranking()
-    test_mocked_full_cycle_marker_preservation()
-    test_kiwoom_unfilled_oso_parsing()
-    test_swing60m_condition_search_regular_and_fallback()
-    test_swing60m_cond_delete_does_not_affect_exit()
-    test_order_flow_auction_gap_ka10003_and_c0_180()
-    test_gc_zero_chase_and_hard_gate_blackout()
-    test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles()
-    test_60m_gijun_upward_inflection_take_profit()
-    test_same_day_rebuy_ban_and_next_day_reset()
-    test_pre_profit_tema_5_60_stop_loss()
-    test_mode_a_60m_seryek_breakout()
-    print("\nALL 16 SWING_60M TESTS PASSED!")
+    import sys as _sys
+    import traceback as _tb
+
+    _tests = [
+        test_venue_session_rules,
+        test_daily_seryek_gijun_formula,
+        test_60m_tema_gc_and_live_injection,
+        test_exit_60m_dc_and_no_backup_gijun,
+        test_9stock_leader_ranking,
+        test_mocked_full_cycle_marker_preservation,
+        test_kiwoom_unfilled_oso_parsing,
+        test_swing60m_condition_search_regular_and_fallback,
+        test_swing60m_cond_delete_does_not_affect_exit,
+        test_order_flow_auction_gap_ka10003_and_c0_180,
+        test_gc_zero_chase_and_hard_gate_blackout,
+        test_3m_early_turnover_scoring_and_time_tiered_rvp_hurdles,
+        test_60m_gijun_upward_inflection_take_profit,
+        test_same_day_rebuy_ban_and_next_day_reset,
+        test_pre_profit_tema_5_60_stop_loss,
+        test_mode_a_60m_seryek_breakout,
+        test_new_risk_controls_and_2slot_49pct,
+    ]
+    _failures = []
+    for _fn in _tests:
+        try:
+            _fn()
+        except Exception as _exc:
+            _failures.append((_fn.__name__, _exc))
+            print(f"FAIL {_fn.__name__}: {_exc}")
+            _tb.print_exc()
+
+    _passed = len(_tests) - len(_failures)
+    print(f"\nSUMMARY: {_passed}/{len(_tests)} SWING_60M TESTS PASSED (failed={len(_failures)})")
+    if _failures:
+        print("FAILED CASES: " + ", ".join(n for n, _ in _failures))
+        _sys.exit(1)
+    print("ALL 17 SWING_60M TESTS PASSED!")
