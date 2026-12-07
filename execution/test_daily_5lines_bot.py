@@ -887,6 +887,108 @@ class TestDaily5LinesBot(unittest.TestCase):
             self.assertEqual(ttl_daily_cnt[0], 1)  # 일봉 MA20은 여전히 당일 1회!
             self.assertEqual(ttl_price_cnt[0], 2)
 
+    def test_intraday_guard_no_duplicate_holdings_calls_and_ka10001_dryrun_tracking(self):
+        universe, dmap = self._make_universe_10()
+        api = _FakeDailyBrokerAPI(dmap, cash_100=10_000_000.0)
+        holdings_calls = [0]
+        ka10001_calls: list[str] = []
+        orig_get_holdings = api.get_account_holdings
+
+        def tracked_get_holdings():
+            holdings_calls[0] += 1
+            return orig_get_holdings()
+
+        def fail_if_duplicate_acnt_price(code: str):
+            raise AssertionError(f"RealAPIAdapter 환경에서 중복 /api/dostk/acnt 유발 get_current_price({code}) 호출 금지")
+
+        class _FakeStockInfoAPI:
+            def basic_stock_information_request_ka10001(self, stock_code: str):
+                cc = normalize_code(stock_code)
+                ka10001_calls.append(cc)
+                if cc == "222222":
+                    # 미보유(--dry-run 가상 포지션)의 실시간 -7.5% 하락 -> 3B 손절 검증
+                    return {"return_code": 0, "cur_prc": "-9250"}
+                return {"return_code": 0, "cur_prc": "10000"}
+
+        class _FakeRealClient:
+            stock_info_api = _FakeStockInfoAPI()
+
+        api.get_account_holdings = tracked_get_holdings
+        api.get_current_price = fail_if_duplicate_acnt_price
+        api.real_client = _FakeRealClient()
+        # 111111은 실보유 잔고에 있음 -> holdings["111111"]["current_price"] 재사용 (HTTP 0회)
+        api.holdings["111111"] = {"name": "테스트_111111", "qty": 10, "buy_price": 10000.0, "current_price": 10100.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import json as _json
+            state_path = os.path.join(tmp, "state.json")
+            with open(state_path, "w", encoding="utf-8") as fp:
+                _json.dump({
+                    "bucket_a": {
+                        "strategy": "3B",
+                        "allocated_pct": 50.0,
+                        "max_slots": 3,
+                        "slot_pct": 16.5,
+                        "positions": [
+                            {
+                                "code": "111111",
+                                "name": "테스트_111111",
+                                "bucket": "A",
+                                "strategy": "3B",
+                                "qty": 10,
+                                "orig_qty": 10,
+                                "marker_qty": 0,
+                                "entry_price": 10000.0,
+                                "entry_date": "20261207",
+                                "half_sold": False,
+                                "bep_armed": False,
+                                "bep_floor_pct": 1.0,
+                                "tp1_pct": 8.0,
+                                "partial_ratio": 0.5,
+                                "sl_pct": 7.0,
+                            },
+                            {
+                                "code": "222222",
+                                "name": "테스트_222222",
+                                "bucket": "A",
+                                "strategy": "3B",
+                                "qty": 10,
+                                "orig_qty": 10,
+                                "marker_qty": 0,
+                                "entry_price": 10000.0,
+                                "entry_date": "20261207",
+                                "half_sold": False,
+                                "bep_armed": False,
+                                "bep_floor_pct": 1.0,
+                                "tp1_pct": 8.0,
+                                "partial_ratio": 0.5,
+                                "sl_pct": 7.0,
+                            },
+                        ],
+                    },
+                    "bucket_b": {"strategy": "4B", "allocated_pct": 50.0, "max_slots": 3, "slot_pct": 16.5, "positions": []},
+                    "sold_today": [],
+                    "sold_today_date": "20261207",
+                    "last_plan_date": "20261205",
+                    "last_open_exec_date": "20261207",
+                    "trade_history": [],
+                }, fp, ensure_ascii=False)
+
+            bot = Daily5LinesBot(
+                dry_run=True,
+                api=api,
+                universe=universe,
+                state_path=state_path,
+                plan_path=os.path.join(tmp, "plan.json"),
+                news_agent=_FakeNewsAgent({}),
+            )
+            res = bot.run_intraday_guard_cycle(now_dt=datetime(2026, 12, 7, 10, 20))
+            self.assertEqual(holdings_calls[0], 1)  # 사이클당 잔고 조회(/api/dostk/acnt) 정확히 1회만!
+            self.assertEqual(ka10001_calls, ["222222"])  # 보유중 111111은 holdings 재사용, 미보유 222222만 ka10001 조회!
+            self.assertEqual(len(res["actions"]), 1)
+            self.assertEqual(res["actions"][0]["code"], "222222")
+            self.assertIn("하드손절", res["actions"][0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

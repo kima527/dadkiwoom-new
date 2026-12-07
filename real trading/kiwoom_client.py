@@ -37,28 +37,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 # 🛡️ 키움증권 REST API 리밋 방어용 전역 레이트 리미터
+_KIWOOM_RATE_LIMIT_LOCK = threading.Lock()
 _LAST_KIWOOM_CALL_TIME = 0.0
 _LAST_KIWOOM_ACCOUNT_CALL_TIME = 0.0
 _MIN_KIWOOM_INTERVAL = 0.25          # 일반 시세 TR (초당 최대 4회 = 0.25초, 키움 공식 5회 제한 대비 안전)
-_MIN_KIWOOM_ACCOUNT_INTERVAL = 0.40  # 🏛️ 계좌 조회 TR (초당 최대 2.5회 = 0.40초, 키움 공식 1초 3회 제한 100% 안전 보장)
+_MIN_KIWOOM_ACCOUNT_INTERVAL = 1.05  # 🏛️ 계좌 조회 TR (/api/dostk/acnt 429 방지를 위한 1.05초 간격 보장)
 
 def _enforce_kiwoom_rate_limit(is_account: bool = False):
     global _LAST_KIWOOM_CALL_TIME, _LAST_KIWOOM_ACCOUNT_CALL_TIME
-    now = time.time()
-    
-    # 1) 일반 전역 딜레이 (0.25초)
-    elapsed = now - _LAST_KIWOOM_CALL_TIME
-    if elapsed < _MIN_KIWOOM_INTERVAL:
-        time.sleep(_MIN_KIWOOM_INTERVAL - elapsed)
-    _LAST_KIWOOM_CALL_TIME = time.time()
+    with _KIWOOM_RATE_LIMIT_LOCK:
+        now = time.time()
 
-    # 2) 계좌 조회 전용 딜레이 (0.40초 = 1초당 최대 2.5회로 키움 3회 제한 완벽 방어)
-    if is_account:
-        acc_now = time.time()
-        acc_elapsed = acc_now - _LAST_KIWOOM_ACCOUNT_CALL_TIME
-        if acc_elapsed < _MIN_KIWOOM_ACCOUNT_INTERVAL:
-            time.sleep(_MIN_KIWOOM_ACCOUNT_INTERVAL - acc_elapsed)
-        _LAST_KIWOOM_ACCOUNT_CALL_TIME = time.time()
+        # 1) 일반 전역 딜레이 (0.25초)
+        elapsed = now - _LAST_KIWOOM_CALL_TIME
+        if elapsed < _MIN_KIWOOM_INTERVAL:
+            time.sleep(_MIN_KIWOOM_INTERVAL - elapsed)
+        _LAST_KIWOOM_CALL_TIME = time.time()
+
+        # 2) 계좌 조회 전용 딜레이 (1.05초로 /api/dostk/acnt 429 버스트 차단)
+        if is_account:
+            acc_now = time.time()
+            acc_elapsed = acc_now - _LAST_KIWOOM_ACCOUNT_CALL_TIME
+            if acc_elapsed < _MIN_KIWOOM_ACCOUNT_INTERVAL:
+                time.sleep(_MIN_KIWOOM_ACCOUNT_INTERVAL - acc_elapsed)
+            _LAST_KIWOOM_ACCOUNT_CALL_TIME = time.time()
 
 
 class KiwoomRealClient:
@@ -118,20 +120,27 @@ class KiwoomRealClient:
                     kwargs["params"]["pwd"] = config.KIWOOM_ACCOUNT_PWD
                     kwargs["params"]["pwd_tp"] = "00"
 
-            max_attempts = 1 if is_order_api else 2
+            max_attempts = 1 if is_order_api else 3
             for attempt in range(max_attempts):
                 _enforce_kiwoom_rate_limit(is_account=is_account)
                 try:
                     return original_execute(method, resource_url, **kwargs)
                 except Exception as exc:
                     err_lower = str(exc).lower()
-                    is_transient = (
-                        getattr(exc, "status_code", None) in (502, 503, 504)
+                    status_code = getattr(exc, "status_code", None)
+                    is_rate_limit = (
+                        status_code == 429
+                        or "429" in err_lower
+                        or "too many requests" in err_lower
+                    )
+                    is_transient = is_rate_limit or (
+                        status_code in (502, 503, 504)
                         or any(tok in err_lower for tok in ("502", "503", "504", "bad gateway", "timed out", "timeout", "readtimeout", "connecterror"))
                     )
                     if attempt + 1 < max_attempts and is_transient:
-                        logger.debug(f"Transient Kiwoom API error ({exc}) - retrying once after 0.2s")
-                        time.sleep(0.20)
+                        wait_sec = (1.2 if is_rate_limit else 0.5) * (attempt + 1)
+                        logger.warning(f"Transient Kiwoom API error ({exc}) - retrying ({attempt + 1}/{max_attempts - 1}) after {wait_sec:.1f}s")
+                        time.sleep(wait_sec)
                         continue
                     raise
 
@@ -447,8 +456,10 @@ class KiwoomRealClient:
                 return holdings
             except Exception as e:
                 if attempt == 0:
-                    logger.warning(f"Retry get_holdings after transient exception: {e}")
-                    time.sleep(0.4)
+                    err_low = str(e).lower()
+                    wait_s = 1.2 if ("429" in err_low or "too many" in err_low) else 0.6
+                    logger.warning(f"Retry get_holdings after transient exception ({wait_s:.1f}s): {e}")
+                    time.sleep(wait_s)
                     continue
                 logger.error(f"Error fetching holdings: {e}")
                 return None

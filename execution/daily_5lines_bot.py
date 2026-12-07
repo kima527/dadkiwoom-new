@@ -837,6 +837,32 @@ class Daily5LinesBot:
 
     def _fetch_live_price(self, code: str, holdings: Optional[Dict[str, dict]] = None, fallback: float = 0.0) -> float:
         cc = normalize_code(code)
+        real_client = getattr(self.api, "real_client", None)
+        stock_info_api = getattr(real_client, "stock_info_api", None) if real_client is not None else None
+        ka10001 = (
+            getattr(stock_info_api, "basic_stock_information_request_ka10001", None)
+            if stock_info_api is not None
+            else None
+        )
+
+        # 실전 API 어댑터에서는 get_current_price()가 get_account_holdings(/api/dostk/acnt)를 재호출해
+        # 429 레이트 리밋을 유발하므로, 이미 조회한 holdings 가격을 우선 재사용하고 미보유(--dry-run 등)만 ka10001 사용
+        if callable(ka10001):
+            if holdings and cc in holdings:
+                px = float(holdings[cc].get("current_price", 0.0) or 0.0)
+                if px > 0:
+                    return px
+            try:
+                with self._api_lock:
+                    res = ka10001(stock_code=cc)
+                if isinstance(res, dict) and res.get("return_code", 0) in (0, "0", None):
+                    px = _parse_clean_float(res.get("cur_prc"), abs_val=True)
+                    if px and px > 0:
+                        return float(px)
+            except Exception as exc:
+                logger.debug(f"[{cc}] ka10001 현재가 조회 실패(폴백 사용): {exc}")
+            return float(fallback or 0.0)
+
         with self._api_lock:
             if hasattr(self.api, "get_current_price"):
                 try:
