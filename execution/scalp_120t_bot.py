@@ -69,6 +69,8 @@ from execution.order_flow import ExecutionStrengthEngine  # noqa: E402
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code  # noqa: E402
 from MovingAveragelineTraid.execution.strategy_120t_wma60 import (  # noqa: E402
     WMA60TickParams,
+    calculate_tema as calc_tema,
+    calculate_wma,
     evaluate_120t_wma60_entry,
     evaluate_120t_wma60_exit,
 )
@@ -247,6 +249,92 @@ def _normalize_market_name(raw_market: Any) -> str:
     return ""
 
 
+def is_overheated_entry(
+    current_price: float,
+    vwap: float,
+    ma60_120t: float,
+    recent_5m_low: float,
+    max_vwap_disp_pct: float = 2.5,   # VWAP 대비 최대 허용 이격 (+2.5%)
+    max_ma60_disp_pct: float = 2.0,   # 120틱 60이평 대비 최대 허용 이격 (+2.0%)
+    max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (+5.0%)
+) -> Tuple[bool, str]:
+    """1파 수직 급등 꼭지(과열) 진입 여부 판별."""
+    if current_price <= 0:
+        return False, "정상 구간"
+
+    if vwap > 0:
+        vwap_disp = (current_price - vwap) / vwap * 100.0
+        if vwap_disp > max_vwap_disp_pct:
+            return True, f"VWAP 과열 이격(+{vwap_disp:.2f}% > +{max_vwap_disp_pct}%)"
+
+    if ma60_120t > 0:
+        ma60_disp = (current_price - ma60_120t) / ma60_120t * 100.0
+        if ma60_disp > max_ma60_disp_pct:
+            return True, f"120틱 60이평 과열 이격(+{ma60_disp:.2f}% > +{max_ma60_disp_pct}%)"
+
+    if recent_5m_low > 0:
+        surge_5m = (current_price - recent_5m_low) / recent_5m_low * 100.0
+        if surge_5m > max_5m_surge_pct:
+            return True, f"단기 5분 수직급등 피로(+{surge_5m:.2f}% > +{max_5m_surge_pct}%)"
+
+    return False, "정상 구간"
+
+
+def check_120t_entry_filter(
+    df_120t: Optional[pd.DataFrame],
+    max_sma60_disp: float = 2.0,       # 단순60(주황선) 대비 최대 이격 (+2.0%)
+    max_tema_spread: float = 1.5,      # TEMA60(빨강) vs TEMA120(파랑) 최대 이격 (+1.5%)
+    require_tema60_rising: bool = True, # TEMA60 우상향 유지 여부
+    current_price: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """
+    120틱 진입 필터:
+      - True: 진입 허용
+      - False: 진입 차단 (사유 반환)
+    """
+    df_c = _normalize_candle_df(df_120t)
+    if df_c.empty or "close" not in df_c.columns or len(df_c) < 120:
+        n_bars = 0 if df_120t is None else len(df_c) if not df_c.empty else len(df_120t)
+        return False, f"120틱 봉 수 부족({n_bars} < 120)"
+
+    close = pd.to_numeric(df_c["close"], errors="coerce").dropna().astype(float)
+    if len(close) < 120:
+        return False, f"120틱 봉 수 부족({len(close)} < 120)"
+
+    cur = float(current_price) if (current_price is not None and float(current_price) > 0) else float(close.iloc[-1])
+    if cur <= 0:
+        return False, "단순60 계산 불가"
+
+    # 1) 메인 차트: 단순60(주황선) 과열 이격 차단
+    sma60 = float(close.rolling(60).mean().iloc[-1])
+    if not np.isfinite(sma60) or sma60 <= 0:
+        return False, "단순60 계산 불가"
+    disp_sma60 = (cur - sma60) / sma60 * 100.0
+    if disp_sma60 > max_sma60_disp:
+        return False, f"단순60 과열(+{disp_sma60:.2f}% > +{max_sma60_disp}%)"
+
+    # 2) 하단 지표: TEMA60(빨강) vs TEMA120(파랑) 정배열 및 과열 이격 검사
+    tema60 = calc_tema(close, 60)
+    tema120 = calc_tema(close, 120)
+    t60_cur, t60_prev = float(tema60.iloc[-1]), float(tema60.iloc[-2])
+    t120_cur = float(tema120.iloc[-1])
+
+    if not (np.isfinite(t60_cur) and np.isfinite(t60_prev) and np.isfinite(t120_cur)) or t120_cur <= 0:
+        return False, "TEMA 계산 불가"
+
+    if t60_cur <= t120_cur:
+        return False, f"TEMA 역배열(T60:{t60_cur:,.1f} <= T120:{t120_cur:,.1f})"
+
+    if require_tema60_rising and t60_cur <= t60_prev:
+        return False, f"TEMA60 꺾임({t60_prev:,.1f} -> {t60_cur:,.1f})"
+
+    tema_spread = (t60_cur - t120_cur) / t120_cur * 100.0
+    if tema_spread > max_tema_spread:
+        return False, f"TEMA60-120 과열(+{tema_spread:.2f}% > +{max_tema_spread}%)"
+
+    return True, f"통과(SMA60이격:{disp_sma60:+.2f}%, TEMA이격:{tema_spread:+.2f}%)"
+
+
 class MarketIndexFilter:
     """
     별도 선물 API 없이 기존 주식 0B 웹소켓(KODEX 레버리지 122630 / KODEX 코스닥150레버리지 233740)만으로
@@ -258,12 +346,17 @@ class MarketIndexFilter:
         min_warmup_ticks: int = 5,
         drop_3m_threshold_pct: float = -0.5,
         consec_bear_bars: int = 3,
+        vwap_buffer_pct: float = 0.0015,
+        hold_sec: float = 30.0,
     ) -> None:
         self.min_warmup_ticks = max(1, int(min_warmup_ticks))
         self.drop_3m_threshold_pct = -abs(float(drop_3m_threshold_pct))
         self.consec_bear_bars = max(1, int(consec_bear_bars))
+        self.vwap_buffer_pct = max(0.0, float(vwap_buffer_pct))
+        self.hold_sec = max(0.0, float(hold_sec))
         self._lock = threading.RLock()
         self._states: Dict[str, Dict[str, Any]] = {}
+        self._above_since: Dict[str, Optional[float]] = {}
 
     @staticmethod
     def get_proxy_code(market: Optional[str] = None) -> Tuple[str, str]:
@@ -288,7 +381,34 @@ class MarketIndexFilter:
                 "current_1m": None,
             }
             self._states[code] = st
+            self._above_since[code] = None
         return st
+
+    def is_vwap_confirmed(
+        self,
+        proxy_code: str,
+        price: float,
+        vwap: float,
+        now: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """지수 프록시가 VWAP + 여유폭 상단에 hold_sec 이상 연속 안착했는지 확인."""
+        cur_ts = float(time.monotonic() if now is None else now)
+        if vwap <= 0 or price <= 0:
+            return False, "VWAP 데이터 미준비"
+
+        threshold = vwap * (1.0 + self.vwap_buffer_pct)
+        with self._lock:
+            if price >= threshold:
+                since = self._above_since.get(proxy_code)
+                if since is None:
+                    self._above_since[proxy_code] = cur_ts
+                    since = cur_ts
+                elapsed = max(0.0, cur_ts - since)
+                if elapsed >= self.hold_sec:
+                    return True, f"VWAP 안착 완료({elapsed:.0f}s)"
+                return False, f"VWAP 안착 대기중({elapsed:.0f}/{self.hold_sec:.0f}s)"
+            self._above_since[proxy_code] = None
+            return False, f"VWAP 하단(현재:{price:,.0f}, 기준:{threshold:,.1f})"
 
     def on_tick(
         self,
@@ -323,6 +443,8 @@ class MarketIndexFilter:
             st["last_price"] = px
             st["last_ts"] = ts
             st["ticks"].append((ts, px))
+            if st["cum_vol"] > 0:
+                self.is_vwap_confirmed(cc, px, st["cum_pv"] / st["cum_vol"], now=ts)
 
             keep_cutoff = ts - 1800.0
             while len(st["ticks"]) >= 2 and st["ticks"][1][0] <= keep_cutoff:
@@ -416,10 +538,11 @@ class MarketIndexFilter:
                 len(recent_bars) == self.consec_bear_bars
                 and all(float(b["close"]) < float(b["open"]) for b in recent_bars)
             )
+            vwap_ok, vwap_msg = self.is_vwap_confirmed(proxy_code, last_price, vwap, now=ref_ts)
 
         reasons: List[str] = []
-        if vwap > 0 and last_price < vwap:
-            reasons.append("VWAP 하단")
+        if not vwap_ok:
+            reasons.append(vwap_msg)
         if change_3m_pct <= self.drop_3m_threshold_pct:
             reasons.append(f"3분 -0.5% 급락({change_3m_pct:+.2f}%)")
         if three_consec_bear:
@@ -436,6 +559,9 @@ class MarketIndexFilter:
             "tick_count": tick_count,
             "last_price": round(last_price, 2),
             "vwap": round(vwap, 2),
+            "vwap_threshold": round(vwap * (1.0 + self.vwap_buffer_pct), 2),
+            "vwap_confirmed": vwap_ok,
+            "vwap_status": vwap_msg,
             "change_3m_pct": round(change_3m_pct, 3),
             "three_consec_bear_1m": three_consec_bear,
             "reasons": reasons,
@@ -470,6 +596,12 @@ class Scalp120tBot:
         api: Optional[Any] = None,
         enable_ws: bool = True,
         enable_market_filter: bool = True,
+        max_vwap_disp_pct: float = 2.5,
+        max_ma60_disp_pct: float = 2.0,
+        max_5m_surge_pct: float = 5.0,
+        max_sma60_disp: float = 2.0,
+        max_tema_spread: float = 1.5,
+        require_tema60_rising: bool = True,
         state_path: str = DEFAULT_STATE_PATH,
         daily5_state_path: str = DEFAULT_DAILY5_STATE_PATH,
         daily5_plan_path: str = DEFAULT_DAILY5_PLAN_PATH,
@@ -503,6 +635,12 @@ class Scalp120tBot:
         self.api = api if api is not None else RealAPIAdapter()
         self.enable_ws = bool(enable_ws)
         self.enable_market_filter = bool(enable_market_filter)
+        self.max_vwap_disp_pct = float(max_vwap_disp_pct)
+        self.max_ma60_disp_pct = float(max_ma60_disp_pct)
+        self.max_5m_surge_pct = float(max_5m_surge_pct)
+        self.max_sma60_disp = float(max_sma60_disp)
+        self.max_tema_spread = float(max_tema_spread)
+        self.require_tema60_rising = bool(require_tema60_rising)
         self.state_path = state_path
         self.daily5_state_path = daily5_state_path
         self.daily5_plan_path = daily5_plan_path
@@ -536,8 +674,13 @@ class Scalp120tBot:
         self._live_prices: Dict[str, float] = {}
         self._raw_ticks_recent: Dict[str, List[Dict[str, Any]]] = {}
         self._synthetic_accum_vol: Dict[str, int] = {}
+        self._stock_vwap_state: Dict[str, Dict[str, Any]] = {}
         self._ka10003_seeded: Set[str] = set()
         self._v_ref_cache: Dict[str, float] = {}
+        self._last_block_log_ts: Dict[str, float] = {}
+        self._last_overheat_log_ts: Dict[str, float] = {}
+        self._last_120t_filter_log: Dict[str, Tuple[float, str]] = {}
+        self._block_log_throttle_sec: float = 15.0
 
         # 웹소켓 단일 소유 관련 핸들
         self.ws_client: Optional[Any] = None
@@ -1064,6 +1207,12 @@ class Scalp120tBot:
         self._synthetic_accum_vol[cc] = accum_vol
 
         date_s = dt.strftime("%Y%m%d")
+        vw_st = self._stock_vwap_state.get(cc)
+        if vw_st is None or vw_st.get("date") != date_s:
+            vw_st = {"date": date_s, "cum_pv": 0.0, "cum_vol": 0}
+            self._stock_vwap_state[cc] = vw_st
+        vw_st["cum_pv"] += price * qty
+        vw_st["cum_vol"] += qty
 
         tick_for_engines = {
             **tick_data,
@@ -1105,6 +1254,7 @@ class Scalp120tBot:
             "close": price,
             "price": price,
             "volume": qty,
+            "ts": ts,
         })
         if len(hist) > 240:
             del hist[:-240]
@@ -1474,6 +1624,144 @@ class Scalp120tBot:
         }
         return passed, info
 
+    def _log_market_index_block(
+        self,
+        code: str,
+        name: str,
+        market: str,
+        idx_eval: Dict[str, Any],
+        now_ts: float,
+        suffix: str = "",
+    ) -> None:
+        cc = normalize_code(code)
+        last_ts = self._last_block_log_ts.get(cc)
+        if last_ts is None or now_ts < last_ts or (now_ts - last_ts) >= self._block_log_throttle_sec:
+            sfx = f" {suffix}" if suffix else ""
+            logger.info(
+                f"🚫 [{name or cc}({cc}, {market}, 프록시:{idx_eval['proxy_code']})] {idx_eval['reason']}{sfx} "
+                f"(지수현재가:{idx_eval['last_price']:,.0f}, VWAP:{idx_eval['vwap']:,.1f}, 3분:{idx_eval['change_3m_pct']:+.2f}%)"
+            )
+            self._last_block_log_ts[cc] = now_ts
+
+    def _log_overheat_block(
+        self,
+        code: str,
+        name: str,
+        price: float,
+        reason: str,
+        now_ts: float,
+    ) -> None:
+        cc = normalize_code(code)
+        last_ts = self._last_overheat_log_ts.get(cc)
+        if last_ts is None or now_ts < last_ts or (now_ts - last_ts) >= self._block_log_throttle_sec:
+            logger.info(f"🔥 [{name or cc}({cc})] OVERHEAT_BLOCK: {reason} (현재가:{price:,.0f}원)")
+            self._last_overheat_log_ts[cc] = now_ts
+
+    def _log_120t_entry_block(self, code: str, name: str, filter_msg: str, now_ts: float) -> None:
+        cc = normalize_code(code)
+        msg_tag = str(filter_msg or "").split("(")[0].strip()
+        prev = self._last_120t_filter_log.get(cc)
+        if prev is None or prev[1] != msg_tag or now_ts < prev[0] or (now_ts - prev[0]) >= self._block_log_throttle_sec:
+            logger.info(f"🚫 [{name or cc}({cc})] 120T_OVERHEAT_BLOCK: {filter_msg}")
+            self._last_120t_filter_log[cc] = (now_ts, msg_tag)
+
+    def _compute_overheat_metrics(
+        self,
+        code: str,
+        df_120t: Optional[pd.DataFrame],
+        df_1m: Optional[pd.DataFrame],
+        now_dt: datetime,
+        now_ts: float,
+    ) -> Tuple[float, float, float]:
+        """후보 종목의 (당일 VWAP, 120틱 60이평, 최근 5분 저점) 산출."""
+        cc = normalize_code(code)
+        today_ymd = now_dt.strftime("%Y%m%d")
+        vwap_val = 0.0
+        ma60_val = 0.0
+        low_candidates: List[float] = []
+
+        # 1) 1분봉 기준 당일 VWAP & 최근 5분 저점
+        df1 = _normalize_candle_df(df_1m)
+        if not df1.empty and "close" in df1.columns:
+            today_df1 = df1
+            has_time_meta = False
+            if isinstance(df1.index, pd.DatetimeIndex):
+                has_time_meta = True
+                mask_today = df1.index.strftime("%Y%m%d") == today_ymd
+                today_df1 = df1[mask_today]
+            elif "time" in df1.columns:
+                t_parsed = pd.to_datetime(df1["time"], errors="coerce")
+                if t_parsed.notna().any():
+                    has_time_meta = True
+                    today_df1 = df1[t_parsed.dt.strftime("%Y%m%d") == today_ymd]
+            elif "date" in df1.columns:
+                d_str = df1["date"].astype(str).str.replace("-", "").str.replace("/", "").str[:8]
+                if (d_str.str.len() == 8).any():
+                    has_time_meta = True
+                    today_df1 = df1[d_str == today_ymd]
+
+            if not has_time_meta:
+                today_df1 = df1
+
+            if not today_df1.empty:
+                if "volume" in today_df1.columns:
+                    vol_s = today_df1["volume"].fillna(0.0).astype(float)
+                    cls_s = today_df1["close"].astype(float)
+                    valid_v = (vol_s > 0) & (cls_s > 0)
+                    if valid_v.any():
+                        v_sum = float(vol_s[valid_v].sum())
+                        if v_sum > 0:
+                            vwap_val = float((cls_s[valid_v] * vol_s[valid_v]).sum() / v_sum)
+
+                low_col = "low" if "low" in today_df1.columns else "close"
+                low_s = pd.to_numeric(today_df1[low_col].tail(5), errors="coerce").dropna()
+                low_s = low_s[low_s > 0]
+                if not low_s.empty:
+                    low_candidates.append(float(low_s.min()))
+
+        if vwap_val <= 0:
+            vw_st = self._stock_vwap_state.get(cc)
+            if vw_st and vw_st.get("date") == today_ymd and float(vw_st.get("cum_vol", 0) or 0) > 0:
+                vwap_val = float(vw_st["cum_pv"]) / float(vw_st["cum_vol"])
+
+        # 최근 5분(300초) 실시간 0B 틱 저점 병합
+        for tk in self._raw_ticks_recent.get(cc, []):
+            tk_ts = tk.get("ts")
+            tk_px = float(tk.get("price", 0.0) or 0.0)
+            if tk_px <= 0:
+                continue
+            if tk_ts is not None:
+                if (now_ts - 300.0) <= float(tk_ts) <= now_ts:
+                    low_candidates.append(tk_px)
+            else:
+                t_str = str(tk.get("time") or "")
+                if t_str[:10].replace("-", "") == today_ymd:
+                    try:
+                        t_dt = datetime.strptime(t_str[:19], "%Y-%m-%d %H:%M:%S")
+                        if 0.0 <= (now_dt - t_dt).total_seconds() <= 300.0:
+                            low_candidates.append(tk_px)
+                    except ValueError:
+                        pass
+
+        # 2) 120틱 60이평 (WMA60)
+        df120 = _normalize_candle_df(df_120t)
+        if df120.empty and cc in self.data_managers:
+            bars = list(self.data_managers[cc].candles_120t)
+            if bars:
+                df120 = _normalize_candle_df(pd.DataFrame(bars))
+        if not df120.empty and "close" in df120.columns and len(df120) >= 60:
+            if "wma60" in df120.columns:
+                w60 = pd.to_numeric(df120["wma60"], errors="coerce").dropna()
+            else:
+                w60 = calculate_wma(df120["close"].astype(float), 60).dropna()
+            if not w60.empty:
+                val = float(w60.iloc[-1])
+                if np.isfinite(val) and val > 0:
+                    ma60_val = val
+
+        recent_5m_low = min(low_candidates) if low_candidates else 0.0
+        return vwap_val, ma60_val, recent_5m_low
+
     def evaluate_entry_candidate(
         self,
         code: str,
@@ -1526,10 +1814,7 @@ class Scalp120tBot:
         if self.enable_market_filter:
             idx_eval = self.market_index_filter.evaluate(market=mkt, now_dt=now, now_ts=ts)
             if idx_eval.get("blocked"):
-                logger.info(
-                    f"🚫 [{name or cc}({cc}, {mkt}, 프록시:{idx_eval['proxy_code']})] {idx_eval['reason']} "
-                    f"(지수현재가:{idx_eval['last_price']:,.0f}, VWAP:{idx_eval['vwap']:,.1f}, 3분:{idx_eval['change_3m_pct']:+.2f}%)"
-                )
+                self._log_market_index_block(cc, name, mkt, idx_eval, now_ts=ts)
                 return {
                     "should_buy": False,
                     "code": cc,
@@ -1537,6 +1822,29 @@ class Scalp120tBot:
                     "market_index": idx_eval,
                     "reason": idx_eval["reason"],
                 }
+
+        # 과열 추격 매수 방지 가드 (VWAP 이격 / 120틱 60이평 이격 / 5분 급등)
+        vwap_val, ma60_val, low_5m_val = self._compute_overheat_metrics(
+            cc, df_120t=df_120t, df_1m=df_1m, now_dt=now, now_ts=ts
+        )
+        overheated, overheat_reason = is_overheated_entry(
+            current_price=price,
+            vwap=vwap_val,
+            ma60_120t=ma60_val,
+            recent_5m_low=low_5m_val,
+            max_vwap_disp_pct=self.max_vwap_disp_pct,
+            max_ma60_disp_pct=self.max_ma60_disp_pct,
+            max_5m_surge_pct=self.max_5m_surge_pct,
+        )
+        if overheated:
+            self._log_overheat_block(cc, name, price, overheat_reason, now_ts=ts)
+            return {
+                "should_buy": False,
+                "code": cc,
+                "market": mkt,
+                "overheat_reason": overheat_reason,
+                "reason": f"OVERHEAT_BLOCK: {overheat_reason}",
+            }
 
         # 필터 1: 2분봉/일봉 급등관문선 상단 위치
         gate_ok, gate_msg = self.check_macro_theme_gate_above(price, df_2m=df_2m, df_daily=df_daily)
@@ -1571,6 +1879,24 @@ class Scalp120tBot:
                 ),
             }
 
+        # 기존 매수 조건 충족 후 최종 120틱 진입 필터 검사
+        ok_120t, filter_msg = check_120t_entry_filter(
+            df_120t,
+            max_sma60_disp=self.max_sma60_disp,
+            max_tema_spread=self.max_tema_spread,
+            require_tema60_rising=self.require_tema60_rising,
+            current_price=price,
+        )
+        if not ok_120t:
+            self._log_120t_entry_block(cc, name, filter_msg, now_ts=ts)
+            return {
+                "should_buy": False,
+                "code": cc,
+                "market": mkt,
+                "filter_msg": filter_msg,
+                "reason": f"120T_OVERHEAT_BLOCK: {filter_msg}",
+            }
+
         # 목표 상단 변곡기준선 (+0.8% ~ +4.0% 구간 내 가장 가까운 gijun_line / gate_line)
         target_pivot, pivot_src = self.extract_target_pivot_line(
             price,
@@ -1593,7 +1919,8 @@ class Scalp120tBot:
             "target_pivot_source": pivot_src,
             "rvp_60s": f3_info.get("rvp_60s"),
             "accel_3s": f3_info.get("accel_3s"),
-            "reason": f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / 3초가속={f3_info.get('accel_3s')}",
+            "filter_msg": filter_msg,
+            "reason": f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / 3초가속={f3_info.get('accel_3s')} | {filter_msg}",
         }
 
     # -----------------------------------------------------------------------
@@ -2365,6 +2692,16 @@ class Scalp120tBot:
                         self.condition_picks[cc]["active"] = False
                 continue
 
+            # 미보유 상태: 불필요한 ka10003/현재가/차트 REST 호출 전에 지수 필터부터 선검사 + 15초 로그 스로틀
+            if self.enable_market_filter:
+                mkt = self._resolve_stock_market(cc)
+                idx_eval = self.market_index_filter.evaluate(market=mkt, now_dt=now, now_ts=ts)
+                if idx_eval.get("blocked"):
+                    self._log_market_index_block(
+                        cc, nm, mkt, idx_eval, now_ts=ts, suffix="(차트 폴링 생략)"
+                    )
+                    continue
+
             live_px = float(self._live_prices.get(cc, 0.0) or cand.get("price", 0.0) or 0.0)
             if live_px <= 0 and hasattr(self.api, "get_current_price"):
                 with self._api_lock:
@@ -2399,6 +2736,15 @@ class Scalp120tBot:
             live_px = float(cand.get("live_px", 0.0) or 0.0)
             if live_px <= 0:
                 continue
+
+            if self.enable_market_filter:
+                mkt = self._resolve_stock_market(cc)
+                idx_eval = self.market_index_filter.evaluate(market=mkt, now_dt=now, now_ts=ts)
+                if idx_eval.get("blocked"):
+                    self._log_market_index_block(
+                        cc, cand.get("name", cc), mkt, idx_eval, now_ts=ts, suffix="(차트 폴링 생략)"
+                    )
+                    continue
 
             df_daily = self._get_daily_df(cc)
             df_2m = self._get_2m_df(cc)
@@ -2475,6 +2821,12 @@ def main() -> None:
         action="store_true",
         help="시장 지수 프록시(122630/233740) 진입 차단 필터 비활성화 (기본값 False: 필터 활성화)",
     )
+    parser.add_argument("--max-vwap-disp-pct", type=float, default=2.5, help="VWAP 대비 최대 허용 이격(%%, 기본 2.5)")
+    parser.add_argument("--max-ma60-disp-pct", type=float, default=2.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 2.0)")
+    parser.add_argument("--max-5m-surge-pct", type=float, default=5.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 5.0)")
+    parser.add_argument("--max-sma60-disp", type=float, default=2.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 2.0)")
+    parser.add_argument("--max-tema-spread", type=float, default=1.5, help="120틱 TEMA60-TEMA120 최대 허용 이격(%%, 기본 1.5)")
+    parser.add_argument("--no-require-tema60-rising", action="store_true", help="TEMA60 우상향 유지 필수 조건 해제")
     parser.add_argument("--once", action="store_true", help="1사이클만 실행 후 종료")
     parser.add_argument("--interval", type=float, default=1.0, help="루프 주기(초, 기본 1.0)")
     args = parser.parse_args()
@@ -2514,6 +2866,12 @@ def main() -> None:
             condition_name=args.condition_name,
             enable_ws=not args.no_ws,
             enable_market_filter=not args.disable_market_filter,
+            max_vwap_disp_pct=args.max_vwap_disp_pct,
+            max_ma60_disp_pct=args.max_ma60_disp_pct,
+            max_5m_surge_pct=args.max_5m_surge_pct,
+            max_sma60_disp=args.max_sma60_disp,
+            max_tema_spread=args.max_tema_spread,
+            require_tema60_rising=not args.no_require_tema60_rising,
         )
         bot.run_loop(interval_sec=args.interval, once=args.once)
     finally:
