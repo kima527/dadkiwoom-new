@@ -14,13 +14,14 @@ scalp_120t_bot.py - 일봉 5대선 봇(daily_5lines_bot.py)과 충돌 없이 병
 3. 120틱 진입·청산·리스크 규칙:
    - 진입(골든타임 기본 09:03~10:30, CLI 조정 가능):
      1) 2분봉/일봉 급등관문선 상단 위치
-     2) 120틱 기준선/세력선 눌림 반등 OR strategy_120t_wma60 순차돌파 충족
+     2) 120틱 단순 10-60 골든크로스(SMA10 > SMA60) 신규 돌파 충족
      3) order_flow ExecutionStrengthEngine rvp_60s >= 120% AND tick_acceleration_agent 3초 체결 가속도 충족
    - 청산:
-     1) +1.5% 도달 시 50% 반분할 익절 + 잔여 50% 본전 보호선(+0.3%) 가동 후 120틱 WMA60 기울기 반전/데드크로스 시 전량 청산
-     2) 비상 칼손절: -1.0% 도달 시 즉시 시장가 손절
-     3) 타임컷: 진입 후 240초(4분) 경과 시점까지 +0.5% 미도달 시 즉시 시장가 탈출
-     4) 오버나잇 금지: 15:15:00 미청산 전량 시장가 강제 청산
+     1) 매수 체결 시점 손절라인 고정: entry_stop_price = max(테마급등관문선, entry_price * 0.98) (-2.0% 상한)
+     2) 최우선 칼손절: 현재가 < entry_stop_price 이탈 시 즉시 전량 시장가 손절
+     3) 수익(+0.5%) 도달 전에는 관문선(손절라인) 위에서 매도 금지 (휩쏘 방어)
+     4) 수익(+0.5%) 확보 이후에는 120틱 단순 10-60 데드크로스(SMA10 < SMA60) 시 추세 전량 익절
+     5) 오버나잇 금지: 15:15:00 미청산 전량 시장가 강제 청산
    - 일일 서킷 브레이커: 당일 누적 손실 <= -2.0% 또는 연속 3회 손절 시 신규 매수 중단 및 자동 종료.
 4. 내장 틱 레코더 & 안전 기본값:
    - WS 0B/0D 원시 틱 및 120틱 완성봉 -> .tmp/tick_cache/YYYYMMDD/{code}_120t.jsonl 기록.
@@ -59,20 +60,12 @@ if os.path.exists(_real_cfg_path) and "config" not in sys.modules:
     sys.modules["config"] = _real_cfg_mod
     _real_spec.loader.exec_module(_real_cfg_mod)
 
-from execution.indicators import (  # noqa: E402
-    calculate_120t_tema_indicators,
-    calculate_theme_gate_high,
-    calculate_theme_gate_line,
-    calculate_theme_gijun_line,
-)
+from execution.indicators import calculate_theme_gate_line  # noqa: E402
 from execution.order_flow import ExecutionStrengthEngine  # noqa: E402
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code  # noqa: E402
 from MovingAveragelineTraid.execution.strategy_120t_wma60 import (  # noqa: E402
-    WMA60TickParams,
     calculate_tema as calc_tema,
     calculate_wma,
-    evaluate_120t_wma60_entry,
-    evaluate_120t_wma60_exit,
 )
 from data_manager import RealtimeDataManager  # noqa: E402
 from tick_acceleration_agent import MIN_TICK_COUNT_3S, TickAccelerationEngine  # noqa: E402
@@ -335,6 +328,49 @@ def check_120t_entry_filter(
     return True, f"통과(SMA60이격:{disp_sma60:+.2f}%, TEMA이격:{tema_spread:+.2f}%)"
 
 
+def compute_entry_stop_price(entry_price: float, gate_line_at_entry: float = 0.0) -> float:
+    """매수 체결 시점 손절라인 고정 (관문선 vs -2.0% 중 높은 가격, 진입가 이상 비지지 관문선은 제외)."""
+    ep = float(entry_price or 0.0)
+    if not np.isfinite(ep) or ep <= 0:
+        return 0.0
+    gl = float(gate_line_at_entry or 0.0)
+    if not np.isfinite(gl) or gl <= 0 or gl >= ep:
+        gl = 0.0
+    return max(gl, ep * 0.98)
+
+
+def check_exit_signal(
+    cur_price: float,
+    entry_price: float,
+    entry_stop_price: float,
+    max_profit_pct: float,
+    is_sma_dc: bool = False,
+    **kwargs: Any,
+) -> Tuple[bool, str]:
+    """
+    120틱 보유 포지션 청산 신호 판별:
+      1) cur_price < entry_stop_price -> 최우선 관문선/(-2%) 칼손절
+      2) max_profit_pct < 0.5 -> 관문선 위 휩쏘 매도 금지
+      3) max_profit_pct >= 0.5 and is_sma_dc -> 단순10-60 데드크로스 추세 익절
+    """
+    profit_pct = ((cur_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    dc_active = bool(kwargs["is_tema_dc"]) if "is_tema_dc" in kwargs else bool(is_sma_dc)
+
+    # 1) 최우선 칼손절: 테마급등관문선(또는 -2% 상한) 이탈 시 즉시 매도
+    if entry_stop_price > 0 and cur_price < entry_stop_price:
+        return True, f"관문선 칼손절({cur_price:,.0f} < {entry_stop_price:,.0f}, {profit_pct:+.2f}%)"
+
+    # 2) 수익(+0.5%) 도달 전에는 관문선 위에서 매도 금지 (휩쏘 방어)
+    if max_profit_pct < 0.5:
+        return False, "관문선 지지 중(매도 금지)"
+
+    # 3) 수익 확보 이후에는 단순 10-60 데드크로스로 추세 익절
+    if dc_active:
+        return True, f"수익 구간 단순10-60 DC 익절({profit_pct:+.2f}%)"
+
+    return False, "수익 구간 보유 유지"
+
+
 class MarketIndexFilter:
     """
     별도 선물 API 없이 기존 주식 0B 웹소켓(KODEX 레버리지 122630 / KODEX 코스닥150레버리지 233740)만으로
@@ -584,7 +620,7 @@ class Scalp120tBot:
         min_accel_3s: int = MIN_TICK_COUNT_3S,
         tp1_pct: float = 1.5,
         bep_floor_pct: float = 0.3,
-        hard_sl_pct: float = 1.0,
+        hard_sl_pct: float = 2.0,
         time_cut_sec: float = 240.0,
         time_cut_min_pct: float = 0.5,
         daily_loss_limit_pct: float = -2.0,
@@ -608,7 +644,7 @@ class Scalp120tBot:
         universe_path: str = DEFAULT_UNIVERSE_PATH,
         tick_cache_dir: str = DEFAULT_TICK_CACHE_DIR,
         log_dir: str = DEFAULT_LOG_DIR,
-        wma_params: Optional[WMA60TickParams] = None,
+        wma_params: Optional[Any] = None,
     ) -> None:
         if (not HAS_REAL_API or RealAPIAdapter is None) and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_API_ERR}")
@@ -647,7 +683,7 @@ class Scalp120tBot:
         self.universe_path = universe_path
         self.tick_cache_dir = tick_cache_dir
         self.log_dir = log_dir
-        self.wma_params = wma_params or WMA60TickParams(require_gate_break=False, use_xray_filter=False)
+        self.wma_params = wma_params
 
         self._api_lock = threading.RLock()
         self._state_lock = threading.RLock()
@@ -707,6 +743,7 @@ class Scalp120tBot:
             "loss_count": 0,
             "circuit_breaker_triggered": False,
             "circuit_breaker_reason": "",
+            "last_entry_gc_key": "",
             "trade_history": [],
         }
 
@@ -1390,132 +1427,53 @@ class Scalp120tBot:
                 return _normalize_candle_df(pd.DataFrame(local_bars))
         return pd.DataFrame()
 
-    def _get_completed_120t_close(
-        self,
-        cc: str,
-        pos: Dict[str, Any],
-        df_120t: Optional[pd.DataFrame] = None,
-    ) -> Optional[float]:
-        """가장 최근 120틱 완성봉(진행중 미완성 버퍼 제외)의 종가를 반환합니다."""
-        if df_120t is not None and not df_120t.empty:
-            df_c = _normalize_candle_df(df_120t)
-            if not df_c.empty and "is_completed" in df_c.columns:
-                df_c = df_c[df_c["is_completed"].astype(bool)]
-            if not df_c.empty and "close" in df_c.columns:
-                val = float(df_c["close"].iloc[-1])
-                return val if val > 0 else None
-
-        dm = self.data_managers.get(cc)
-        if dm is not None and len(dm.candles_120t) > 0:
-            entry_cnt = pos.get("_entry_120t_count")
-            entry_last_tm = pos.get("_entry_120t_last_time")
-            last_bar = dm.candles_120t[-1]
-            has_new_bar = (
-                (entry_cnt is None and entry_last_tm is None)
-                or (len(dm.candles_120t) > int(entry_cnt or 0))
-                or (last_bar.get("time") != entry_last_tm)
-            )
-            if has_new_bar:
-                val = float(last_bar.get("close", 0.0) or 0.0)
-                return val if val > 0 else None
-
-        if hasattr(self.api, "get_120t_candles"):
-            df_rest = self._get_cached_df(self._t120_cache, cc, ttl_sec=2.0, fetcher=self.api.get_120t_candles)
-            if not df_rest.empty and "close" in df_rest.columns:
-                df_done = df_rest.iloc[:-1] if (getattr(self.api, "real_client", None) is not None and len(df_rest) >= 2) else df_rest
-                if getattr(self.api, "real_client", None) is not None and len(df_rest) < 2:
-                    df_done = pd.DataFrame()
-                if not df_done.empty and "is_completed" in df_done.columns:
-                    df_done = df_done[df_done["is_completed"].astype(bool)]
-                if not df_done.empty:
-                    entry_at = str(pos.get("entry_at") or "").replace("T", " ").strip()
-                    if entry_at and "time" in df_done.columns and getattr(self.api, "real_client", None) is not None:
-                        last_tm = str(df_done["time"].iloc[-1] or "").strip()
-                        if last_tm and len(last_tm) >= 19 and last_tm[:19] < entry_at[:19]:
-                            return None
-                    val = float(df_done["close"].iloc[-1])
-                    return val if val > 0 else None
-        return None
-
     # -----------------------------------------------------------------------
     # 3중 진입 필터 & 신호 평가
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def extract_target_pivot_line(
+    def extract_entry_gate_line(
         entry_price: float,
         df_120t: Optional[pd.DataFrame] = None,
         df_2m: Optional[pd.DataFrame] = None,
         df_daily: Optional[pd.DataFrame] = None,
-        min_pct: float = 0.8,
-        max_pct: float = 4.0,
-    ) -> Tuple[Optional[float], str]:
+    ) -> Tuple[float, str]:
         """
-        진입가 대비 +0.8% ~ +4.0% 구간 내 가장 가까운 상단 변곡기준선(gijun_line/gate_line)을 탐색합니다.
-        반환: (target_pivot_line, source_tag) 또는 (None, "")
+        매수 체결 시점의 지지 테마급등관문선(theme_gate < entry_price) 중 가장 높은 값을 반환합니다.
         """
         ep = float(entry_price or 0.0)
-        if ep <= 0:
-            return None, ""
-        low_bound = ep * (1.0 + float(min_pct) / 100.0)
-        high_bound = ep * (1.0 + float(max_pct) / 100.0)
+        if not np.isfinite(ep) or ep <= 0:
+            return 0.0, ""
         candidates: List[Tuple[float, str]] = []
-
-        def _collect_col(df_in: pd.DataFrame, col: str, label: str) -> None:
-            if col not in df_in.columns:
-                return
-            s = pd.to_numeric(df_in[col], errors="coerce").dropna()
-            if s.empty:
-                return
-            val = float(s.iloc[-1])
-            if np.isfinite(val) and low_bound <= val <= high_bound:
-                candidates.append((val, label))
 
         for tf_label, raw_df in (("120t", df_120t), ("2m", df_2m), ("daily", df_daily)):
             df_c = _normalize_candle_df(raw_df)
             if df_c.empty:
                 continue
-            for col in (
-                "gijun_line",
-                "gate_line",
-                "theme_gijun",
-                "theme_gate",
-                "theme_gate_high",
-                "wma_gate",
-                "wma_gate_high",
-                "prev_theme_gijun",
-                "prev_theme_gate",
-            ):
-                _collect_col(df_c, col, f"{tf_label}:{col}")
-
-            if "close" not in df_c.columns:
-                continue
-            if tf_label == "120t" and len(df_c) >= 62:
-                ind_120 = calculate_120t_tema_indicators(df_c, current_price=None)
-                for col in (
-                    "theme_gijun",
-                    "prev_theme_gijun",
-                    "theme_gate",
-                    "prev_theme_gate",
-                    "theme_gate_high",
-                    "wma_gate",
-                    "wma_gate_high",
-                ):
-                    _collect_col(ind_120, col, f"{tf_label}:{col}")
-            else:
-                if len(df_c) >= 21:
-                    ind_g = calculate_theme_gate_line(df_c, p1=5, p2=20)
-                    _collect_col(ind_g, "theme_gate", f"{tf_label}:theme_gate")
-                    ind_gh = calculate_theme_gate_high(df_c, p1=5, p2=20)
-                    _collect_col(ind_gh, "theme_gate_high", f"{tf_label}:theme_gate_high")
-                if len(df_c) >= 62:
-                    ind_gj = calculate_theme_gijun_line(df_c, p_fast=5, p_mid=20, p_slow=60)
-                    _collect_col(ind_gj, "theme_gijun", f"{tf_label}:theme_gijun")
+            found_val: Optional[float] = None
+            for col in ("theme_gate", "gate_line"):
+                if col in df_c.columns:
+                    s = pd.to_numeric(df_c[col], errors="coerce").dropna()
+                    if not s.empty:
+                        v = float(s.iloc[-1])
+                        if np.isfinite(v) and 0 < v < ep:
+                            found_val = v
+                            break
+            if found_val is None and "close" in df_c.columns and len(df_c) >= 21:
+                ind_g = calculate_theme_gate_line(df_c, p1=5, p2=20)
+                if not ind_g.empty and "theme_gate" in ind_g.columns:
+                    s = pd.to_numeric(ind_g["theme_gate"], errors="coerce").dropna()
+                    if not s.empty:
+                        v = float(s.iloc[-1])
+                        if np.isfinite(v) and 0 < v < ep:
+                            found_val = v
+            if found_val is not None:
+                candidates.append((found_val, f"{tf_label}:theme_gate"))
 
         if not candidates:
-            return None, ""
-        best_val, best_lbl = min(candidates, key=lambda x: x[0])
-        return round(float(best_val), 2), best_lbl
+            return 0.0, ""
+        best_val, best_src = max(candidates, key=lambda x: x[0])
+        return round(float(best_val), 2), best_src
 
     @staticmethod
     def check_macro_theme_gate_above(
@@ -1551,44 +1509,113 @@ class Scalp120tBot:
         return True, f"급등관문선 상단({passed_lbl})"
 
     @staticmethod
-    def check_120t_gijun_seryek_pullback(
+    def _extract_sma10_60_series(
         df_120t: Optional[pd.DataFrame],
-        current_price: float,
-        touch_tol_pct: float = 0.8,
+        cur_px: float = 0.0,
+    ) -> Tuple[pd.DataFrame, Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]:
+        """120틱 DataFrame에서 단순 10이평·단순 60이평 및 종가 시계열을 추출합니다."""
+        df_work = _normalize_candle_df(df_120t)
+        if df_work.empty:
+            return df_work, None, None, None
+
+        close_s: Optional[pd.Series] = None
+        s10_s: Optional[pd.Series] = None
+        s60_s: Optional[pd.Series] = None
+
+        if "close" in df_work.columns and len(df_work) >= 62:
+            df_work = df_work.copy()
+            if cur_px and cur_px > 0:
+                df_work.iat[-1, df_work.columns.get_loc("close")] = float(cur_px)
+            close_num = pd.to_numeric(df_work["close"], errors="coerce")
+            valid_mask = close_num.notna()
+            if int(valid_mask.sum()) >= 62:
+                df_work = df_work.loc[valid_mask].reset_index(drop=True)
+                close_s = close_num.loc[valid_mask].astype(float).reset_index(drop=True)
+                s10_s = close_s.rolling(10).mean()
+                s60_s = close_s.rolling(60).mean()
+        elif "sma10" in df_work.columns and "sma60" in df_work.columns and len(df_work) >= 2:
+            df_work = df_work.copy()
+            s10_s = pd.to_numeric(df_work["sma10"], errors="coerce")
+            s60_s = pd.to_numeric(df_work["sma60"], errors="coerce")
+            if "close" in df_work.columns:
+                close_s = pd.to_numeric(df_work["close"], errors="coerce").astype(float)
+                if cur_px and cur_px > 0 and len(close_s) > 0:
+                    close_s.iloc[-1] = float(cur_px)
+
+        return df_work, s10_s, s60_s, close_s
+
+    @classmethod
+    def evaluate_120t_sma10_60_gc(
+        cls,
+        df_120t: Optional[pd.DataFrame],
+        current_price: Optional[float] = None,
+        gc_lookback_bars: int = 2,
+    ) -> Tuple[bool, str, str]:
+        """
+        필터 2: 120틱 단순 10-60 골든크로스(SMA10 > SMA60) 진입 신호 판별.
+          - SMA10 > SMA60 정배열 상태 & 최근 gc_lookback_bars(기본 0~2봉) 이내 신규 골든크로스 발생
+          - SMA10 비꺾임(cur_s10 >= prev_s10) 및 현재가 >= SMA60 지지 확인
+        반환: (통과 여부, 사유, 골든크로스 봉 dedup key)
+        """
+        cp = float(current_price) if (current_price is not None and float(current_price) > 0) else 0.0
+        df_work, s10_s, s60_s, close_s = cls._extract_sma10_60_series(df_120t, cur_px=cp)
+        if s10_s is None or s60_s is None or len(s10_s) < 2:
+            n_bars = len(df_work) if not df_work.empty else 0
+            return False, f"120틱 봉 부족({n_bars} < 62)", ""
+
+        cur_s10, prev_s10 = float(s10_s.iloc[-1]), float(s10_s.iloc[-2])
+        cur_s60, prev_s60 = float(s60_s.iloc[-1]), float(s60_s.iloc[-2])
+        cur_px = cp if cp > 0 else (float(close_s.iloc[-1]) if close_s is not None and len(close_s) > 0 else cur_s10)
+
+        if not (np.isfinite(cur_s10) and np.isfinite(cur_s60) and np.isfinite(prev_s10) and np.isfinite(prev_s60)) or cur_s60 <= 0:
+            return False, "단순10-60 계산 불가", ""
+
+        if cur_s10 <= cur_s60:
+            return False, f"단순10-60 역배열(S10:{cur_s10:,.1f} <= S60:{cur_s60:,.1f})", ""
+
+        gc_idx: Optional[int] = None
+        last_idx = len(s10_s) - 1
+        max_back = max(0, int(gc_lookback_bars))
+        for k in range(last_idx, max(0, last_idx - max_back - 1), -1):
+            sk10, sk60 = float(s10_s.iloc[k]), float(s60_s.iloc[k])
+            sp10, sp60 = float(s10_s.iloc[k - 1]), float(s60_s.iloc[k - 1])
+            if not (np.isfinite(sk10) and np.isfinite(sk60) and np.isfinite(sp10) and np.isfinite(sp60)) or sp60 <= 0:
+                break
+            if sk10 <= sk60:
+                break
+            if sp10 <= sp60 and sk10 > sk60:
+                gc_idx = k
+                break
+
+        if gc_idx is None:
+            return False, f"단순10-60 신규 GC 미충족(최근 {max_back + 1}봉 내 교차 없음)", ""
+
+        if cur_s10 < prev_s10:
+            return False, f"단순10 기울기 꺾임({prev_s10:,.1f}->{cur_s10:,.1f})", ""
+
+        if cur_px < cur_s60:
+            return False, f"현재가({cur_px:,.0f}) < 단순60({cur_s60:,.1f})", ""
+
+        bars_ago = last_idx - gc_idx
+        t_gc = str(df_work["time"].iloc[gc_idx]).strip() if "time" in df_work.columns else ""
+        ref_px = round(float(close_s.iloc[gc_idx]), 2) if close_s is not None and len(close_s) > gc_idx else round(cur_s10, 2)
+        gc_key = f"SMA10_60|{t_gc or ref_px}|{round(float(s60_s.iloc[gc_idx]), 2)}"
+        return True, f"120틱 단순10-60 GC({bars_ago}봉전, S10:{cur_s10:,.1f}>S60:{cur_s60:,.1f})", gc_key
+
+    @classmethod
+    def check_120t_sma10_60_entry(
+        cls,
+        df_120t: Optional[pd.DataFrame],
+        current_price: Optional[float] = None,
+        gc_lookback_bars: int = 2,
     ) -> Tuple[bool, str]:
-        """
-        필터 2 경로 A: 120틱 기준선(theme_gijun) 또는 세력선(theme_seryek) ±0.8% 눌림 후 양봉 반등 확인.
-        """
-        df_c = _normalize_candle_df(df_120t)
-        if df_c.empty or len(df_c) < 62:
-            return False, "120틱 봉 부족"
-        ind = calculate_120t_tema_indicators(df_c, current_price=current_price)
-        if ind.empty or len(ind) < 3:
-            return False, "120틱 지표 산출 불가"
-
-        last = ind.iloc[-1]
-        prev = ind.iloc[-2]
-        cur_open = float(last.get("open", current_price) or current_price)
-        prev_close = float(prev.get("close", current_price) or current_price)
-        is_rebound_candle = (current_price > cur_open) and (current_price >= prev_close)
-        if not is_rebound_candle:
-            return False, "양봉 반등 미확인"
-
-        recent = ind.tail(3)
-        for col, label in (("theme_seryek", "120틱 세력선"), ("theme_gijun", "120틱 기준선")):
-            raw_lvl = last.get(col, np.nan)
-            if pd.isna(raw_lvl):
-                continue
-            lvl = float(raw_lvl)
-            if lvl <= 0:
-                continue
-            lows = pd.to_numeric(recent["low"], errors="coerce").dropna()
-            if lows.empty:
-                continue
-            touched = bool(((lows >= lvl * (1.0 - touch_tol_pct / 100.0)) & (lows <= lvl * (1.0 + touch_tol_pct / 100.0))).any())
-            if touched and current_price >= lvl:
-                return True, f"{label}({lvl:,.0f}원) 눌림 반등"
-        return False, "기준선/세력선 눌림 반등 미충족"
+        """필터 2: 120틱 단순 10-60 골든크로스 매수 신호 판별 (사유 반환 래퍼)."""
+        ok, msg, _ = cls.evaluate_120t_sma10_60_gc(
+            df_120t=df_120t,
+            current_price=current_price,
+            gc_lookback_bars=gc_lookback_bars,
+        )
+        return ok, msg
 
     def check_order_flow_and_accel(
         self,
@@ -1851,20 +1878,14 @@ class Scalp120tBot:
         if not gate_ok:
             return {"should_buy": False, "code": cc, "reason": f"[필터1 미달] {gate_msg}"}
 
-        # 필터 2: 120틱 기준선/세력선 눌림 반등 OR strategy_120t_wma60 순차돌파
-        pullback_ok, pullback_msg = self.check_120t_gijun_seryek_pullback(df_120t, current_price=price)
-        wma_res = evaluate_120t_wma60_entry(
-            df_120t=_normalize_candle_df(df_120t),
-            current_price=price,
-            params=self.wma_params,
-            df_2m=_normalize_candle_df(df_2m),
-            ticks=self._raw_ticks_recent.get(cc),
-        )
-        wma_ok = bool(wma_res.get("should_buy", False))
-        if not (pullback_ok or wma_ok):
-            return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {pullback_msg} / {wma_res.get('reason', '')}"}
+        # 필터 2: 120틱 단순 10-60 골든크로스 (SMA10 > SMA60)
+        sma_gc_ok, sma_gc_msg, entry_gc_key = self.evaluate_120t_sma10_60_gc(df_120t, current_price=price)
+        if not sma_gc_ok:
+            return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {sma_gc_msg}"}
+        if entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or ""):
+            return {"should_buy": False, "code": cc, "reason": f"[필터2 중복차단] 동일 단순10-60 GC 파동 기매매({entry_gc_key})"}
 
-        trigger_tag = pullback_msg if pullback_ok else str(wma_res.get("reason") or "120틱 WMA60 순차돌파")
+        trigger_tag = sma_gc_msg
 
         # 필터 3: order_flow RVP_60s >= 120% AND TickAcceleration 3초 가속도
         f3_ok, f3_info = self.check_order_flow_and_accel(cc, df_1m=df_1m, now_ts=ts)
@@ -1897,13 +1918,13 @@ class Scalp120tBot:
                 "reason": f"120T_OVERHEAT_BLOCK: {filter_msg}",
             }
 
-        # 목표 상단 변곡기준선 (+0.8% ~ +4.0% 구간 내 가장 가까운 gijun_line / gate_line)
-        target_pivot, pivot_src = self.extract_target_pivot_line(
+        gate_line_at_entry, gate_line_src = self.extract_entry_gate_line(
             price,
             df_120t=df_120t,
             df_2m=df_2m,
             df_daily=df_daily,
         )
+        entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_line_at_entry)
 
         return {
             "should_buy": True,
@@ -1915,12 +1936,14 @@ class Scalp120tBot:
             "tick_pct": round(tick_pct, 4),
             "trigger": trigger_tag,
             "gate_msg": gate_msg,
-            "target_pivot_line": target_pivot,
-            "target_pivot_source": pivot_src,
+            "gate_line_at_entry": gate_line_at_entry,
+            "gate_line_source": gate_line_src,
+            "entry_stop_price": entry_stop_price,
+            "entry_gc_key": entry_gc_key,
             "rvp_60s": f3_info.get("rvp_60s"),
             "accel_3s": f3_info.get("accel_3s"),
             "filter_msg": filter_msg,
-            "reason": f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / 3초가속={f3_info.get('accel_3s')} | {filter_msg}",
+            "reason": f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / 3초가속={f3_info.get('accel_3s')} | {filter_msg} | 손절선:{entry_stop_price:,.0f}원",
         }
 
     # -----------------------------------------------------------------------
@@ -1941,6 +1964,35 @@ class Scalp120tBot:
             logger.warning(f"⚠️ [{cc}] 1슬롯 예산 부족 (budget={budget:,.0f}원, orderable={orderable:,.0f}원, 현재가={price:,.0f}원)")
             return None
 
+        cached_120t = self._t120_cache.get(cc, (0.0, None))[1]
+        cached_2m = self._m2_cache.get(cc, (0.0, None))[1]
+        cached_daily = self._daily_cache.get(cc, (0.0, None))[1]
+        if (cached_120t is None or (isinstance(cached_120t, pd.DataFrame) and cached_120t.empty)) and cc in self.data_managers:
+            bars = list(self.data_managers[cc].candles_120t)
+            if bars:
+                cached_120t = pd.DataFrame(bars)
+
+        raw_gate = signal.get("gate_line_at_entry")
+        gate_src = str(signal.get("gate_line_source") or ("signal" if raw_gate is not None else ""))
+        if raw_gate is not None:
+            gate_line_at_entry = float(raw_gate or 0.0)
+        else:
+            gate_line_at_entry, gate_src = self.extract_entry_gate_line(
+                price,
+                df_120t=cached_120t,
+                df_2m=cached_2m,
+                df_daily=cached_daily,
+            )
+
+        raw_stop = signal.get("entry_stop_price")
+        if raw_stop is not None and float(raw_stop or 0.0) > 0:
+            entry_stop_price = float(raw_stop)
+        else:
+            entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_line_at_entry)
+
+        bull_now, _, _ = self._eval_sma10_60_series(cached_120t, cur_px=price)
+        init_s10_60_armed = bool(bull_now)
+
         sig_name = signal.get("name") or cc
         sig_reason = signal.get("reason", "")
         mode_tag = "[DRY-RUN]" if self.dry_run else "[LIVE]"
@@ -1948,7 +2000,7 @@ class Scalp120tBot:
             ord_no = f"DRY_SCALP_BUY_{cc}_{now.strftime('%H%M%S')}"
             logger.info(
                 f"💻 {mode_tag} [120틱 매수] {sig_name}({cc}) {qty}주 @ {price:,.0f}원 "
-                f"(예산:{budget:,.0f}원, 가용현금:{orderable:,.0f}원) | {sig_reason}"
+                f"(예산:{budget:,.0f}원, 가용현금:{orderable:,.0f}원, 손절선:{entry_stop_price:,.0f}원) | {sig_reason}"
             )
         else:
             with self._api_lock:
@@ -1957,34 +2009,13 @@ class Scalp120tBot:
                 logger.error(f"❌ [LIVE 120틱 매수 실패] {sig_name}({cc}) {qty}주")
                 return None
             logger.info(
-                f"🚀 {mode_tag} [120틱 매수 발송] {sig_name}({cc}) {qty}주 @ 시장가 | 주문:{ord_no} | {sig_reason}"
+                f"🚀 {mode_tag} [120틱 매수 발송] {sig_name}({cc}) {qty}주 @ 시장가 | 주문:{ord_no} | 손절선:{entry_stop_price:,.0f}원 | {sig_reason}"
             )
-
-        target_pivot = signal.get("target_pivot_line")
-        pivot_src = str(signal.get("target_pivot_source") or "")
-        if target_pivot is None:
-            cached_120t = self._t120_cache.get(cc, (0.0, None))[1]
-            cached_2m = self._m2_cache.get(cc, (0.0, None))[1]
-            cached_daily = self._daily_cache.get(cc, (0.0, None))[1]
-            if (cached_120t is None or (isinstance(cached_120t, pd.DataFrame) and cached_120t.empty)) and cc in self.data_managers:
-                bars = list(self.data_managers[cc].candles_120t)
-                if bars:
-                    cached_120t = pd.DataFrame(bars)
-            target_pivot, pivot_src = self.extract_target_pivot_line(
-                price,
-                df_120t=cached_120t,
-                df_2m=cached_2m,
-                df_daily=cached_daily,
-            )
-
-        dm = self.data_managers.get(cc)
-        entry_120t_count = len(dm.candles_120t) if dm is not None else 0
-        entry_120t_last_time = dm.candles_120t[-1].get("time") if (dm is not None and dm.candles_120t) else None
 
         entry_notional = float(qty * price)
         pos = {
             "code": cc,
-            "name": signal.get("name") or cc,
+            "name": sig_name,
             "qty": qty,
             "orig_qty": qty,
             "entry_price": price,
@@ -1993,20 +2024,17 @@ class Scalp120tBot:
             "entry_at": now.isoformat(timespec="seconds"),
             "max_price": price,
             "max_profit_pct": 0.0,
-            "target_pivot_line": float(target_pivot) if target_pivot and float(target_pivot) > 0 else None,
-            "target_pivot_source": pivot_src,
-            "pivot_state": "IDLE" if (target_pivot and float(target_pivot) > 0) else None,
-            "pivot_test_started_at": None,
-            "pivot_test_high": None,
-            "pivot_broken_at": None,
+            "gate_line_at_entry": round(float(gate_line_at_entry), 2) if gate_line_at_entry > 0 else 0.0,
+            "gate_line_source": gate_src,
+            "entry_stop_price": round(float(entry_stop_price), 2) if entry_stop_price > 0 else 0.0,
+            "entry_gc_key": str(signal.get("entry_gc_key") or ""),
+            "sma10_60_armed": init_s10_60_armed,
             "half_sold": False,
             "bep_armed": False,
             "bep_floor_pct": self.bep_floor_pct,
             "partial_realized_won": 0.0,
             "exit_state": "OPEN",
             "pending_sell": None,
-            "_entry_120t_count": entry_120t_count,
-            "_entry_120t_last_time": entry_120t_last_time,
             "order_no": ord_no,
             "trigger": signal.get("trigger", ""),
         }
@@ -2034,6 +2062,8 @@ class Scalp120tBot:
             "name": pos["name"],
             "qty": qty,
             "price": price,
+            "gate_line_at_entry": pos.get("gate_line_at_entry", 0.0),
+            "entry_stop_price": pos.get("entry_stop_price", 0.0),
             "budget": round(budget, 2),
             "order_no": ord_no,
             "reason": signal.get("reason", ""),
@@ -2129,6 +2159,8 @@ class Scalp120tBot:
                 self.state["circuit_breaker_reason"] = breaker_reason
                 logger.error(f"🛑 [일일 서킷 브레이커 발동] {breaker_reason} ➔ 금일 신규 매수 영구 중단 및 종료!")
 
+            if pos.get("entry_gc_key"):
+                self.state["last_entry_gc_key"] = str(pos["entry_gc_key"])
             self.state["position"] = None
             self._save_state()
 
@@ -2352,34 +2384,63 @@ class Scalp120tBot:
         self._save_state()
         return None
 
-    def _check_wma60_reversal_exit(
+    @classmethod
+    def _eval_sma10_60_series(
+        cls,
+        df_120t: Optional[pd.DataFrame],
+        cur_px: float = 0.0,
+    ) -> Tuple[Optional[bool], bool, bool]:
+        """
+        120틱 DataFrame에서 단순 10이평 vs 단순 60이평 상태(is_bull_now, dc_bar, had_bull_before)를 추출합니다.
+        """
+        df_work, s10_s, s60_s, _ = cls._extract_sma10_60_series(df_120t, cur_px=cur_px)
+        if df_work.empty:
+            return None, False, False
+
+        if s10_s is not None and s60_s is not None and len(s10_s) >= 2:
+            cur_s10, prev_s10 = float(s10_s.iloc[-1]), float(s10_s.iloc[-2])
+            cur_s60, prev_s60 = float(s60_s.iloc[-1]), float(s60_s.iloc[-2])
+            if np.isfinite(cur_s10) and np.isfinite(cur_s60) and cur_s60 > 0:
+                is_bull_now = cur_s10 >= cur_s60
+                dc_bar = bool(
+                    np.isfinite(prev_s10)
+                    and np.isfinite(prev_s60)
+                    and prev_s60 > 0
+                    and prev_s10 >= prev_s60
+                    and cur_s10 < cur_s60
+                )
+                had_bull_before = bool(((s10_s >= s60_s) & (s60_s > 0)).iloc[:-1].any())
+                return is_bull_now, dc_bar, had_bull_before
+
+        for col in ("is_sma_dc", "is_sma10_60_dc", "is_tema_dc"):
+            if col in df_work.columns and len(df_work) > 0 and bool(df_work[col].iloc[-1]):
+                return False, True, True
+        return None, False, False
+
+    def _check_sma10_60_dc(
         self,
         cc: str,
         cur_px: float,
-        entry_px: float,
-        holding_sec: float,
-        max_profit_pct: float,
+        pos: Dict[str, Any],
         df_120t: Optional[pd.DataFrame] = None,
-    ) -> Optional[str]:
-        """120틱 WMA60 기울기 반전 또는 WMA20-60 데드크로스 여부를 점검합니다."""
+    ) -> bool:
+        """120틱 차트 기준 단순 10-60 데드크로스(SMA10 < SMA60) 여부를 점검합니다."""
         df_exit = _normalize_candle_df(df_120t)
         if df_exit.empty:
             df_exit = self._get_120t_df(cc)
         if df_exit.empty:
-            return None
-        wma_exit = evaluate_120t_wma60_exit(
-            df_120t=df_exit,
-            current_price=cur_px,
-            buy_price=entry_px,
-            params=self.wma_params,
-            target_m_line=None,
-            tema_sl=None,
-            holding_seconds=max(holding_sec, 181.0),
-            max_profit_pct=max_profit_pct,
-        )
-        if wma_exit.get("should_sell"):
-            return str(wma_exit.get("reason", "") or "WMA60 하락반전")
-        return None
+            return False
+
+        is_bull_now, dc_bar, had_bull_before = self._eval_sma10_60_series(df_exit, cur_px=cur_px)
+        if is_bull_now is None:
+            return False
+        if is_bull_now:
+            pos["sma10_60_armed"] = True
+            return False
+        had_armed = pos.get("sma10_60_armed")
+        if had_armed is None:
+            return bool(dc_bar or had_bull_before)
+        return bool(dc_bar or had_armed)
 
     def evaluate_position_exit(
         self,
@@ -2392,15 +2453,11 @@ class Scalp120tBot:
         """
         보유 중인 1슬롯 단타 포지션 청산 규칙 평가 및 주문 집행:
           1) 15:15:00 이후 오버나잇 방지 전량 강제 시장가 청산
-          2) -1.0% 비상 칼손절
-          3) pos["target_pivot_line"] 존재 시 '변곡기준선 돌파 시도 후 실패/이탈 청산':
-             - cur_px >= target_pivot_line * 0.998 -> PIVOT_TESTING (pivot_test_started_at, pivot_test_high)
-             - PIVOT_TESTING 중 ① cur_px < target_pivot_line & 고점 대비 -0.5% 이상 반락 OR ② 60초 경과 미돌파
-               -> EXIT_PIVOT_BREAKOUT_FAIL 전량 시장가 매도
-             - 120틱 완성봉 종가 >= target_pivot_line * 1.003 안착 -> PIVOT_BROKEN 전환 홀딩
-             - PIVOT_BROKEN 후 cur_px < target_pivot_line * 0.998 이탈 OR WMA60 반전 -> 전량 시장가 청산
-             - 240초 타임컷(PIVOT_BROKEN 이전 +0.5% 미도달 시) 유지
-          4) target_pivot_line 미존재 시 폴백: 240초 타임컷 / +1.5% 반분할 + +0.3% BEP / WMA60 반전
+          2) 매수 체결 시점 고정 손절라인: entry_stop_price = max(gate_line_at_entry, entry_price * 0.98)
+          3) check_exit_signal 기반 전량 청산:
+             - cur_px < entry_stop_price -> 관문선 칼손절 즉시 매도
+             - max_profit_pct < 0.5 -> 관문선 위 휩쏘 매도 금지
+             - max_profit_pct >= 0.5 & 120틱 단순 10-60 DC -> 추세 전량 익절
         """
         pos = self.state.get("position")
         if not pos:
@@ -2431,15 +2488,16 @@ class Scalp120tBot:
         pos["max_price"] = max_px
         pos["max_profit_pct"] = round(max_profit_pct, 4)
 
+        entry_stop_price = float(pos.get("entry_stop_price") or 0.0)
+        if entry_stop_price <= 0:
+            gate_at_entry = float(pos.get("gate_line_at_entry") or 0.0)
+            entry_stop_price = compute_entry_stop_price(entry_px, gate_line_at_entry=gate_at_entry)
+            if entry_stop_price > 0:
+                pos["entry_stop_price"] = round(entry_stop_price, 2)
+
         # --live PENDING 주문이 이미 진행 중이면 중복 매도 없이 체결/잔고 확인 우선 수행
         if (not self.dry_run) and isinstance(pos.get("pending_sell"), dict) and pos["pending_sell"].get("order_no"):
             return self._reconcile_live_pending_sell(pos, cur_px=cur_px, now=now, ts=ts, holdings=holdings)
-
-        holding_sec = max(0.0, ts - float(pos.get("entry_time", ts) or ts))
-        half_sold = bool(pos.get("half_sold", False))
-        bep_armed = bool(pos.get("bep_armed", False))
-        bep_floor = float(pos.get("bep_floor_pct", self.bep_floor_pct) or self.bep_floor_pct)
-        pivot_px = float(pos.get("target_pivot_line") or 0.0)
 
         avail_qty = self._resolve_sellable_qty(pos, holdings=holdings)
         if avail_qty <= 0:
@@ -2455,116 +2513,27 @@ class Scalp120tBot:
             sell_qty = avail_qty
             exit_type = "FORCE_EOD_1515"
             sell_reason = f"🕒 [15:15 오버나잇 금지 강제청산] 잔여 전량 시장가 청산 ({ret_pct:+.2f}%)"
+        else:
+            # 2) 최우선 손절 이탈 시 즉시 평가, 관문선 위면 수익 +0.5% 이후 단순 10-60 DC 확인
+            is_sma_dc = False
+            if (entry_stop_price <= 0 or cur_px >= entry_stop_price) and (max_profit_pct >= 0.5 or df_120t is not None):
+                is_sma_dc = self._check_sma10_60_dc(cc, cur_px, pos, df_120t=df_120t)
 
-        # 2) 비상 칼손절 (-1.0%)
-        elif ret_pct <= -self.hard_sl_pct:
-            sell_qty = avail_qty
-            exit_type = "STOP_LOSS_HARD_1PCT"
-            sell_reason = f"🚨 [비상 칼손절 -{self.hard_sl_pct:.1f}%] {cur_px:,.0f}원 ({ret_pct:+.2f}%)"
-
-        # 3) 목표 상단 변곡기준선(target_pivot_line) 돌파 시도 · 실패 · 안착 추세 홀딩 구조
-        elif pivot_px > 0:
-            pivot_state = str(pos.get("pivot_state") or "IDLE").upper()
-            if pivot_state not in ("IDLE", "PIVOT_TESTING", "PIVOT_BROKEN"):
-                pivot_state = "IDLE"
-
-            # 3-A) IDLE -> PIVOT_TESTING 시작 (target_pivot_line * 0.998 이상 도달 시)
-            if pivot_state == "IDLE" and cur_px >= pivot_px * 0.998:
-                pivot_state = "PIVOT_TESTING"
-                pos["pivot_state"] = "PIVOT_TESTING"
-                pos["pivot_test_started_at"] = ts
-                pos["pivot_test_high"] = cur_px
-                logger.info(
-                    f"🎯 [{cc}] 변곡기준선 돌파 시도 시작(PIVOT_TESTING): 현재가 {cur_px:,.0f}원 >= 기준선*0.998({pivot_px * 0.998:,.1f}원, 목표:{pivot_px:,.0f}원)"
-                )
-
-            if pivot_state == "PIVOT_TESTING":
-                prev_test_high = float(pos.get("pivot_test_high") or cur_px)
-                test_high = max(prev_test_high, cur_px)
-                pos["pivot_test_high"] = test_high
-                if pos.get("pivot_test_started_at") is None:
-                    pos["pivot_test_started_at"] = ts
-
-                # 120틱 완성봉 종가가 target_pivot_line * 1.003 이상 안착 시 PIVOT_BROKEN 전환
-                completed_close = self._get_completed_120t_close(cc, pos, df_120t=df_120t)
-                if completed_close is not None and completed_close >= pivot_px * 1.003:
-                    pivot_state = "PIVOT_BROKEN"
-                    pos["pivot_state"] = "PIVOT_BROKEN"
-                    pos["pivot_broken_at"] = ts
-                    logger.info(
-                        f"🚀 [{cc}] 변곡기준선 120틱 완성봉 안착(PIVOT_BROKEN): 종가 {completed_close:,.0f}원 >= {pivot_px * 1.003:,.1f}원 ➔ 추세 홀딩"
-                    )
-
-            if pivot_state == "PIVOT_BROKEN":
-                # 돌파 안착 이후: target_pivot_line * 0.998 지지 이탈 OR 120틱 WMA60 반전 시 전량 청산
-                if cur_px < pivot_px * 0.998:
-                    sell_qty = avail_qty
-                    exit_type = "EXIT_PIVOT_SUPPORT_LOSS"
-                    sell_reason = (
-                        f"📉 [변곡기준선 안착 후 지지 이탈] 현재가 {cur_px:,.0f}원 < 기준선*0.998({pivot_px * 0.998:,.1f}원, 기준선:{pivot_px:,.0f}원, {ret_pct:+.2f}%)"
-                    )
+            should_exit, exit_msg = check_exit_signal(
+                cur_price=cur_px,
+                entry_price=entry_px,
+                entry_stop_price=entry_stop_price,
+                max_profit_pct=max_profit_pct,
+                is_sma_dc=is_sma_dc,
+            )
+            if should_exit:
+                sell_qty = avail_qty
+                if entry_stop_price > 0 and cur_px < entry_stop_price:
+                    exit_type = "STOP_LOSS_GATE"
+                    sell_reason = f"🚨 {exit_msg}"
                 else:
-                    wma_reason = self._check_wma60_reversal_exit(cc, cur_px, entry_px, holding_sec, max_profit_pct, df_120t=df_120t)
-                    if wma_reason:
-                        sell_qty = avail_qty
-                        exit_type = "WMA60_REVERSAL_OR_DC"
-                        sell_reason = f"📉 [안착 후 120틱 추세반전 청산] {wma_reason}"
-            else:
-                if pivot_state == "PIVOT_TESTING":
-                    test_high = float(pos.get("pivot_test_high") or cur_px)
-                    test_started = float(pos.get("pivot_test_started_at") or ts)
-                    test_elapsed = max(0.0, ts - test_started)
-                    pullback_fail = (cur_px < pivot_px) and (cur_px <= test_high * 0.995)
-                    timeout_fail = (test_elapsed >= 60.0) and (cur_px <= pivot_px)
-                    if pullback_fail:
-                        dd_pct = ((cur_px - test_high) / test_high) * 100.0 if test_high > 0 else 0.0
-                        sell_qty = avail_qty
-                        exit_type = "EXIT_PIVOT_BREAKOUT_FAIL"
-                        sell_reason = (
-                            f"⚡ [변곡기준선 돌파 실패(고점 반락)] {cur_px:,.0f}원 < 기준선 {pivot_px:,.0f}원 "
-                            f"(테스트고점 {test_high:,.0f}원 대비 {dd_pct:+.2f}%, {ret_pct:+.2f}%)"
-                        )
-                    elif timeout_fail:
-                        sell_qty = avail_qty
-                        exit_type = "EXIT_PIVOT_BREAKOUT_FAIL"
-                        sell_reason = (
-                            f"⏱️ [변곡기준선 돌파 실패(60초 미돌파)] {test_elapsed:.0f}s 경과 현재가 {cur_px:,.0f}원 <= 기준선 {pivot_px:,.0f}원 ({ret_pct:+.2f}%)"
-                        )
-
-                # 240초 타임컷은 변곡기준선 모드에서도 미안착 구간에 동일 유지
-                if sell_qty == 0 and holding_sec >= self.time_cut_sec and ret_pct < self.time_cut_min_pct:
-                    sell_qty = avail_qty
-                    exit_type = "TIME_CUT_240S"
-                    sell_reason = f"⏱️ [240초 타임컷] {holding_sec:.0f}s 경과 수익률 {ret_pct:+.2f}% < +{self.time_cut_min_pct:.1f}%"
-
-        # 4) 폴백 모드 (target_pivot_line 미존재 시 기존 +1.5% 반분할 + +0.3% BEP / WMA60 유지)
-        elif (not half_sold) and holding_sec >= self.time_cut_sec and ret_pct < self.time_cut_min_pct:
-            sell_qty = avail_qty
-            exit_type = "TIME_CUT_240S"
-            sell_reason = f"⏱️ [240초 타임컷] {holding_sec:.0f}s 경과 수익률 {ret_pct:+.2f}% < +{self.time_cut_min_pct:.1f}%"
-
-        elif (not half_sold) and ret_pct >= self.tp1_pct:
-            if avail_qty >= 2:
-                sell_qty = avail_qty // 2
-                is_partial = True
-                exit_type = "PARTIAL_TP_1_5PCT"
-                sell_reason = f"💰 [+{self.tp1_pct:.1f}% 반분할 익절 50%] {sell_qty}주 @ {cur_px:,.0f}원 (+{ret_pct:.2f}%), BEP +{bep_floor:.1f}% 가동"
-            else:
-                sell_qty = avail_qty
-                exit_type = "TAKE_PROFIT_1_5PCT_SINGLE"
-                sell_reason = f"💰 [+{self.tp1_pct:.1f}% 소량 전량익절] {sell_qty}주 @ {cur_px:,.0f}원 (+{ret_pct:.2f}%)"
-
-        elif half_sold:
-            if bep_armed and ret_pct <= bep_floor:
-                sell_qty = avail_qty
-                exit_type = "TAKE_PROFIT_BEP_0_3PCT"
-                sell_reason = f"🛡️ [본전 보호선 +{bep_floor:.1f}% 익절] 잔여 {sell_qty}주 @ {cur_px:,.0f}원 ({ret_pct:+.2f}%)"
-            else:
-                wma_reason = self._check_wma60_reversal_exit(cc, cur_px, entry_px, holding_sec, max_profit_pct, df_120t=df_120t)
-                if wma_reason:
-                    sell_qty = avail_qty
-                    exit_type = "WMA60_REVERSAL_OR_DC"
-                    sell_reason = f"📉 [120틱 추세반전 청산] {wma_reason}"
+                    exit_type = "TAKE_PROFIT_SMA10_60_DC"
+                    sell_reason = f"🎯 {exit_msg}"
 
         if sell_qty <= 0 or not sell_reason:
             self._save_state()
