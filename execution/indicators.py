@@ -1055,6 +1055,137 @@ def calculate_daily_seryek_gijun_lines(
     }
 
 
+def evaluate_daily_5lines_priority(
+    df_daily: Optional[pd.DataFrame],
+    current_price: Optional[float] = None,
+    as_of_date: Optional[str] = None,
+    prep_band_pct: float = -3.0,
+) -> Dict[str, Any]:
+    """
+    일봉 차트 5대선 우선순위 평가:
+      1) 일봉 급등관문고가선(theme_gate_high)을 시원하게 통과했는지
+      2) 일봉 기준선(theme_gijun)·세력선(theme_seryek)을 통과(PASSED)했거나 통과 준비(PREPARING: [-3%, 0%]) 중인지
+    등급: S_TRIPLE_BREAK > A_GATE_AND_PREP > B_GATE_HIGH_ONLY > C_PARTIAL > NONE
+    """
+    empty: Dict[str, Any] = {
+        "score": 0.0,
+        "tier": "NONE",
+        "gate_high": 0.0,
+        "gijun": 0.0,
+        "seryek": 0.0,
+        "gate_high_broken": False,
+        "gate_high_dist_pct": -999.0,
+        "gijun_status": "NONE",
+        "seryek_status": "NONE",
+        "dist_gijun_pct": -999.0,
+        "dist_seryek_pct": -999.0,
+        "reason": "일봉 데이터 부족",
+    }
+    if df_daily is None or len(df_daily) < 20:
+        return empty
+
+    df_d = df_daily.copy()
+    df_d = df_d.rename(columns={c: str(c).lower() for c in df_d.columns})
+    if "close" not in df_d.columns:
+        return empty
+    if "high" not in df_d.columns:
+        df_d["high"] = df_d["close"]
+    if "date" in df_d.columns:
+        df_d = df_d.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+
+    today_str = (as_of_date or datetime.now().strftime("%Y%m%d")).replace("-", "").replace("/", "").strip()[:8]
+    if current_price is not None and _finite_pos(current_price) > 0:
+        cp = float(current_price)
+        last_dt = str(df_d["date"].iloc[-1]).replace("-", "").replace("/", "").strip()[:8] if "date" in df_d.columns else ""
+        if "date" in df_d.columns and last_dt != today_str:
+            new_row = {col: df_d[col].iloc[-1] for col in df_d.columns}
+            new_row["date"] = today_str
+            new_row["close"] = cp
+            new_row["high"] = max(float(new_row.get("high") or cp), cp)
+            df_d = pd.concat([df_d, pd.DataFrame([new_row])], ignore_index=True)
+        else:
+            df_d.loc[df_d.index[-1], "close"] = cp
+            df_d.loc[df_d.index[-1], "high"] = max(float(df_d["high"].iloc[-1] or cp), cp)
+
+    gh_df = calculate_theme_gate_high(df_d, p1=5, p2=20)
+    gate_high = _finite_pos(gh_df["theme_gate_high"].iloc[-1]) if "theme_gate_high" in gh_df.columns else 0.0
+
+    sg = calculate_daily_seryek_gijun_lines(df_d, current_price=current_price, as_of_date=today_str)
+    cur = _finite_pos(sg.get("close")) or _finite_pos(df_d["close"].iloc[-1])
+    if cur <= 0:
+        return empty
+
+    gijun = _finite_pos(sg.get("gijun"))
+    seryek = _finite_pos(sg.get("seryek"))
+    dist_g = float(sg.get("dist_gijun_pct", -999.0)) if gijun > 0 else -999.0
+    dist_s = float(sg.get("dist_seryek_pct", -999.0)) if seryek > 0 else -999.0
+    gate_high_broken = bool(gate_high > 0 and cur > gate_high)
+    gate_high_dist = ((cur - gate_high) / gate_high * 100.0) if gate_high > 0 else -999.0
+
+    def _line_status(line_val: float, dist_pct: float) -> str:
+        if line_val <= 0:
+            return "NONE"
+        if dist_pct > 0.0:
+            return "PASSED"
+        if dist_pct >= float(prep_band_pct):
+            return "PREPARING"
+        return "BELOW"
+
+    g_stat = _line_status(gijun, dist_g)
+    s_stat = _line_status(seryek, dist_s)
+
+    def _prep_bonus(dist_pct: float) -> float:
+        return max(0.0, min(1.0, (dist_pct - float(prep_band_pct)) / max(abs(float(prep_band_pct)), 0.5)))
+
+    score = 0.0
+    tier = "NONE"
+    tags = []
+    if gate_high_broken:
+        # 급등관문고가선 시원한 돌파 (+0.5% 이상이면 풀 가산)
+        clean_margin = min(1.0, max(0.0, gate_high_dist / 1.5))
+        score += 45.0 + 10.0 * clean_margin
+        tags.append(f"일봉관문고가돌파(+{gate_high_dist:.1f}%)")
+    if g_stat == "PASSED":
+        score += 22.5
+        tags.append("기준선돌파")
+    elif g_stat == "PREPARING":
+        score += 12.0 + 8.0 * _prep_bonus(dist_g)
+        tags.append(f"기준선임박({dist_g:+.1f}%)")
+
+    if s_stat == "PASSED":
+        score += 22.5
+        tags.append("세력선돌파")
+    elif s_stat == "PREPARING":
+        score += 12.0 + 8.0 * _prep_bonus(dist_s)
+        tags.append(f"세력선임박({dist_s:+.1f}%)")
+
+    if gate_high_broken and g_stat == "PASSED" and s_stat == "PASSED":
+        tier = "S_TRIPLE_BREAK"
+    elif gate_high_broken and (g_stat in ("PASSED", "PREPARING") or s_stat in ("PASSED", "PREPARING")):
+        tier = "A_GATE_AND_PREP"
+    elif gate_high_broken:
+        tier = "B_GATE_HIGH_ONLY"
+    elif g_stat in ("PASSED", "PREPARING") or s_stat in ("PASSED", "PREPARING"):
+        tier = "C_PARTIAL"
+    else:
+        tier = "NONE"
+
+    return {
+        "score": round(min(100.0, score), 1),
+        "tier": tier,
+        "gate_high": round(gate_high, 2),
+        "gijun": round(gijun, 2),
+        "seryek": round(seryek, 2),
+        "gate_high_broken": gate_high_broken,
+        "gate_high_dist_pct": round(gate_high_dist, 2),
+        "gijun_status": g_stat,
+        "seryek_status": s_stat,
+        "dist_gijun_pct": round(dist_g, 2) if gijun > 0 else -999.0,
+        "dist_seryek_pct": round(dist_s, 2) if seryek > 0 else -999.0,
+        "reason": " + ".join(tags) if tags else "일봉 5대선 미돌파",
+    }
+
+
 def evaluate_daily_gate_high_supply_setup(
     df_daily: Optional[pd.DataFrame],
     current_price: Optional[float] = None,

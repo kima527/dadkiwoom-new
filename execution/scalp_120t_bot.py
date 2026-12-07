@@ -60,8 +60,11 @@ if os.path.exists(_real_cfg_path) and "config" not in sys.modules:
     sys.modules["config"] = _real_cfg_mod
     _real_spec.loader.exec_module(_real_cfg_mod)
 
-from execution.indicators import calculate_theme_gate_line  # noqa: E402
-from execution.order_flow import ExecutionStrengthEngine  # noqa: E402
+from execution.indicators import (  # noqa: E402
+    calculate_theme_gate_line,
+    evaluate_daily_5lines_priority,
+)
+from execution.order_flow import ExecutionStrengthEngine, get_session_info  # noqa: E402
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code  # noqa: E402
 from MovingAveragelineTraid.execution.strategy_120t_wma60 import (  # noqa: E402
     calculate_tema as calc_tema,
@@ -106,6 +109,8 @@ MARKET_INDEX_PROXY_SET: Set[str] = set(MARKET_INDEX_PROXY_CODES)
 
 DEFAULT_ENTRY_START = dtime(9, 3, 0)
 DEFAULT_ENTRY_END = dtime(10, 30, 0)
+DEFAULT_EVICTION_START = dtime(10, 0, 0)
+DEFAULT_BREAKING_ENTRY_END = dtime(14, 20, 0)
 FORCE_EXIT_TIME = dtime(15, 15, 0)
 
 REST_QUIET_MORNING = (dtime(9, 0, 0), dtime(9, 2, 0))
@@ -628,6 +633,12 @@ class Scalp120tBot:
         pending_sell_timeout_sec: float = 5.0,
         entry_start_time: Any = DEFAULT_ENTRY_START,
         entry_end_time: Any = DEFAULT_ENTRY_END,
+        breaking_entry_end_time: Any = DEFAULT_BREAKING_ENTRY_END,
+        allow_live_breaking: bool = False,
+        enable_discovery_worker: bool = False,
+        eviction_start_time: Any = DEFAULT_EVICTION_START,
+        t120_rest_ttl_sec: float = 15.0,
+        enable_eviction: bool = True,
         condition_name: str = DEFAULT_CONDITION_NAME,
         api: Optional[Any] = None,
         enable_ws: bool = True,
@@ -666,6 +677,12 @@ class Scalp120tBot:
 
         self.entry_start_time = parse_hhmm_time(entry_start_time, DEFAULT_ENTRY_START)
         self.entry_end_time = parse_hhmm_time(entry_end_time, DEFAULT_ENTRY_END)
+        self.breaking_entry_end_time = parse_hhmm_time(breaking_entry_end_time, DEFAULT_BREAKING_ENTRY_END)
+        self.allow_live_breaking = bool(allow_live_breaking)
+        self.enable_discovery_worker = bool(enable_discovery_worker)
+        self.eviction_start_time = parse_hhmm_time(eviction_start_time, DEFAULT_EVICTION_START)
+        self.t120_rest_ttl_sec = max(1.0, float(t120_rest_ttl_sec))
+        self.enable_eviction = bool(enable_eviction)
         self.condition_name = str(condition_name or "").strip()
 
         self.api = api if api is not None else RealAPIAdapter()
@@ -698,17 +715,24 @@ class Scalp120tBot:
         self.data_managers: Dict[str, RealtimeDataManager] = {}
         self.market_index_filter = MarketIndexFilter()
 
-        # 실시간 조건검색 편입 후보 풀 ({code: {...}})
+        # 실시간 조건검색 / 외부 Tier-1 주입 후보 풀 ({code: {...}})
         self.condition_picks: Dict[str, Dict[str, Any]] = {}
+        self.priority_picks: Dict[str, Dict[str, Any]] = {}
         self._name_cache: Dict[str, str] = {}
         self._market_cache: Dict[str, str] = self._load_universe_market_map()
         self._ka10099_master_loaded: bool = False
         self._daily_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
+        self._daily_5line_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._m2_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._m1_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._t120_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._live_prices: Dict[str, float] = {}
         self._raw_ticks_recent: Dict[str, List[Dict[str, Any]]] = {}
+        self._bar_120t_ts: Dict[str, deque] = {}
+        self._last_ws_tick_ts: Dict[str, float] = {}
+        self._ws_bar_count: Dict[str, int] = {}
+        self._rest_120t_seeded: Set[str] = set()
+        self._evicted_cooldowns: Dict[str, float] = {}
         self._synthetic_accum_vol: Dict[str, int] = {}
         self._stock_vwap_state: Dict[str, Dict[str, Any]] = {}
         self._ka10003_seeded: Set[str] = set()
@@ -721,6 +745,7 @@ class Scalp120tBot:
         # 웹소켓 단일 소유 관련 핸들
         self.ws_client: Optional[Any] = None
         self.ws_thread: Optional[threading.Thread] = None
+        self.discovery_worker: Optional[Any] = None
         self.should_stop: bool = False
         self._breaker_cancel_done: bool = False
 
@@ -744,6 +769,7 @@ class Scalp120tBot:
             "circuit_breaker_triggered": False,
             "circuit_breaker_reason": "",
             "last_entry_gc_key": "",
+            "recent_exit_cooldowns": {},
             "trade_history": [],
         }
 
@@ -1016,16 +1042,148 @@ class Scalp120tBot:
                 return True
         return False
 
+    @staticmethod
+    def _tier_priority_rank(catalyst_tier: str) -> int:
+        tier_u = str(catalyst_tier or "BASE").upper()
+        if tier_u == "BREAKING_CATALYST":
+            return 3
+        if tier_u in ("TIER_1", "HOT_FLOW"):
+            return 2
+        if tier_u == "BLOCKED":
+            return -1
+        return 1
+
+    def _get_active_pick_meta(self, code: str) -> Optional[Dict[str, Any]]:
+        """priority_picks와 condition_picks 중 활성 메타데이터를 병합해 반환."""
+        cc = normalize_code(code)
+        with self._cond_lock:
+            prio = self.priority_picks.get(cc)
+            cond = self.condition_picks.get(cc)
+            prio_active = bool(prio and prio.get("active"))
+            cond_active = bool(cond and cond.get("active"))
+            if not prio_active and not cond_active:
+                return None
+            merged: Dict[str, Any] = {}
+            if cond_active:
+                merged.update(cond)
+            if prio_active:
+                for k, v in prio.items():
+                    if k not in merged or v not in (None, "", 0, 0.0, False):
+                        merged[k] = v
+                if not merged.get("active"):
+                    merged["active"] = True
+            merged["in_priority_picks"] = prio_active
+            merged["in_condition_picks"] = cond_active
+            return merged
+
+    def seed_priority_picks(self, picks: List[Dict[str, Any]], clear_existing: bool = False, now_ts: Optional[float] = None) -> int:
+        """Stage 1~3 외부 주도주(Tier-1) 후보를 condition_picks와 분리된 priority_picks에 주입합니다."""
+        ts = float(now_ts if now_ts is not None else time.time())
+        excluded_daily5 = self.load_daily5_excluded_codes()
+        seeded = 0
+        with self._cond_lock:
+            if clear_existing:
+                self.priority_picks.clear()
+            for raw in (picks or []):
+                cc = normalize_code((raw or {}).get("code", ""))
+                if not cc or cc in MARKET_INDEX_PROXY_SET or cc in excluded_daily5:
+                    continue
+                nm = str((raw or {}).get("name") or self._name_cache.get(cc) or cc).strip()
+                is_bad, _ = is_excluded_instrument(cc, nm)
+                if is_bad:
+                    continue
+                if self._is_code_in_exit_or_evict_cooldown(cc, ts=ts, allow_breaking=str((raw or {}).get("catalyst_tier", "")).upper() == "BREAKING_CATALYST"):
+                    continue
+                px = float((raw or {}).get("price") or (raw or {}).get("exp_prc") or self._live_prices.get(cc, 0.0) or 0.0)
+                if nm and nm != cc:
+                    self._name_cache[cc] = nm
+                if px > 0:
+                    self._live_prices[cc] = px
+                mkt = _normalize_market_name((raw or {}).get("market", ""))
+                if mkt:
+                    self._market_cache[cc] = mkt
+                entry = {
+                    "code": cc,
+                    "name": nm,
+                    "market": mkt,
+                    "active": True,
+                    "price": px,
+                    "tick_pct": round(calc_tick_pct(px), 4) if px > 0 else 0.0,
+                    "first_seen": float((raw or {}).get("first_seen") or ts),
+                    "last_seen": ts,
+                    "source_stage": str((raw or {}).get("source_stage") or "STAGE3_LEADER"),
+                    "catalyst_tier": str((raw or {}).get("catalyst_tier") or "TIER_1"),
+                    "gap_class": str((raw or {}).get("gap_class") or ""),
+                    "gap_pct": float((raw or {}).get("gap_pct") or 0.0),
+                    "leader_score": float((raw or {}).get("leader_score") or (raw or {}).get("s3_score") or (raw or {}).get("stage2_combo") or 0.0),
+                    "daily_5line_score": float((raw or {}).get("daily_5line_score") or 0.0),
+                    "daily_5line_tier": str((raw or {}).get("daily_5line_tier") or "NONE"),
+                    "evict_after": float((raw or {}).get("evict_after") or (ts + 1800.0)),
+                    "last_120t_rate": float((raw or {}).get("last_120t_rate") or 0.0),
+                    "peak_120t_rate": float((raw or {}).get("peak_120t_rate") or 0.0),
+                    "news_score": int((raw or {}).get("news_score") or 50),
+                    "is_emergency_block": bool((raw or {}).get("is_emergency_block", False)),
+                }
+                self.priority_picks[cc] = entry
+                self.stock_cache[cc] = {"name": nm}
+                self._ensure_data_manager(cc, name=nm, ref_price=px)
+                seeded += 1
+        if seeded > 0 and self.ws_client is not None:
+            if hasattr(self.ws_client, "subscribe_real_tick_sync"):
+                self.ws_client.subscribe_real_tick_sync(list(self.priority_picks.keys()))
+            self._sync_ws_subscriptions()
+        return seeded
+
+    def _is_code_in_exit_or_evict_cooldown(self, code: str, ts: float, allow_breaking: bool = False) -> bool:
+        """청산 쿨다운(손절 EOD 잠금 / 익절 30분) 및 퇴출 쿨다운 여부 확인."""
+        cc = normalize_code(code)
+        cd_map = self.state.get("recent_exit_cooldowns")
+        if isinstance(cd_map, dict):
+            cd_info = cd_map.get(cc)
+            if isinstance(cd_info, dict):
+                until = cd_info.get("until_ts")
+                if until == "EOD":
+                    return True
+                try:
+                    if until is not None and ts < float(until):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        ev_until = self._evicted_cooldowns.get(cc)
+        if ev_until is not None and ts < float(ev_until):
+            if not allow_breaking:
+                return True
+        return False
+
     def _sync_ws_subscriptions(self) -> None:
-        """조건검색 편입 활성 풀 + 지수 프록시(122630/233740) + 보유 포지션에 대해 WS 0B/0D 스트림 동기화."""
+        """조건검색 + priority_picks 활성 풀 + 지수 프록시(122630/233740) + 보유 포지션에 대해 WS 0B/0D 스트림 동기화."""
         if self.ws_client is None:
             return
         with self._cond_lock:
-            cond_codes = [
-                c
-                for c, info in self.condition_picks.items()
-                if info.get("active") and normalize_code(c) not in MARKET_INDEX_PROXY_SET
-            ]
+            merged_active: Dict[str, Dict[str, Any]] = {}
+            for src in (self.condition_picks, self.priority_picks):
+                for c, info in src.items():
+                    nc = normalize_code(c)
+                    if not info.get("active") or nc in MARKET_INDEX_PROXY_SET:
+                        continue
+                    cur = merged_active.get(nc)
+                    if cur is None:
+                        merged_active[nc] = dict(info)
+                    else:
+                        cur.update({k: v for k, v in info.items() if v not in (None, "", 0, 0.0, False)})
+
+            cond_items = sorted(
+                merged_active.values(),
+                key=lambda x: (
+                    self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
+                    float(x.get("daily_5line_score", 0.0) or 0.0),
+                    float(x.get("leader_score", 0.0) or 0.0),
+                    float(self.accel_engine.rankings.get(x["code"], 0.0) or 0.0),
+                    float(x.get("last_seen", 0.0) or 0.0),
+                ),
+                reverse=True,
+            )
+            cond_codes = [it["code"] for it in cond_items]
         pos = self.state.get("position")
         held_code = normalize_code(pos["code"]) if (isinstance(pos, dict) and pos.get("code")) else ""
 
@@ -1079,8 +1237,13 @@ class Scalp120tBot:
             return False
 
         now = datetime.now()
+        now_ts = time.time()
         if cc in self.load_daily5_excluded_codes(now_dt=now):
             logger.info(f"🛡️ [일봉 봇 격리 제외] 조건검색 편입({cc}, {cond_name}) 차단")
+            return False
+
+        if self._is_code_in_exit_or_evict_cooldown(cc, ts=now_ts, allow_breaking=False):
+            logger.debug(f"⏳ [재진입·퇴출 쿨다운 차단] {cc} <- '{cond_name}'")
             return False
 
         nm = str(name_hint or "").strip() or self._name_cache.get(cc, cc)
@@ -1102,6 +1265,13 @@ class Scalp120tBot:
                 return False
 
         label = str(cond_name or self.condition_name or "CNSR").strip()
+        is_morning = now.time() < self.entry_end_time
+        default_src = "MORNING_CNSR" if is_morning else "INTRADAY_CNSR"
+        default_evict_at = (
+            datetime.combine(now.date(), self.entry_end_time).timestamp()
+            if is_morning
+            else (now_ts + 900.0)
+        )
         with self._cond_lock:
             entry = self.condition_picks.get(cc)
             if entry is None:
@@ -1112,8 +1282,19 @@ class Scalp120tBot:
                     "active": True,
                     "price": px,
                     "tick_pct": round(calc_tick_pct(px), 4) if px > 0 else 0.0,
-                    "first_seen": time.time(),
-                    "last_seen": time.time(),
+                    "first_seen": now_ts,
+                    "last_seen": now_ts,
+                    "source_stage": default_src,
+                    "catalyst_tier": "BASE",
+                    "evict_after": default_evict_at,
+                    "last_120t_rate": 0.0,
+                    "peak_120t_rate": 0.0,
+                    "daily_5line_score": 0.0,
+                    "daily_5line_tier": "NONE",
+                    "news_score": 50,
+                    "is_emergency_block": False,
+                    "evicted_at": None,
+                    "evict_reason": "",
                 }
                 self.condition_picks[cc] = entry
                 logger.info(f"🔔 [조건검색 편입] {nm}({cc}) <- '{label}' (현재가:{px:,.0f}원)")
@@ -1128,7 +1309,10 @@ class Scalp120tBot:
                 if px > 0:
                     entry["price"] = px
                     entry["tick_pct"] = round(calc_tick_pct(px), 4)
-                entry["last_seen"] = time.time()
+                entry["last_seen"] = now_ts
+                entry.setdefault("source_stage", default_src)
+                entry.setdefault("catalyst_tier", "BASE")
+                entry.setdefault("evict_after", default_evict_at)
 
         self.stock_cache[cc] = {"name": nm}
         self._ensure_data_manager(cc, name=nm, ref_price=px)
@@ -1221,6 +1405,7 @@ class Scalp120tBot:
             return
 
         self._live_prices[cc] = price
+        self._last_ws_tick_ts[cc] = ts
         raw_t = str(tick_data.get("time") or dt.strftime("%H%M%S")).replace(":", "").strip()
         time_hhmmss = raw_t[:6] if len(raw_t) >= 6 and raw_t[:6].isdigit() else dt.strftime("%H%M%S")
 
@@ -1275,7 +1460,7 @@ class Scalp120tBot:
             date_str=date_s,
         )
 
-        # 120틱 완성 봉 생성 시 .tmp/tick_cache/YYYYMMDD/{code}_120t.jsonl 에 즉시 기록
+        # 120틱 완성 봉 생성 시 .tmp/tick_cache/YYYYMMDD/{code}_120t.jsonl 에 즉시 기록 + 봉 생성 속도 추적
         cur_len = len(dm.candles_120t)
         if cur_len > 0:
             latest_bar = dm.candles_120t[-1]
@@ -1284,6 +1469,25 @@ class Scalp120tBot:
             )
             if completed:
                 self._append_tick_cache_record(cc, "120t_bar", latest_bar, now_dt=dt)
+                self._ws_bar_count[cc] = int(self._ws_bar_count.get(cc, 0)) + 1
+                ts_q = self._bar_120t_ts.get(cc)
+                if ts_q is None:
+                    ts_q = deque(maxlen=20)
+                    self._bar_120t_ts[cc] = ts_q
+                ts_q.append(ts)
+                if len(ts_q) >= 5:
+                    span_min = max((ts_q[-1] - ts_q[-5]) / 60.0, 1e-3)
+                    rate_pm = 4.0 / span_min
+                else:
+                    rate_pm = 0.0
+                with self._cond_lock:
+                    for pool in (self.condition_picks, self.priority_picks):
+                        ent = pool.get(cc)
+                        if ent is not None:
+                            ent["last_seen"] = ts
+                            if rate_pm > 0:
+                                ent["last_120t_rate"] = round(rate_pm, 3)
+                                ent["peak_120t_rate"] = round(max(float(ent.get("peak_120t_rate", 0.0) or 0.0), rate_pm), 3)
 
         hist = self._raw_ticks_recent.setdefault(cc, [])
         hist.append({
@@ -1413,19 +1617,216 @@ class Scalp120tBot:
             return self._get_cached_df(self._m1_cache, code, ttl_sec=10.0, fetcher=self.api.get_1m_candles)
         return pd.DataFrame()
 
-    def _get_120t_df(self, code: str) -> pd.DataFrame:
+    def _seed_dm_120t_from_df(self, code: str, df_120t: pd.DataFrame) -> None:
+        """REST 120틱 과거 봉을 RealtimeDataManager 버퍼에 1회 적재해 이후 WS 틱만으로 봉을 연장합니다."""
         cc = normalize_code(code)
+        df_c = _normalize_candle_df(df_120t)
+        if df_c.empty:
+            return
+        nm = self._name_cache.get(cc, cc)
+        last_px = float(df_c["close"].iloc[-1]) if "close" in df_c.columns else 0.0
+        dm = self._ensure_data_manager(cc, name=nm, ref_price=last_px)
+        if len(dm.candles_120t) >= 120:
+            return
+        tail = df_c.tail(min(400, len(df_c)))
+        bars: List[Dict[str, Any]] = []
+        for idx_row, row in tail.iterrows():
+            c_px = float(row.get("close", 0.0) or 0.0)
+            if not np.isfinite(c_px) or c_px <= 0:
+                continue
+            t_val = row.get("time", "") if "time" in tail.columns else ""
+            if not str(t_val).strip():
+                t_val = str(idx_row)
+            bars.append({
+                "time": str(t_val),
+                "open": float(row.get("open", c_px) or c_px),
+                "high": float(row.get("high", c_px) or c_px),
+                "low": float(row.get("low", c_px) or c_px),
+                "close": c_px,
+                "volume": int(float(row.get("volume", 0) or 0)),
+            })
+        if bars:
+            dm.candles_120t.clear()
+            dm.seed_initial_data([], [], [], [], past_120t=bars)
+            self._rest_120t_seeded.add(cc)
+
+    def _get_120t_df(self, code: str) -> pd.DataFrame:
+        """WS 로컬 120틱 버퍼(candles_120t>=120)를 최우선 사용하고, 초기 부족 시에만 REST ka10079로 1회 적재/폴백."""
+        cc = normalize_code(code)
+        dm = self.data_managers.get(cc)
+        if dm is not None:
+            local_bars = dm.get_completed_and_current_120t_candles()
+            ws_native_ready = self._ws_bar_count.get(cc, 0) >= 120
+            seeded_cached = (cc in self._rest_120t_seeded) and (cc in self._t120_cache)
+            no_rest_api = not hasattr(self.api, "get_120t_candles")
+            if local_bars and (len(local_bars) >= 120 or no_rest_api) and (ws_native_ready or seeded_cached or no_rest_api):
+                return _normalize_candle_df(pd.DataFrame(local_bars))
+
         df_rest = pd.DataFrame()
         if hasattr(self.api, "get_120t_candles"):
-            df_rest = self._get_cached_df(self._t120_cache, cc, ttl_sec=2.0, fetcher=self.api.get_120t_candles)
+            df_rest = self._get_cached_df(
+                self._t120_cache, cc, ttl_sec=self.t120_rest_ttl_sec, fetcher=self.api.get_120t_candles
+            )
         if not df_rest.empty:
+            self._seed_dm_120t_from_df(cc, df_rest)
             return df_rest
-        dm = self.data_managers.get(cc)
         if dm is not None:
             local_bars = dm.get_completed_and_current_120t_candles()
             if local_bars:
                 return _normalize_candle_df(pd.DataFrame(local_bars))
         return pd.DataFrame()
+
+    def _get_daily_5line_eval(
+        self,
+        code: str,
+        current_price: Optional[float] = None,
+        now_dt: Optional[datetime] = None,
+        df_daily: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """일봉 급등관문고가선 돌파 + 기준선/세력선 돌파·준비 우선순위 점수 조회(60초 캐시)."""
+        cc = normalize_code(code)
+        now = now_dt or datetime.now()
+        now_t = now.timestamp()
+        hit = self._daily_5line_cache.get(cc)
+        if hit is not None and (now_t - hit[0]) <= 60.0:
+            return hit[1]
+        df_d = df_daily if (df_daily is not None and not df_daily.empty) else self._get_daily_df(cc)
+        res = evaluate_daily_5lines_priority(
+            df_d,
+            current_price=current_price,
+            as_of_date=now.strftime("%Y%m%d"),
+        )
+        self._daily_5line_cache[cc] = (now_t, res)
+        with self._cond_lock:
+            for pool in (self.condition_picks, self.priority_picks):
+                ent = pool.get(cc)
+                if ent is not None:
+                    ent["daily_5line_score"] = float(res.get("score", 0.0) or 0.0)
+                    ent["daily_5line_tier"] = str(res.get("tier", "NONE") or "NONE")
+        return res
+
+    def _cleanup_evicted_symbol(self, code: str, reason: str, now_ts: float) -> None:
+        """비보유 퇴출 종목의 인메모리 버퍼를 정리하고 WS grp_no='3' 0B 구독 슬롯을 회수합니다."""
+        cc = normalize_code(code)
+        self._evicted_cooldowns[cc] = float(now_ts) + 1800.0
+        with self._cond_lock:
+            for pool in (self.condition_picks, self.priority_picks):
+                ent = pool.get(cc)
+                if ent is not None:
+                    ent["active"] = False
+                    ent["evicted_at"] = now_ts
+                    ent["evict_reason"] = reason
+        with self._data_lock:
+            self.data_managers.pop(cc, None)
+        self._raw_ticks_recent.pop(cc, None)
+        self._stock_vwap_state.pop(cc, None)
+        self._bar_120t_ts.pop(cc, None)
+        self._ws_bar_count.pop(cc, None)
+        self._last_ws_tick_ts.pop(cc, None)
+        self._t120_cache.pop(cc, None)
+        self._rest_120t_seeded.discard(cc)
+        if self.ws_client is not None and hasattr(self.ws_client, "unsubscribe_real_tick_sync"):
+            try:
+                self.ws_client.unsubscribe_real_tick_sync([cc])
+            except Exception as exc:
+                logger.debug(f"[{cc}] WS UNREG 예외: {exc}")
+
+    def _evict_stale_candidates(self, now_dt: Optional[datetime] = None, now_ts: Optional[float] = None) -> List[str]:
+        """
+        오전 10:00 이후 유동성이 식어 120틱 횡보 손절을 유발하는 비보유 후보를 자동 퇴출합니다.
+        보유 포지션(position) 및 지수 프록시(122630/233740)는 절대 퇴출하지 않습니다.
+        """
+        if not self.enable_eviction:
+            return []
+        now = now_dt or datetime.now()
+        ts = float(now_ts if now_ts is not None else now.timestamp())
+        t = now.time()
+        if t < self.eviction_start_time:
+            return []
+
+        pos = self.state.get("position")
+        held_code = normalize_code(pos.get("code", "")) if isinstance(pos, dict) else ""
+        is_lunch = dtime(11, 30, 0) <= t < dtime(13, 30, 0)
+        stagnation_limit_sec = 240.0 if is_lunch else 180.0
+
+        with self._cond_lock:
+            candidates: Dict[str, Dict[str, Any]] = {}
+            for src in (self.condition_picks, self.priority_picks):
+                for c, info in src.items():
+                    nc = normalize_code(c)
+                    if not info.get("active") or nc in MARKET_INDEX_PROXY_SET or (held_code and nc == held_code):
+                        continue
+                    candidates.setdefault(nc, dict(info))
+
+        evicted: List[str] = []
+        for cc, info in candidates.items():
+            first_seen = float(info.get("first_seen", ts) or ts)
+            if (ts - first_seen) < 180.0:
+                continue
+
+            ts_q = self._bar_120t_ts.get(cc)
+            if ts_q and len(ts_q) >= 5:
+                span_min = max((ts_q[-1] - ts_q[-5]) / 60.0, 1e-3)
+                bar_rate = 4.0 / span_min
+            else:
+                bar_rate = float(info.get("last_120t_rate", 0.0) or 0.0)
+            peak_rate = max(float(info.get("peak_120t_rate", 0.0) or 0.0), bar_rate)
+            last_bar_ts = float(ts_q[-1]) if (ts_q and len(ts_q) > 0) else first_seen
+
+            metrics = self.strength_engine.evaluate_entry_strength(
+                cc,
+                df_1m=None,
+                v_ref_1m=self._v_ref_cache.get(cc),
+                now_ts=ts,
+                enforce_min_turnover=False,
+                mutate_state=False,
+            )
+            _, _, _, rho_t = get_session_info(ts)
+            v_3m = float(metrics.get("v_3m", 0.0) or 0.0)
+            act_3m = float(metrics.get("activity_3m", 0.0) or 0.0)
+            rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
+            accel_3s = float(self.accel_engine.rankings.get(cc, 0.0) or 0.0)
+
+            vwap_val = 0.0
+            vw_st = self._stock_vwap_state.get(cc)
+            today_ymd = now.strftime("%Y%m%d")
+            if vw_st and vw_st.get("date") == today_ymd and float(vw_st.get("cum_vol", 0) or 0) > 0:
+                vwap_val = float(vw_st["cum_pv"]) / float(vw_st["cum_vol"])
+            cur_px = float(self._live_prices.get(cc, 0.0) or info.get("price", 0.0) or 0.0)
+            has_flow_state = cc in getattr(self.strength_engine, "_states", {})
+
+            reason = ""
+            if bool(info.get("is_emergency_block", False)):
+                reason = "EMERGENCY_NEWS_BLOCK"
+            elif (ts - last_bar_ts) > stagnation_limit_sec:
+                reason = f"STAGNANT_120T({ts - last_bar_ts:.0f}s>{stagnation_limit_sec:.0f}s)"
+            elif ts_q and len(ts_q) >= 5 and bar_rate < 0.50:
+                reason = f"LOW_120T_RATE({bar_rate:.2f}/min<0.50)"
+            elif has_flow_state and (v_3m < 100_000_000.0 * rho_t and act_3m < 0.45):
+                reason = f"LOW_LIQUIDITY_DECAY(v3m={v_3m/1e8:.2f}억, act3m={act_3m:.2f})"
+            elif peak_rate >= 1.0 and bar_rate < peak_rate * 0.25 and accel_3s < 5.0:
+                reason = f"PEAK_DECAY({bar_rate:.2f}/{peak_rate:.2f})"
+            elif vwap_val > 0 and cur_px > 0 and cur_px < vwap_val * 0.992:
+                reason = f"BELOW_VWAP({cur_px:,.0f}<{vwap_val * 0.992:,.0f})"
+            else:
+                evict_after = info.get("evict_after")
+                if evict_after is not None and ts >= float(evict_after):
+                    if rvp_60s >= 120.0 and bar_rate >= 1.0:
+                        with self._cond_lock:
+                            for pool in (self.condition_picks, self.priority_picks):
+                                if cc in pool:
+                                    pool[cc]["evict_after"] = ts + 900.0
+                    else:
+                        reason = "TTL_EXPIRED"
+
+            if reason:
+                self._cleanup_evicted_symbol(cc, reason=reason, now_ts=ts)
+                evicted.append(cc)
+                logger.info(f"🧹 [10시+ 유동성 고갈 퇴출] {info.get('name', cc)}({cc}) | 사유:{reason}")
+
+        if evicted:
+            self._sync_ws_subscriptions()
+        return evicted
 
     # -----------------------------------------------------------------------
     # 3중 진입 필터 & 신호 평가
@@ -1622,9 +2023,10 @@ class Scalp120tBot:
         code: str,
         df_1m: Optional[pd.DataFrame],
         now_ts: Optional[float] = None,
+        min_rvp_override: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """
-        필터 3: ExecutionStrengthEngine rvp_60s >= 120% AND TickAccelerationEngine 3초 가속도 기준 충족.
+        필터 3: ExecutionStrengthEngine rvp_60s >= min_rvp AND TickAccelerationEngine 3초 가속도 기준 충족.
         """
         cc = normalize_code(code)
         ts = float(now_ts if now_ts is not None else time.time())
@@ -1639,17 +2041,47 @@ class Scalp120tBot:
         rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
         rvp_valid = bool(metrics.get("rvp_valid", False))
         accel_3s = float(self.accel_engine.rankings.get(cc, 0.0) or 0.0)
+        req_rvp = float(min_rvp_override if min_rvp_override is not None else self.min_rvp_60s)
 
-        passed = bool(rvp_valid and rvp_60s >= self.min_rvp_60s and accel_3s >= float(self.min_accel_3s))
+        passed = bool(rvp_valid and rvp_60s >= req_rvp and accel_3s >= float(self.min_accel_3s))
         info = {
             **metrics,
             "rvp_60s": round(rvp_60s, 2),
             "accel_3s": accel_3s,
-            "min_rvp_60s": self.min_rvp_60s,
+            "min_rvp_60s": req_rvp,
             "min_accel_3s": self.min_accel_3s,
             "filter3_passed": passed,
         }
         return passed, info
+
+    def is_entry_time_allowed(self, now_t: dtime, is_breaking_catalyst: bool = False) -> Tuple[bool, str]:
+        """
+        시간대 게이트:
+          1) 기본 골든타임(entry_start ~ entry_end, 기본 09:03~10:30): 모든 적격 후보 허용
+          2) 10:30 < t <= 14:20 (breaking_entry_end): BREAKING_CATALYST 등급만 조건부 개방
+             (--dry-run 검증 모드에서 기본 활성화, --live는 --allow-live-breaking 명시 시에만 개방)
+        """
+        if self.entry_start_time <= now_t <= self.entry_end_time:
+            return True, "NORMAL_WINDOW"
+        breaking_mode_enabled = bool(self.dry_run or self.allow_live_breaking)
+        if is_breaking_catalyst and breaking_mode_enabled and (self.entry_end_time < now_t <= self.breaking_entry_end_time):
+            cum_pct = float(self.state.get("daily_realized_pnl_pct", 0.0) or 0.0)
+            if cum_pct <= -1.5:
+                return False, f"오후장 일손실 안전 상한 도달({cum_pct:+.2f}% <= -1.50%)"
+            return True, "BREAKING_WINDOW"
+        return False, f"골든타임 외({now_t.strftime('%H:%M:%S')})"
+
+    @staticmethod
+    def _count_today_120t_bars(df_120t: Optional[pd.DataFrame], today_ymd: str) -> int:
+        df_c = _normalize_candle_df(df_120t)
+        if df_c.empty:
+            return 0
+        if "time" in df_c.columns:
+            t_s = df_c["time"].astype(str).str.replace("-", "").str.replace("/", "")
+            hit = t_s.str.startswith(today_ymd).sum()
+            if hit > 0:
+                return int(hit)
+        return int(len(df_c))
 
     def _log_market_index_block(
         self,
@@ -1808,9 +2240,14 @@ class Scalp120tBot:
         now = now_dt or datetime.now()
         ts = float(now_ts if now_ts is not None else now.timestamp())
 
-        # 시간대 게이트 (기본 09:03:00 ~ 10:30:00 골든타임, CLI 조정 가능)
-        if not (self.entry_start_time <= now.time() <= self.entry_end_time):
-            return {"should_buy": False, "code": cc, "reason": f"골든타임 외({now.strftime('%H:%M:%S')})"}
+        # 조건검색/Tier-1 메타 선조회 (시간대 게이트 + VI·오후 보수화 판별)
+        pick = self._get_active_pick_meta(cc)
+        allow_breaking = bool(pick and str(pick.get("catalyst_tier", "")).upper() == "BREAKING_CATALYST")
+
+        # 시간대 게이트 (기본 09:03 ~ 10:30, BREAKING_CATALYST는 14:20까지 조건부 개방)
+        win_ok, win_reason = self.is_entry_time_allowed(now.time(), is_breaking_catalyst=allow_breaking)
+        if not win_ok:
+            return {"should_buy": False, "code": cc, "reason": win_reason}
         if self.state.get("circuit_breaker_triggered"):
             return {"should_buy": False, "code": cc, "reason": "일일 서킷 브레이커 발동 상태"}
         if self.state.get("position") is not None:
@@ -1819,12 +2256,19 @@ class Scalp120tBot:
         if cc in MARKET_INDEX_PROXY_SET:
             return {"should_buy": False, "code": cc, "reason": "지수 프록시 ETF 매매 격리 제외"}
 
-        # 조건검색 편입 여부 확인
         if require_condition_pick:
-            with self._cond_lock:
-                pick = self.condition_picks.get(cc)
             if not pick or not pick.get("active"):
-                return {"should_buy": False, "code": cc, "reason": "실시간 조건검색 미편입 종목"}
+                return {"should_buy": False, "code": cc, "reason": "실시간 조건검색/Tier-1 미편입 종목"}
+
+        if pick:
+            if bool(pick.get("is_emergency_block", False)) or str(pick.get("catalyst_tier", "")).upper() == "BLOCKED":
+                return {"should_buy": False, "code": cc, "reason": "긴급 악재/DART VETO 차단 종목"}
+            vi_stat = str(pick.get("vi_status", "") or "").upper()
+            vi_rel_ts = float(pick.get("vi_release_ts", 0.0) or 0.0)
+            if vi_stat == "HALTED":
+                return {"should_buy": False, "code": cc, "reason": "VI 발동 정지 중 매수 대기"}
+            if vi_rel_ts > 0.0 and 0.0 <= (ts - vi_rel_ts) < 30.0:
+                return {"should_buy": False, "code": cc, "reason": f"VI 해제 30초 쿨다운 중({ts - vi_rel_ts:.0f}s)"}
 
         # 일봉 봇 보유·예정 종목 실시간 재확인 격리
         if cc in self.load_daily5_excluded_codes(now_dt=now):
@@ -1850,7 +2294,20 @@ class Scalp120tBot:
                     "reason": idx_eval["reason"],
                 }
 
-        # 과열 추격 매수 방지 가드 (VWAP 이격 / 120틱 60이평 이격 / 5분 급등)
+        # 과열 추격 매수 방지 가드 (오후장 BREAKING_WINDOW는 보수화 임계치 자동 적용)
+        is_afternoon_breaking = win_reason == "BREAKING_WINDOW"
+        eff_vwap_pct = min(self.max_vwap_disp_pct, 1.8) if is_afternoon_breaking else self.max_vwap_disp_pct
+        eff_ma60_pct = min(self.max_ma60_disp_pct, 1.5) if is_afternoon_breaking else self.max_ma60_disp_pct
+        eff_5m_pct = min(self.max_5m_surge_pct, 3.5) if is_afternoon_breaking else self.max_5m_surge_pct
+        eff_sma60_disp = min(self.max_sma60_disp, 1.5) if is_afternoon_breaking else self.max_sma60_disp
+        eff_tema_spread = min(self.max_tema_spread, 1.2) if is_afternoon_breaking else self.max_tema_spread
+        is_lunch = dtime(11, 30, 0) <= now.time() < dtime(13, 30, 0)
+        eff_min_rvp = (
+            max(self.min_rvp_60s, 140.0 if is_lunch else 135.0)
+            if is_afternoon_breaking
+            else self.min_rvp_60s
+        )
+
         vwap_val, ma60_val, low_5m_val = self._compute_overheat_metrics(
             cc, df_120t=df_120t, df_1m=df_1m, now_dt=now, now_ts=ts
         )
@@ -1859,9 +2316,9 @@ class Scalp120tBot:
             vwap=vwap_val,
             ma60_120t=ma60_val,
             recent_5m_low=low_5m_val,
-            max_vwap_disp_pct=self.max_vwap_disp_pct,
-            max_ma60_disp_pct=self.max_ma60_disp_pct,
-            max_5m_surge_pct=self.max_5m_surge_pct,
+            max_vwap_disp_pct=eff_vwap_pct,
+            max_ma60_disp_pct=eff_ma60_pct,
+            max_5m_surge_pct=eff_5m_pct,
         )
         if overheated:
             self._log_overheat_block(cc, name, price, overheat_reason, now_ts=ts)
@@ -1884,27 +2341,42 @@ class Scalp120tBot:
             return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {sma_gc_msg}"}
         if entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or ""):
             return {"should_buy": False, "code": cc, "reason": f"[필터2 중복차단] 동일 단순10-60 GC 파동 기매매({entry_gc_key})"}
+        if self._is_code_in_exit_or_evict_cooldown(cc, ts=ts, allow_breaking=allow_breaking):
+            return {"should_buy": False, "code": cc, "reason": "청산·퇴출 재진입 쿨다운 중"}
 
         trigger_tag = sma_gc_msg
 
-        # 필터 3: order_flow RVP_60s >= 120% AND TickAcceleration 3초 가속도
-        f3_ok, f3_info = self.check_order_flow_and_accel(cc, df_1m=df_1m, now_ts=ts)
+        # 필터 3: order_flow RVP_60s >= 120%(오후 135~140%) AND TickAcceleration 3초 가속도
+        f3_ok, f3_info = self.check_order_flow_and_accel(
+            cc, df_1m=df_1m, now_ts=ts, min_rvp_override=eff_min_rvp
+        )
         if not f3_ok:
             return {
                 "should_buy": False,
                 "code": cc,
                 "reason": (
                     f"[필터3 미달] rvp_valid={f3_info.get('rvp_valid')}, "
-                    f"rvp60={f3_info.get('rvp_60s')}%<{self.min_rvp_60s}%, "
+                    f"rvp60={f3_info.get('rvp_60s')}%<{eff_min_rvp}%, "
                     f"accel3s={f3_info.get('accel_3s')}<{self.min_accel_3s}"
                 ),
             }
 
+        # 09:03~09:10 시초 갭(TIER_A_PRIME +2~+7%) 직후 전일 포함 SMA60 지연 이격으로 정상 대장주 차단 완화
+        eff_filter_sma60 = eff_sma60_disp
+        if (
+            pick
+            and str(pick.get("gap_class") or "") == "TIER_A_PRIME"
+            and now.time() <= dtime(9, 10, 0)
+            and self._count_today_120t_bars(df_120t, now.strftime("%Y%m%d")) < 65
+        ):
+            if vwap_val <= 0 or ((price - vwap_val) / vwap_val * 100.0) <= 2.0:
+                eff_filter_sma60 = 999.0
+
         # 기존 매수 조건 충족 후 최종 120틱 진입 필터 검사
         ok_120t, filter_msg = check_120t_entry_filter(
             df_120t,
-            max_sma60_disp=self.max_sma60_disp,
-            max_tema_spread=self.max_tema_spread,
+            max_sma60_disp=eff_filter_sma60,
+            max_tema_spread=eff_tema_spread,
             require_tema60_rising=self.require_tema60_rising,
             current_price=price,
         )
@@ -2129,10 +2601,15 @@ class Scalp120tBot:
         total_pnl_won: float,
         reason: str,
         now: datetime,
+        exit_type: str = "",
     ) -> None:
         init_notional = float(pos.get("entry_notional") or (pos.get("orig_qty", 1) * pos.get("entry_price", 1.0)))
         trade_ret_pct = (total_pnl_won / init_notional * 100.0) if init_notional > 0 else 0.0
         is_loss = total_pnl_won < 0
+        cc = normalize_code(pos.get("code", ""))
+        now_ts = now.timestamp()
+        et_u = str(exit_type or "").upper()
+        cooldown_until: Any = "EOD" if (et_u == "STOP_LOSS_GATE" or "관문선 칼손절" in str(reason)) else round(now_ts + 1800.0, 2)
 
         breaker_reason = ""
         with self._state_lock:
@@ -2161,6 +2638,13 @@ class Scalp120tBot:
 
             if pos.get("entry_gc_key"):
                 self.state["last_entry_gc_key"] = str(pos["entry_gc_key"])
+            if cc:
+                cd_map = self.state.setdefault("recent_exit_cooldowns", {})
+                cd_map[cc] = {
+                    "exit_ts": round(now_ts, 2),
+                    "exit_type": et_u or "EXIT",
+                    "until_ts": cooldown_until,
+                }
             self.state["position"] = None
             self._save_state()
 
@@ -2236,7 +2720,13 @@ class Scalp120tBot:
         else:
             pos["pending_sell"] = None
             total_trade_won = float(pos.get("partial_realized_won", 0.0) or 0.0) + realized_chunk_won
-            self._record_closed_trade_and_check_breaker(pos, total_pnl_won=total_trade_won, reason=sell_reason, now=now)
+            self._record_closed_trade_and_check_breaker(
+                pos,
+                total_pnl_won=total_trade_won,
+                reason=sell_reason,
+                now=now,
+                exit_type=exit_type,
+            )
 
         return {
             "exit_type": exit_type,
@@ -2623,20 +3113,41 @@ class Scalp120tBot:
             self.should_stop = True
             return {"status": "CIRCUIT_BREAKER", "reason": self.state.get("circuit_breaker_reason")}
 
-        # 3) REST 휴지기 또는 매매 시간대(골든타임) 외 진입 금지 (단, 비휴지기 중엔 0B/0D 틱 녹화용 WS 구독 유지)
+        # 3) REST 휴지기 체크, 10:00 이후 식은 비보유 후보 퇴출, 진입 가능 시간대 확인
         if is_rest_quiet_window(now):
             return {"status": "REST_QUIET_WINDOW"}
-        if not (self.entry_start_time <= now.time() <= self.entry_end_time):
+        self._evict_stale_candidates(now_dt=now, now_ts=ts)
+
+        in_normal_window = self.entry_start_time <= now.time() <= self.entry_end_time
+        in_breaking_window, _ = self.is_entry_time_allowed(now.time(), is_breaking_catalyst=True)
+        in_breaking_only = (not in_normal_window) and in_breaking_window
+
+        # 4) 실시간 조건검색 + priority_picks 활성 후보 병합 순회
+        with self._cond_lock:
+            pool_map: Dict[str, Dict[str, Any]] = {}
+            for src in (self.condition_picks, self.priority_picks):
+                for cc, info in src.items():
+                    if not info.get("active"):
+                        continue
+                    cur = pool_map.get(cc)
+                    if cur is None:
+                        pool_map[cc] = dict(info)
+                    else:
+                        cur.update({k: v for k, v in info.items() if v not in (None, "", 0, 0.0, False)})
+            active_picks = list(pool_map.values())
+
+        if in_breaking_only:
+            active_picks = [
+                p for p in active_picks
+                if str(p.get("catalyst_tier", "")).upper() == "BREAKING_CATALYST"
+            ]
+        elif not in_normal_window:
             self._sync_ws_subscriptions()
             return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
-        # 4) 실시간 조건검색 편입 후보만 순회 평가 (메인 스레드에서 종목명/호가 가드/0B·0D·ka10003 지연 보강)
-        with self._cond_lock:
-            active_picks = [
-                dict(info)
-                for info in self.condition_picks.values()
-                if info.get("active")
-            ]
+        if in_breaking_only and not active_picks:
+            self._sync_ws_subscriptions()
+            return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
         excluded_daily5 = self.load_daily5_excluded_codes(now_dt=now)
         eligible_picks: List[Dict[str, Any]] = []
@@ -2644,21 +3155,29 @@ class Scalp120tBot:
             cc = cand["code"]
             if cc in MARKET_INDEX_PROXY_SET or cc in excluded_daily5:
                 with self._cond_lock:
-                    if cc in self.condition_picks:
-                        self.condition_picks[cc]["active"] = False
+                    for src in (self.condition_picks, self.priority_picks):
+                        if cc in src:
+                            src[cc]["active"] = False
+                continue
+
+            if self._is_code_in_exit_or_evict_cooldown(
+                cc, ts=ts, allow_breaking=str(cand.get("catalyst_tier", "")).upper() == "BREAKING_CATALYST"
+            ):
                 continue
 
             nm = str(cand.get("name") or cc)
             if nm == cc:
                 nm = self._resolve_stock_name(cc)
                 with self._cond_lock:
-                    if cc in self.condition_picks:
-                        self.condition_picks[cc]["name"] = nm
+                    for src in (self.condition_picks, self.priority_picks):
+                        if cc in src:
+                            src[cc]["name"] = nm
             is_bad, _ = is_excluded_instrument(cc, nm)
             if is_bad:
                 with self._cond_lock:
-                    if cc in self.condition_picks:
-                        self.condition_picks[cc]["active"] = False
+                    for src in (self.condition_picks, self.priority_picks):
+                        if cc in src:
+                            src[cc]["active"] = False
                 continue
 
             # 미보유 상태: 불필요한 ka10003/현재가/차트 REST 호출 전에 지수 필터부터 선검사 + 15초 로그 스로틀
@@ -2682,18 +3201,26 @@ class Scalp120tBot:
                 self._live_prices[cc] = live_px
                 if live_px < self.min_price or calc_tick_pct(live_px) > self.max_tick_pct:
                     with self._cond_lock:
-                        if cc in self.condition_picks:
-                            self.condition_picks[cc]["active"] = False
+                        for src in (self.condition_picks, self.priority_picks):
+                            if cc in src:
+                                src[cc]["active"] = False
                     continue
 
             self._seed_ka10003_if_needed(cc, now_dt=now)
-            eligible_picks.append({**cand, "name": nm, "live_px": live_px})
+            d5_score = float(cand.get("daily_5line_score", 0.0) or 0.0)
+            if hasattr(self.api, "get_daily_candles"):
+                d5_res = self._get_daily_5line_eval(cc, current_price=live_px if live_px > 0 else None, now_dt=now)
+                d5_score = float(d5_res.get("score", d5_score) or d5_score)
+            eligible_picks.append({**cand, "name": nm, "live_px": live_px, "daily_5line_score": d5_score})
 
         self._sync_ws_subscriptions()
 
-        # 가속도·최근성 상위 순으로 우선 검사
+        # 촉매등급 · 일봉5대선(급등관문고가선/기준선/세력선) · 리더점수 · 가속도 · 최근성 순 정렬
         eligible_picks.sort(
             key=lambda x: (
+                self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
+                float(x.get("daily_5line_score", 0.0) or 0.0),
+                float(x.get("leader_score", 0.0) or 0.0),
                 float(self.accel_engine.rankings.get(x["code"], 0.0) or 0.0),
                 float(x.get("last_seen", 0.0) or 0.0),
             ),
@@ -2746,6 +3273,15 @@ class Scalp120tBot:
         )
         if not once and self.enable_ws:
             self._start_ws_daemon()
+        if not once and self.enable_discovery_worker:
+            try:
+                from execution.intraday_catalyst_worker import IntradayDiscoveryWorker
+
+                self.discovery_worker = IntradayDiscoveryWorker(self)
+                self.discovery_worker.start()
+                logger.info("🔍 [장중 돌발재료 탐색 워커 가동] ka10023·ka10054·30분뉴스·DART 연동 완료")
+            except Exception as exc:
+                logger.warning(f"장중 돌발재료 워커 시작 실패: {exc}")
 
         try:
             if once:
@@ -2765,6 +3301,11 @@ class Scalp120tBot:
         except KeyboardInterrupt:
             logger.info("🛑 사용자 요청으로 120틱 단타 봇을 종료합니다.")
         finally:
+            if self.discovery_worker is not None:
+                try:
+                    self.discovery_worker.stop()
+                except Exception:
+                    pass
             self._stop_ws_daemon()
 
 
@@ -2780,7 +3321,10 @@ def main() -> None:
     parser.add_argument("--live", action="store_true", help="실전 주문 활성화 (--dry-run 미지정 시에만 적용)")
     parser.add_argument("--condition-name", type=str, default=DEFAULT_CONDITION_NAME, help="키움 실시간 조건검색식 이름(쉼표 구분 다중 지정 가능)")
     parser.add_argument("--entry-start", type=str, default="09:03", help="신규 진입 시작 시각(HH:MM, 기본 09:03)")
-    parser.add_argument("--entry-end", type=str, default="10:30", help="신규 진입 종료 시각(HH:MM, 기본 10:30)")
+    parser.add_argument("--entry-end", type=str, default="10:30", help="기본 풀 신규 진입 종료 시각(HH:MM, 기본 10:30)")
+    parser.add_argument("--breaking-entry-end", type=str, default="14:20", help="BREAKING_CATALYST 조건부 개방 종료 시각(HH:MM, 기본 14:20)")
+    parser.add_argument("--allow-live-breaking", action="store_true", help="--live에서도 10:30~14:20 BREAKING_CATALYST 진입 허용(Gate 1~3 검증 완료 후 사용)")
+    parser.add_argument("--enable-discovery-worker", action="store_true", help="장중 돌발재료 탐색 워커(ka10023·ka10054·뉴스·DART) 활성화")
     parser.add_argument("--budget-cap", type=float, default=1_000_000.0, help="1슬롯 단타 최대 예산(원, 기본 1,000,000)")
     parser.add_argument("--min-rvp-60s", type=float, default=120.0, help="최소 RVP 60초 기준(%%, 기본 120.0)")
     parser.add_argument("--min-accel", type=int, default=MIN_TICK_COUNT_3S, help="최소 3초 체결 가속도(건, 기본 30)")
@@ -2832,6 +3376,9 @@ def main() -> None:
             min_accel_3s=args.min_accel,
             entry_start_time=args.entry_start,
             entry_end_time=args.entry_end,
+            breaking_entry_end_time=args.breaking_entry_end,
+            allow_live_breaking=bool(args.allow_live_breaking),
+            enable_discovery_worker=bool(args.enable_discovery_worker),
             condition_name=args.condition_name,
             enable_ws=not args.no_ws,
             enable_market_filter=not args.disable_market_filter,

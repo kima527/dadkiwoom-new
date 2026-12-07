@@ -296,6 +296,81 @@ class KiwoomWebSocketClient:
         logger.info(f"⚡ [실시간 주식체결(0B) REG 구독 등록] 종목: {clean_code} (refresh={refresh_flag})")
         await self.send_message(req)
 
+    async def unsubscribe_real_tick(self, codes) -> list:
+        """
+        주식체결(0B, grp_no='3') 실시간 구독을 해제하여 80종목 슬롯을 회수합니다.
+        """
+        if isinstance(codes, str):
+            raw_codes = [codes]
+        else:
+            raw_codes = list(codes or [])
+
+        targets = []
+        seen = set()
+        for raw in raw_codes:
+            cc = self._clean_stock_code(raw)
+            if cc and cc not in seen and cc in self._subscribed_tick_codes:
+                seen.add(cc)
+                targets.append(cc)
+
+        if not targets:
+            return []
+
+        for cc in targets:
+            self._subscribed_tick_codes.discard(cc)
+
+        if self.connected:
+            req = {
+                "trnm": "UNREG",
+                "grp_no": "3",
+                "data": [{"item": targets, "type": ["0B"]}],
+            }
+            logger.info(f"🧹 [실시간 0B UNREG 슬롯 회수] {len(targets)}종목: {targets}")
+            await self.send_message(req)
+        return targets
+
+    def unsubscribe_real_tick_sync(self, codes) -> bool:
+        """봇 메인 루프(동기 스레드)에서 비보유/퇴출 종목의 grp_no='3' 0B 구독 해제를 예약합니다."""
+        if not codes:
+            return False
+        if isinstance(codes, str):
+            raw_codes = [codes]
+        else:
+            raw_codes = list(codes)
+        clean_targets = []
+        for raw in raw_codes:
+            cc = self._clean_stock_code(raw)
+            if cc and cc in self._subscribed_tick_codes and cc not in clean_targets:
+                clean_targets.append(cc)
+        if not clean_targets:
+            return False
+
+        if not self.connected or not self._loop or self._loop.is_closed():
+            for cc in clean_targets:
+                self._subscribed_tick_codes.discard(cc)
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(self.unsubscribe_real_tick(clean_targets), self._loop)
+            return True
+        except Exception as e:
+            logger.debug(f"실시간 0B UNREG 예약 예외: {e}")
+            return False
+
+    def subscribe_real_tick_sync(self, codes) -> bool:
+        """봇 메인 루프(동기 스레드)에서 신규 편입 종목의 grp_no='3' 0B 구독 등록을 예약합니다."""
+        if not codes or not self.connected or not self._loop or self._loop.is_closed():
+            return False
+        raw_codes = [codes] if isinstance(codes, str) else list(codes)
+        try:
+            for raw in raw_codes:
+                cc = self._clean_stock_code(raw)
+                if cc and cc not in self._subscribed_tick_codes:
+                    asyncio.run_coroutine_threadsafe(self.subscribe_real_tick(cc), self._loop)
+            return True
+        except Exception as e:
+            logger.debug(f"실시간 0B REG 예약 예외: {e}")
+            return False
+
     async def sync_top10_stream(self, codes: list, exchange_hint: str = "KRX"):
         """
         Top 10 + 보유 종목 전용 실시간 0B(주식체결)·0D(최우선호가) 스트림을 세션에 맞춰 동기화합니다.

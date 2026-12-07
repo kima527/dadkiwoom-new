@@ -357,6 +357,55 @@ def get_overnight_market_radar(force_refresh: bool = False) -> Dict[str, Any]:
     _CACHE_TS = now_ts
     return result
 
+
+US_SECTOR_ETFS: Dict[str, Dict[str, Any]] = {
+    "SEMICONDUCTOR": {"symbols": ["SOXX"], "naver": [".SOX"], "threshold_pct": 1.2},
+    "AI_SW_CLOUD": {"symbols": ["IGV", "NQ=F"], "naver": [".IXIC"], "threshold_pct": 1.0},
+    "BIO_HEALTH": {"symbols": ["XBI"], "naver": [], "threshold_pct": 1.2},
+    "POWER_GRID_INFRA": {"symbols": ["PAVE", "XLI"], "naver": [], "threshold_pct": 1.0},
+    "DEFENSE": {"symbols": ["ITA"], "naver": [], "threshold_pct": 1.0},
+    "NUCLEAR_ENERGY": {"symbols": ["URA"], "naver": [], "threshold_pct": 1.2},
+}
+
+KRX_THEME_KEYWORDS_BY_SECTOR: Dict[str, List[str]] = {
+    "SEMICONDUCTOR": ["반도체", "HBM", "온디바이스AI", "유리기판", "CXL", "시스템반도체", "패키징"],
+    "AI_SW_CLOUD": ["AI", "인공지능", "로봇", "소프트웨어", "클라우드", "데이터센터"],
+    "BIO_HEALTH": ["바이오", "비만치료제", "알츠하이머", "항암", "제약", "의료AI", "유전자"],
+    "POWER_GRID_INFRA": ["전력설비", "전선", "변압기", "ESS", "스마트그리드", "데이터센터"],
+    "DEFENSE": ["방위산업", "방산", "우주항공", "드론"],
+    "NUCLEAR_ENERGY": ["원자력", "SMR", "소형모듈원전"],
+}
+
+
+def fetch_overnight_us_sectors() -> Dict[str, Dict[str, Any]]:
+    """간밤 미국 6대 주도 섹터(반도체/AI/바이오/전력기기/방산/원전) ETF 등락률 조회."""
+    sectors: Dict[str, Dict[str, Any]] = {}
+    for sector, spec in US_SECTOR_ETFS.items():
+        pct: Optional[float] = None
+        src_sym = ""
+        for sym in spec.get("symbols") or []:
+            q = fetch_yahoo_overnight_quote(sym)
+            if q and q.get("flu_pct") is not None:
+                pct = float(q["flu_pct"])
+                src_sym = sym
+                break
+        if pct is None:
+            for nsym in spec.get("naver") or []:
+                nq = fetch_naver_index(nsym)
+                if nq and nq.get("flu_pct") is not None:
+                    pct = float(nq["flu_pct"])
+                    src_sym = nsym
+                    break
+        thr = float(spec.get("threshold_pct", 1.2))
+        sectors[sector] = {
+            "symbol": src_sym or (spec.get("symbols") or [""])[0],
+            "pct": round(float(pct or 0.0), 2),
+            "threshold_pct": thr,
+            "active": bool(pct is not None and pct >= thr),
+            "available": pct is not None,
+        }
+    return sectors
+
 def get_stock_theme_alignment_score(code: str, radar: Optional[Dict[str, Any]] = None) -> float:
     """
     글로벌 선행 지수 주도 섹터와 종목의 일치 여부에 따른 보너스 가산점 (+0.0 ~ +5.0점)

@@ -4,7 +4,12 @@ import os
 import time
 import threading
 import logging
-from datetime import datetime
+from datetime import datetime, time as dtime
+
+if sys.platform.startswith("win"):
+    import msvcrt
+else:
+    import fcntl
 
 # Windows 콘솔에서 한국어(UTF-8)가 깨지지 않도록 안전하게 설정
 if sys.platform.startswith("win"):
@@ -32,23 +37,83 @@ from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
 from kiwoom_rest_api.koreanstock.order import Order
 from kiwoom_rest_api.koreanstock.rank_info import RankInfo
 from kiwoom_rest_api.koreanstock.stockinfo import StockInfo
+from kiwoom_rest_api.koreanstock.theme import Theme
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-# 🛡️ 키움증권 REST API 리밋 방어용 전역 레이트 리미터
+# 🛡️ 키움증권 REST API 리밋 방어용 프로세스 내 + 프로세스 간(IPC) 전역 레이트 리미터
 _KIWOOM_RATE_LIMIT_LOCK = threading.Lock()
 _LAST_KIWOOM_CALL_TIME = 0.0
 _LAST_KIWOOM_ACCOUNT_CALL_TIME = 0.0
-_MIN_KIWOOM_INTERVAL = 0.25          # 일반 시세 TR (초당 최대 4회 = 0.25초, 키움 공식 5회 제한 대비 안전)
+_MIN_KIWOOM_INTERVAL = 0.25          # 프로세스 내 최소 간격
+_IPC_MIN_KIWOOM_INTERVAL = 0.285     # 다중 프로세스 합산 상한(초당 3.5콜 이하)
 _MIN_KIWOOM_ACCOUNT_INTERVAL = 1.05  # 🏛️ 계좌 조회 TR (/api/dostk/acnt 429 방지를 위한 1.05초 간격 보장)
+_IPC_STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".tmp")
+_IPC_LOCK_PATH = os.path.join(_IPC_STATE_DIR, "kiwoom_ipc_ratelimit.dat")
+
+
+def is_global_rest_quiet_window(now_dt: datetime = None) -> bool:
+    """일봉 봇 open-exec(08:59:30~09:02:30) 및 plan(15:28:00~15:50:00) 독점 휴지기 여부."""
+    t = (now_dt or datetime.now()).time()
+    return (dtime(8, 59, 30) <= t < dtime(9, 2, 30)) or (dtime(15, 28, 0) <= t < dtime(15, 50, 0))
+
+
+def _acquire_ipc_rate_slot(min_interval: float = _IPC_MIN_KIWOOM_INTERVAL) -> None:
+    """다중 프로세스(Daily5Lines + Scalp120t + Stage 스캐너) 합산 초당 3.5콜 이하를 강제하는 파일 락 슬롯 예약."""
+    if os.getenv("KIWOOM_DISABLE_IPC_LOCK", "").strip() == "1":
+        return
+    try:
+        os.makedirs(_IPC_STATE_DIR, exist_ok=True)
+        with open(_IPC_LOCK_PATH, "a+b") as fp:
+            if sys.platform.startswith("win"):
+                fp.seek(0)
+                if os.path.getsize(_IPC_LOCK_PATH) == 0:
+                    fp.write(b"0.0\n")
+                    fp.flush()
+                while True:
+                    try:
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.01)
+            else:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+
+            try:
+                fp.seek(0)
+                raw = fp.read().decode("utf-8", errors="ignore").strip()
+                last_ts = float(raw) if raw else 0.0
+                now = time.time()
+                wait_s = (last_ts + float(min_interval)) - now
+                if wait_s > 0:
+                    time.sleep(min(wait_s, 2.0))
+                new_ts = time.time()
+                fp.seek(0)
+                fp.truncate(0)
+                fp.write(f"{new_ts:.6f}".encode("utf-8"))
+                fp.flush()
+            finally:
+                if sys.platform.startswith("win"):
+                    try:
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        return
+
 
 def _enforce_kiwoom_rate_limit(is_account: bool = False):
     global _LAST_KIWOOM_CALL_TIME, _LAST_KIWOOM_ACCOUNT_CALL_TIME
     with _KIWOOM_RATE_LIMIT_LOCK:
+        _acquire_ipc_rate_slot(_IPC_MIN_KIWOOM_INTERVAL)
         now = time.time()
 
-        # 1) 일반 전역 딜레이 (0.25초)
+        # 1) 일반 전역 딜레이
         elapsed = now - _LAST_KIWOOM_CALL_TIME
         if elapsed < _MIN_KIWOOM_INTERVAL:
             time.sleep(_MIN_KIWOOM_INTERVAL - elapsed)
@@ -80,6 +145,7 @@ class KiwoomRealClient:
         self.rank_api = RankInfo(base_url=self.base_url, token_manager=self.token_manager)
         self.stock_info_api = StockInfo(base_url=self.base_url, token_manager=self.token_manager)
         self.market_condition_api = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
+        self.theme_api = Theme(base_url=self.base_url, token_manager=self.token_manager)
         self._tick_cache_lock = threading.Lock()
         self._tick_cache = {}
         self._minute_cache_lock = threading.Lock()
@@ -95,6 +161,7 @@ class KiwoomRealClient:
         self._install_api_instance_patch(self.rank_api, is_account=False)
         self._install_api_instance_patch(self.stock_info_api, is_account=False)
         self._install_api_instance_patch(self.market_condition_api, is_account=False)
+        self._install_api_instance_patch(self.theme_api, is_account=False)
 
     @staticmethod
     def _install_api_instance_patch(api_instance, is_account: bool = False):
@@ -135,7 +202,15 @@ class KiwoomRealClient:
                     )
                     is_transient = is_rate_limit or (
                         status_code in (502, 503, 504)
-                        or any(tok in err_lower for tok in ("502", "503", "504", "bad gateway", "timed out", "timeout", "readtimeout", "connecterror"))
+                        or isinstance(exc, (ConnectionResetError, TimeoutError))
+                        or any(
+                            tok in err_lower
+                            for tok in (
+                                "502", "503", "504", "bad gateway", "timed out", "timeout",
+                                "readtimeout", "connecterror", "10054", "connectionreset",
+                                "connection aborted", "remoteprotocolerror", "forcibly closed", "강제로 끊",
+                            )
+                        )
                     )
                     if attempt + 1 < max_attempts and is_transient:
                         wait_sec = (1.2 if is_rate_limit else 0.5) * (attempt + 1)
@@ -1550,6 +1625,377 @@ class KiwoomRealClient:
         except Exception as e:
             logger.debug(f"ka10059 투자자별 순매수 조회 예외 ({stock_code}): {e}")
             return dict(empty)
+
+    @staticmethod
+    def _parse_signed_float(raw) -> float:
+        if raw is None:
+            return 0.0
+        s = str(raw).strip().replace(",", "").replace("+", "")
+        if not s:
+            return 0.0
+        try:
+            return float(s)
+        except (ValueError, TypeError):
+            return 0.0
+
+    def get_after_market_ranking_ka10098(
+        self,
+        mrkt_tp: str = "001",
+        sort_base: str = "1",
+        stk_cnd: str = "16",
+        trde_qty_cnd: str = "0",
+        crd_cnd: str = "0",
+        trde_prica: str = "30",
+        limit: int = 80,
+    ) -> list:
+        """시간외 단일가 등락율 순위 조회(ka10098)."""
+        try:
+            res = self.rank_api.after_market_price_change_rate_ranking_request_ka10098(
+                mrkt_tp=mrkt_tp,
+                sort_base=sort_base,
+                stk_cnd=stk_cnd,
+                trde_qty_cnd=trde_qty_cnd,
+                crd_cnd=crd_cnd,
+                trde_prica=trde_prica,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("ovt_sigpric_flu_rt_rank") or [])[:limit]:
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                out.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "rank": self._parse_signed_int(row.get("rank")),
+                    "cur_prc": abs(self._parse_signed_float(row.get("cur_prc"))),
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "sel_tot_req": abs(self._parse_signed_int(row.get("sel_tot_req"))),
+                    "buy_tot_req": abs(self._parse_signed_int(row.get("buy_tot_req"))),
+                    "acc_trde_qty": abs(self._parse_signed_int(row.get("acc_trde_qty"))),
+                    "acc_trde_prica_raw": abs(self._parse_signed_float(row.get("acc_trde_prica"))),
+                    "tdy_close_pric": abs(self._parse_signed_float(row.get("tdy_close_pric"))),
+                    "tdy_close_flu_rt": self._parse_signed_float(row.get("tdy_close_pric_flu_rt")),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka10098 시간외 단일가 순위 조회 예외 ({mrkt_tp}): {e}")
+            return []
+
+    def get_after_hours_single_price_ka10087(self, stock_code: str) -> dict:
+        """종목별 시간외 단일가 상세 호가/체결 조회(ka10087) + 허매수·거래대금 산출."""
+        clean_code = self._sanitize_code(stock_code)
+        if not clean_code or clean_code == "000000":
+            return {}
+        try:
+            res = self.market_condition_api.after_hours_single_price_request_ka10087(stock_code=clean_code)
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return {}
+            cur_prc = abs(self._parse_signed_float(res.get("ovt_sigpric_cur_prc")))
+            acc_qty = abs(self._parse_signed_int(res.get("ovt_sigpric_acc_trde_qty")))
+            flu_rt = self._parse_signed_float(res.get("ovt_sigpric_flu_rt"))
+            buy_tot = abs(self._parse_signed_int(res.get("ovt_sigpric_buy_bid_tot_req")))
+            sel_tot = abs(self._parse_signed_int(res.get("ovt_sigpric_sel_bid_tot_req")))
+            buy_1 = abs(self._parse_signed_int(res.get("ovt_sigpric_buy_bid_qty_1")))
+            buy_4 = abs(self._parse_signed_int(res.get("ovt_sigpric_buy_bid_qty_4")))
+            buy_5 = abs(self._parse_signed_int(res.get("ovt_sigpric_buy_bid_qty_5")))
+            buy_bid_1 = abs(self._parse_signed_float(res.get("ovt_sigpric_buy_bid_1")))
+
+            ah_tv_krw = cur_prc * float(acc_qty)
+            is_limit_up = bool(flu_rt >= 9.5 and sel_tot == 0 and buy_bid_1 > 0)
+            bid1_conc = (buy_1 / buy_tot) if buy_tot > 0 else 0.0
+            tail_conc = ((buy_4 + buy_5) / buy_tot) if buy_tot > 0 else 0.0
+            buy_notional_krw = float(buy_tot) * cur_prc
+            fake_bid_flag = bool(
+                (not is_limit_up and buy_tot > 0 and bid1_conc < 0.15 and tail_conc > 0.65)
+                or (ah_tv_krw < 100_000_000.0 and buy_notional_krw / max(ah_tv_krw, 1.0) > 15.0)
+            )
+            return {
+                "code": clean_code,
+                "cur_prc": cur_prc,
+                "acc_trde_qty": acc_qty,
+                "ah_tv_krw": ah_tv_krw,
+                "ah_tv_eok": ah_tv_krw / 100_000_000.0,
+                "flu_rt": flu_rt,
+                "buy_tot_req": buy_tot,
+                "sel_tot_req": sel_tot,
+                "bid1_concentration": round(bid1_conc, 4),
+                "is_limit_up": is_limit_up,
+                "fake_bid_flag": fake_bid_flag,
+            }
+        except Exception as e:
+            logger.debug(f"ka10087 시간외 단일가 상세 조회 예외 ({stock_code}): {e}")
+            return {}
+
+    def get_expected_execution_ranking_ka10029(
+        self,
+        mrkt_tp: str = "001",
+        sort_tp: str = "1",
+        trde_qty_cnd: str = "10",
+        stk_cnd: str = "4",
+        crd_cnd: str = "0",
+        pric_cnd: str = "8",
+        stex_tp: str = "1",
+        limit: int = 80,
+    ) -> list:
+        """동시호가 예상체결 등락률 상위 조회(ka10029)."""
+        try:
+            res = self.rank_api.top_expected_execution_change_rate_request_ka10029(
+                mrkt_tp=mrkt_tp,
+                sort_tp=sort_tp,
+                trde_qty_cnd=trde_qty_cnd,
+                stk_cnd=stk_cnd,
+                crd_cnd=crd_cnd,
+                pric_cnd=pric_cnd,
+                stex_tp=stex_tp,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("exp_cntr_flu_rt_upper") or [])[:limit]:
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                exp_prc = abs(self._parse_signed_float(row.get("exp_cntr_pric")))
+                base_prc = abs(self._parse_signed_float(row.get("base_pric")))
+                exp_qty = abs(self._parse_signed_int(row.get("exp_cntr_qty")))
+                sel_req = abs(self._parse_signed_int(row.get("sel_req")))
+                buy_req = abs(self._parse_signed_int(row.get("buy_req")))
+                sel_bid = abs(self._parse_signed_float(row.get("sel_bid")))
+                buy_bid = abs(self._parse_signed_float(row.get("buy_bid")))
+                exp_tv_krw = exp_prc * float(exp_qty)
+                out.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "exp_prc": exp_prc,
+                    "base_prc": base_prc,
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "exp_qty": exp_qty,
+                    "exp_tv_krw": exp_tv_krw,
+                    "exp_tv_eok": exp_tv_krw / 100_000_000.0,
+                    "sel_req": sel_req,
+                    "buy_req": buy_req,
+                    "sel_bid": sel_bid,
+                    "buy_bid": buy_bid,
+                    "imbal_ratio": buy_req / max(sel_req, 1),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka10029 예상체결 순위 조회 예외 ({mrkt_tp}, stex={stex_tp}): {e}")
+            return []
+
+    def get_top_trading_value_rows_ka10032(
+        self,
+        mrkt_tp: str = "000",
+        mang_stk_incls: str = "0",
+        stex_tp: str = "3",
+        limit: int = 60,
+    ) -> list:
+        """거래대금 상위 정형 리스트(ka10032)."""
+        try:
+            res = self.rank_api.top_trading_value_request_ka10032(
+                mrkt_tp=mrkt_tp,
+                mang_stk_incls=mang_stk_incls,
+                stex_tp=stex_tp,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for idx, row in enumerate((res.get("trde_prica_upper") or [])[:limit], start=1):
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                cur_prc = abs(self._parse_signed_float(row.get("cur_prc")))
+                qty = abs(self._parse_signed_int(row.get("now_trde_qty")))
+                raw_tp = abs(self._parse_signed_float(row.get("trde_prica")))
+                tv_eok = (raw_tp / 100.0) if raw_tp > 0 else (cur_prc * qty / 100_000_000.0)
+                out.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "rank": self._parse_signed_int(row.get("now_rank")) or idx,
+                    "cur_prc": cur_prc,
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "sel_bid": abs(self._parse_signed_float(row.get("sel_bid"))),
+                    "buy_bid": abs(self._parse_signed_float(row.get("buy_bid"))),
+                    "now_trde_qty": qty,
+                    "tv_eok": tv_eok,
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka10032 거래대금 상위 정형 조회 예외 ({mrkt_tp}): {e}")
+            return []
+
+    def get_sudden_volume_surge_ka10023(
+        self,
+        mrkt_tp: str = "000",
+        sort_tp: str = "2",
+        tm_tp: str = "2",
+        tm: str = "",
+        trde_qty_tp: str = "10",
+        stk_cnd: str = "20",
+        pric_tp: str = "8",
+        stex_tp: str = "3",
+        limit: int = 60,
+    ) -> list:
+        """거래량 급증 종목 조회(ka10023, tm_tp='1':분 / '2':전일)."""
+        try:
+            res = self.rank_api.sudden_increase_trading_volume_request_ka10023(
+                mrkt_tp=mrkt_tp,
+                sort_tp=sort_tp,
+                tm_tp=tm_tp,
+                trde_qty_tp=trde_qty_tp,
+                stk_cnd=stk_cnd,
+                pric_tp=pric_tp,
+                stex_tp=stex_tp,
+                tm=tm,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("trde_qty_sdnin") or [])[:limit]:
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                out.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "cur_prc": abs(self._parse_signed_float(row.get("cur_prc"))),
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "prev_trde_qty": abs(self._parse_signed_int(row.get("prev_trde_qty"))),
+                    "now_trde_qty": abs(self._parse_signed_int(row.get("now_trde_qty"))),
+                    "sdnin_qty": abs(self._parse_signed_int(row.get("sdnin_qty"))),
+                    "sdnin_rt": self._parse_signed_float(row.get("sdnin_rt")),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka10023 거래량 급증 조회 예외 ({mrkt_tp}, tm_tp={tm_tp}): {e}")
+            return []
+
+    def get_vi_triggered_stocks_ka10054(
+        self,
+        market_type: str = "000",
+        before_market_type: str = "1",
+        motion_direction: str = "1",
+        motion_type: str = "0",
+        stock_exchange_type: str = "3",
+    ) -> list:
+        """변동성완화장치(VI) 발동 종목 조회(ka10054)."""
+        try:
+            res = self.stock_info_api.volatility_mitigation_device_triggered_stocks_request_ka10054(
+                market_type=market_type,
+                before_market_type=before_market_type,
+                motion_type=motion_type,
+                motion_direction=motion_direction,
+                stock_exchange_type=stock_exchange_type,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("motn_stk") or []):
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                out.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "motn_pric": abs(self._parse_signed_float(row.get("motn_pric"))),
+                    "acc_trde_qty": abs(self._parse_signed_int(row.get("acc_trde_qty"))),
+                    "proc_time": str(row.get("trde_cntr_proc_time", "") or "").strip(),
+                    "release_time": str(row.get("virelis_time", "") or "").strip(),
+                    "viaplc_tp": str(row.get("viaplc_tp", "") or "").strip(),
+                    "vimotn_cnt": abs(self._parse_signed_int(row.get("vimotn_cnt"))),
+                    "open_pre_flu_rt": self._parse_signed_float(row.get("open_pric_pre_flu_rt")),
+                    "stex_tp": str(row.get("stex_tp", "") or "").strip(),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka10054 VI 발동 조회 예외: {e}")
+            return []
+
+    def get_theme_groups_ka90001(
+        self,
+        qry_tp: str = "0",
+        date_tp: str = "1",
+        flu_pl_amt_tp: str = "3",
+        stex_tp: str = "3",
+        thema_nm: str = "",
+        stk_cd: str = "",
+    ) -> list:
+        """테마 그룹 순위/목록 조회(ka90001)."""
+        try:
+            res = self.theme_api.theme_group_list_request_ka90001(
+                qry_tp=qry_tp,
+                date_tp=date_tp,
+                flu_pl_amt_tp=flu_pl_amt_tp,
+                stex_tp=stex_tp,
+                stk_cd=stk_cd,
+                thema_nm=thema_nm,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("thema_grp") or []):
+                grp_cd = str(row.get("thema_grp_cd", "") or "").strip()
+                nm = str(row.get("thema_nm", "") or "").strip()
+                if not grp_cd:
+                    continue
+                out.append({
+                    "thema_grp_cd": grp_cd,
+                    "thema_nm": nm,
+                    "stk_num": self._parse_signed_int(row.get("stk_num")),
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "rising_stk_num": self._parse_signed_int(row.get("rising_stk_num")),
+                    "fall_stk_num": self._parse_signed_int(row.get("fall_stk_num")),
+                    "dt_prft_rt": self._parse_signed_float(row.get("dt_prft_rt")),
+                    "main_stk": str(row.get("main_stk", "") or "").strip(),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka90001 테마 그룹 조회 예외: {e}")
+            return []
+
+    def get_theme_components_ka90002(
+        self,
+        thema_grp_cd: str,
+        stex_tp: str = "3",
+        date_tp: str = "1",
+    ) -> dict:
+        """테마 구성종목 조회(ka90002)."""
+        grp = str(thema_grp_cd or "").strip()
+        if not grp:
+            return {"flu_rt": 0.0, "stocks": []}
+        try:
+            res = self.theme_api.theme_component_stocks_request_ka90002(
+                thema_grp_cd=grp,
+                stex_tp=stex_tp,
+                date_tp=date_tp,
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return {"flu_rt": 0.0, "stocks": []}
+            stocks = []
+            for row in (res.get("thema_comp_stk") or []):
+                cc = self._sanitize_code(row.get("stk_cd", ""))
+                if not cc or cc == "000000":
+                    continue
+                cur_prc = abs(self._parse_signed_float(row.get("cur_prc")))
+                qty = abs(self._parse_signed_int(row.get("acc_trde_qty")))
+                stocks.append({
+                    "code": cc,
+                    "name": str(row.get("stk_nm", "") or cc).strip(),
+                    "cur_prc": cur_prc,
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "acc_trde_qty": qty,
+                    "est_tv_eok": (cur_prc * float(qty)) / 100_000_000.0,
+                })
+            return {
+                "flu_rt": self._parse_signed_float(res.get("flu_rt")),
+                "dt_prft_rt": self._parse_signed_float(res.get("dt_prft_rt")),
+                "stocks": stocks,
+            }
+        except Exception as e:
+            logger.debug(f"ka90002 테마 구성종목 조회 예외 ({thema_grp_cd}): {e}")
+            return {"flu_rt": 0.0, "stocks": []}
 
 KiwoomClient = KiwoomRealClient
 
