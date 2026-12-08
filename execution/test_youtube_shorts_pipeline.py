@@ -272,6 +272,17 @@ class TestUploadYouTubeShorts(unittest.TestCase):
             self.assertEqual(r2["status"], "SKIPPED_DUPLICATE")
             self.assertEqual(mock_yt.videos.return_value.insert.call_count, 1)
 
+            # 기존 비공개 영상 public 전환 + 댓글 게시 확인
+            mock_yt.videos.return_value.update.return_value.execute.return_value = {"id": "vid_12345", "status": {"privacyStatus": "public"}}
+            with patch("execution.upload_youtube_shorts.time.sleep", return_value=None):
+                r3 = upload_youtube_shorts(
+                    meta_path=m_p, last_upload_path=last_p,
+                    publish_video_id="vid_12345", auto_public=True, youtube_service=mock_yt,
+                )
+            self.assertEqual(r3["status"], "PUBLISHED_UPDATED")
+            self.assertEqual(r3["privacy"], "public")
+            self.assertEqual(r3["comment_id"], "cmt_999")
+
 
 class TestRunShortsPipeline(unittest.TestCase):
     def test_redaction_and_holiday_guard(self) -> None:
@@ -288,20 +299,21 @@ class TestRunShortsPipeline(unittest.TestCase):
             mock_yt.commentThreads.return_value.insert.return_value.execute.return_value = {"id": "c1"}
 
             out_mp4 = os.path.join(tmp, "pipe.mp4")
-            rc, res = run_shorts_pipeline(
-                target_date="20261208",
-                receipt_json=os.path.join(PROJECT_ROOT, ".tmp", "cafe24_20261208_receipt.json"),
-                out_mp4=out_mp4,
-                fps=4,
-                no_tts=True,
-                dry_run_upload=False,
-                post_comment=True,
-                lock_path=os.path.join(tmp, "pipe.lock"),
-                youtube_service=mock_yt,
-                tmp_dir=tmp,
-                work_dir=os.path.join(tmp, "w1"),
-                last_upload_path=os.path.join(tmp, "last.json"),
-            )
+            with patch("execution.upload_youtube_shorts.time.sleep", return_value=None):
+                rc, res = run_shorts_pipeline(
+                    target_date="20261208",
+                    receipt_json=os.path.join(PROJECT_ROOT, ".tmp", "cafe24_20261208_receipt.json"),
+                    out_mp4=out_mp4,
+                    fps=4,
+                    no_tts=True,
+                    dry_run_upload=False,
+                    post_comment=True,
+                    lock_path=os.path.join(tmp, "pipe.lock"),
+                    youtube_service=mock_yt,
+                    tmp_dir=tmp,
+                    work_dir=os.path.join(tmp, "w1"),
+                    last_upload_path=os.path.join(tmp, "last.json"),
+                )
             self.assertEqual(rc, EXIT_OK)
             self.assertEqual(res["upload"]["video_id"], "yt_pipe_01")
 

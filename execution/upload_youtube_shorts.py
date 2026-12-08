@@ -304,6 +304,51 @@ def _resumable_insert_with_retry(request: Any, max_retries: int = 5) -> Dict[str
     return response
 
 
+def _post_pinned_comment_with_retry(
+    youtube_service: Any,
+    video_id: str,
+    comment_text: str,
+    privacy_status: str,
+    initial_delay_s: float = 2.5,
+    max_attempts: int = 3,
+) -> Tuple[Optional[str], Optional[str]]:
+    """업로드 직후 공개/일부공개 영상에 투명성 고정 댓글 게시 (전파 지연/일시 오류 재시도)."""
+    if not comment_text.strip():
+        return None, None
+    if privacy_status == "private":
+        return None, "SKIPPED_COMMENT_ON_PRIVATE_VIDEO"
+    if initial_delay_s > 0:
+        time.sleep(initial_delay_s)
+    last_err = None
+    for attempt in range(max_attempts):
+        try:
+            c_req = youtube_service.commentThreads().insert(
+                part="snippet",
+                body={
+                    "snippet": {
+                        "videoId": video_id,
+                        "topLevelComment": {"snippet": {"textOriginal": comment_text}},
+                    }
+                },
+            )
+            c_resp = c_req.execute()
+            return c_resp.get("id"), None
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+    return None, last_err
+
+
+def _resolve_default_privacy(privacy: Optional[str], auto_public: bool = False) -> str:
+    if auto_public:
+        return "public"
+    cand = (privacy or os.environ.get("YOUTUBE_DEFAULT_PRIVACY") or "public").strip().lower()
+    if cand in ("public", "unlisted", "private"):
+        return cand
+    return "public"
+
+
 def upload_youtube_shorts(
     meta_path: str = DEFAULT_META_PATH,
     video_path: Optional[str] = None,
@@ -312,16 +357,19 @@ def upload_youtube_shorts(
     last_upload_path: str = DEFAULT_LAST_UPLOAD_PATH,
     privacy: str = "public",
     publish_at: Optional[str] = None,
-    post_comment: bool = False,
+    post_comment: bool = True,
     force: bool = False,
     dry_run: bool = False,
     non_interactive: bool = False,
     authenticate: bool = False,
     require_auth_in_dry_run: bool = False,
+    auto_public: bool = False,
+    publish_video_id: Optional[str] = None,
     youtube_service: Any = None,
 ) -> Dict[str, Any]:
-    """YouTube Shorts 업로드(또는 인증/드라이런) 수행."""
-    if authenticate and not video_path and not os.path.exists(meta_path):
+    """YouTube Shorts 업로드(또는 인증/드라이런/기존 영상 공개 전환) 수행."""
+    resolved_privacy = _resolve_default_privacy(privacy, auto_public=auto_public)
+    if authenticate and not video_path and not publish_video_id and not os.path.exists(meta_path):
         creds, used_secret = load_or_refresh_credentials(
             token_path=token_path,
             client_secret_path=client_secret_path,
@@ -340,11 +388,60 @@ def upload_youtube_shorts(
         with open(meta_path, "r", encoding="utf-8") as fp:
             meta = json.load(fp)
 
+    title, desc, tags, cat_id, lang, pinned_comment = sanitize_metadata(meta)
+
+    if publish_video_id:
+        if youtube_service is None:
+            from googleapiclient.discovery import build
+
+            creds, _ = load_or_refresh_credentials(
+                token_path=token_path,
+                client_secret_path=client_secret_path,
+                non_interactive=non_interactive,
+                authenticate=authenticate,
+            )
+            youtube_service = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+        target_priv = "private" if publish_at else resolved_privacy
+        st_body: Dict[str, Any] = {"privacyStatus": target_priv, "selfDeclaredMadeForKids": False}
+        if publish_at:
+            st_body["publishAt"] = publish_at
+        youtube_service.videos().update(
+            part="status",
+            body={"id": publish_video_id, "status": st_body},
+        ).execute()
+        comment_id = None
+        comment_warning = None
+        if post_comment and pinned_comment:
+            comment_id, comment_warning = _post_pinned_comment_with_retry(
+                youtube_service, publish_video_id, pinned_comment, target_priv, initial_delay_s=2.0,
+            )
+        shorts_url = f"https://youtube.com/shorts/{publish_video_id}"
+        v_sha = file_sha256(video_path or meta.get("video_path")) if (video_path or (meta.get("video_path") and os.path.isfile(str(meta.get("video_path"))))) else ""
+        rec = {
+            "video_id": publish_video_id,
+            "url": shorts_url,
+            "sha256": v_sha,
+            "title": title,
+            "privacy": target_priv,
+            "publish_at": publish_at,
+            "uploaded_at": datetime.now().isoformat(timespec="seconds"),
+            "comment_id": comment_id,
+        }
+        _atomic_write_json(last_upload_path, rec)
+        return {
+            "status": "PUBLISHED_UPDATED",
+            "video_id": publish_video_id,
+            "url": shorts_url,
+            "privacy": target_priv,
+            "comment_id": comment_id,
+            "comment_warning": comment_warning,
+        }
+
     v_path = video_path or meta.get("video_path")
     if not v_path or not os.path.isfile(v_path):
         raise FileNotFoundError(f"업로드할 MP4 파일을 찾을 수 없습니다: {v_path}")
 
-    title, desc, tags, cat_id, lang, pinned_comment = sanitize_metadata(meta)
     v_sha = file_sha256(v_path)
     v_size = os.path.getsize(v_path)
 
@@ -389,7 +486,7 @@ def upload_youtube_shorts(
             "video_size_bytes": v_size,
             "sha256": v_sha,
             "title": title,
-            "privacy": "private" if publish_at else privacy,
+            "privacy": "private" if publish_at else resolved_privacy,
             "publish_at": publish_at,
         }
 
@@ -407,7 +504,7 @@ def upload_youtube_shorts(
     from googleapiclient.http import MediaIoBaseUpload
 
     status_body: Dict[str, Any] = {
-        "privacyStatus": "private" if publish_at else privacy,
+        "privacyStatus": "private" if publish_at else resolved_privacy,
         "selfDeclaredMadeForKids": False,
     }
     if publish_at:
@@ -439,20 +536,9 @@ def upload_youtube_shorts(
     comment_id = None
     comment_warning = None
     if post_comment and pinned_comment:
-        try:
-            c_req = youtube_service.commentThreads().insert(
-                part="snippet",
-                body={
-                    "snippet": {
-                        "videoId": vid,
-                        "topLevelComment": {"snippet": {"textOriginal": pinned_comment}},
-                    }
-                },
-            )
-            c_resp = c_req.execute()
-            comment_id = c_resp.get("id")
-        except Exception as exc:
-            comment_warning = str(exc)
+        comment_id, comment_warning = _post_pinned_comment_with_retry(
+            youtube_service, vid, pinned_comment, status_body["privacyStatus"],
+        )
 
     receipt_record = {
         "video_id": vid,
@@ -484,8 +570,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--token", default=DEFAULT_TOKEN_PATH)
     p.add_argument("--client-secret", default=None)
     p.add_argument("--privacy", choices=("public", "unlisted", "private"), default="public")
+    p.add_argument("--auto-public", action="store_true", help="환경변수 무시하고 즉시 전체 공개(public) 업로드")
+    p.add_argument("--publish-video-id", default=None, help="기존 비공개/일부공개 Video ID를 공개 전환 + 댓글 게시")
     p.add_argument("--publish-at", default=None, help="RFC3339 예약 공개 시각 (예: 2026-12-09T16:00:00+09:00)")
-    p.add_argument("--post-comment", action="store_true", help="메타데이터 pinned_comment를 댓글로 자동 게시")
+    p.add_argument("--post-comment", dest="post_comment", action="store_true", help="메타데이터 pinned_comment 자동 게시(기본 활성)")
+    p.add_argument("--no-post-comment", dest="post_comment", action="store_false", help="업로드 후 고정 댓글 게시 생략")
+    p.set_defaults(post_comment=True)
     p.add_argument("--force", action="store_true", help="동일 SHA-256 중복 업로드 방지 무시")
     p.add_argument("--dry-run", action="store_true", help="실제 업로드 없이 검증만 수행")
     p.add_argument("--non-interactive", action="store_true", help="토큰 누락/만료 시 exit code 2 (AUTH_REQUIRED)")
@@ -510,6 +600,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             non_interactive=args.non_interactive,
             authenticate=args.authenticate,
             require_auth_in_dry_run=args.require_auth_in_dry_run,
+            auto_public=args.auto_public,
+            publish_video_id=args.publish_video_id,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return EXIT_OK

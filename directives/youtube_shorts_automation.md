@@ -54,4 +54,4 @@
 ## 5. 일일 자동 실행 (Windows 작업 스케줄러 권장)
 - `Scalp120t_YouTube_Shorts_Daily`: 평일(월~금) **`16:00`** 실행
   - `scalp_120t_bot.py` (`15:25` 종료)와 `daily_5lines_bot.py --mode plan` (`15:40`) 완료 후 실행되므로 키움 REST 충돌이 없습니다.
-  - 기본 공개 설정: `--privacy public` (필요 시 `--privacy unlisted` 또는 `--publish-at` 전환 가능).
+  - 기본 공개 설정: `--privacy public` (및 `--auto-public`, 투명성 고정 댓글 `commentThreads.insert` 자동 게시 + 전파 지연 재시도 기본 활성; 필요 시 `--privacy unlisted` / `--no-post-comment` / `--publish-at` 전환 가능).
