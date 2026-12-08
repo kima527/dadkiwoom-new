@@ -503,7 +503,18 @@ def inject_stage3_leaders_into_bot(
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s")
+    log_dir = os.path.join(PROJECT_ROOT, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"premarket_stage2_3_{datetime.now().strftime('%Y%m%d')}.log")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+        force=True,
+    )
     parser = argparse.ArgumentParser(description="Stage 2 동시호가 + Stage 3 장초반 주도주 1군 압축 스캐너")
     parser.add_argument("--mode", type=str, default="stage3", choices=["stage2", "stage3", "daemon"])
     parser.add_argument("--date", type=str, default=None)

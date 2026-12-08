@@ -304,8 +304,17 @@ class TestP0CatalystFoundation(unittest.TestCase):
             self.assertIn(["000660"], ws.unreg_calls)
             self.assertTrue(bot.condition_picks["042700"]["active"])
 
-            # 퇴출된 종목은 30분 쿨다운 동안 일반 조건검색 재편입 차단
-            self.assertFalse(bot.on_condition_insert("000660", "Traiding", price_hint=20000.0, name_hint="식은종목"))
+            # 퇴출된 종목은 30분 쿨다운 동안 일반 조건검색 재편입 차단 (20,000원은 0.255% 호가가드는 통과하므로 순수 쿨다운 차단 검증)
+            self.assertFalse(
+                bot.on_condition_insert(
+                    "000660",
+                    "Traiding",
+                    price_hint=20000.0,
+                    name_hint="식은종목",
+                    now_dt=t_now_dt,
+                    now_ts=t_now + 60.0,
+                )
+            )
 
             # 3) 관문선 칼손절 시 EOD 재진입 잠금 기록 확인
             bot._record_closed_trade_and_check_breaker(

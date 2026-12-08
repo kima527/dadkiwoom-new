@@ -500,7 +500,18 @@ def run_stage1_pipeline(
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s")
+    log_dir = os.path.join(PROJECT_ROOT, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"stage1_catalyst_{datetime.now().strftime('%Y%m%d')}.log")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+        force=True,
+    )
     parser = argparse.ArgumentParser(description="Stage 1 장후 시간외·DART·미국장 테마 스캐너")
     parser.add_argument("--date", type=str, default=None, help="대상 영업일(YYYYMMDD)")
     parser.add_argument("--phase", type=str, default="evening", choices=["evening", "morning"])

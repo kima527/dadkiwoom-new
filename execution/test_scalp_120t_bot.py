@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -239,12 +240,16 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertFalse(bot.on_condition_insert("247540", "Traiding", price_hint=150000.0, name_hint="에코프로비엠"))
             self.assertFalse(bot.on_condition_insert("000660", "Traiding", price_hint=200000.0, name_hint="SK하이닉스"))
 
-            # ETF / 우선주 / 1,000원 미만 / 1호가 > 0.20% 제외
+            # ETF / 우선주 / 1,000원 미만 / 1호가 > max_tick_pct(기본 0.255%, 엄격 0.20%) 제외
             self.assertFalse(bot.on_condition_insert("069500", "Traiding", price_hint=40000.0, name_hint="KODEX 200"))
             self.assertFalse(bot.on_condition_insert("005935", "Traiding", price_hint=60000.0, name_hint="삼성전자우"))
             self.assertFalse(bot.on_condition_insert("300010", "Traiding", price_hint=900.0, name_hint="동전주"))
             self.assertGreater(calc_tick_pct(21000.0), 0.20)
-            self.assertFalse(bot.on_condition_insert("300020", "Traiding", price_hint=21000.0, name_hint="고호가주"))
+            self.assertLessEqual(calc_tick_pct(21000.0), 0.255)
+            # 기본 max_tick_pct=0.255에서는 20,000~24,950원대 주도주 편입 허용, 0.20% 엄격 설정 시에는 차단
+            self.assertTrue(bot.on_condition_insert("300020", "Traiding", price_hint=21000.0, name_hint="이만원대주도주"))
+            bot_strict = self._new_bot(tmp, max_tick_pct=0.20)
+            self.assertFalse(bot_strict.on_condition_insert("300020", "Traiding", price_hint=21000.0, name_hint="고호가주"))
 
             # 정상 주도주(1호가 <= 0.20%) 편입 및 이탈 처리
             self.assertLessEqual(calc_tick_pct(10500.0), 0.20)
@@ -955,10 +960,19 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertTrue(res_unk_ok["should_buy"], res_unk_ok)
 
-            # 3) 233740 최근 3분(180초) 변동률 <= -0.5% 급락 시 코스닥(042700) 및 미확인(999999) 진입 차단
-            t_plunge = t_gold + timedelta(seconds=10)
+            # 3) 233740 레버리지 보정(drop_3m=-0.9%): -0.60%는 3분 급락 미발동, -1.00% 급락 시 코스닥·미확인 차단
+            t_plunge_mild = t_gold + timedelta(seconds=10)
             bot.on_real_tick(
-                {"code": "233740", "price": 9940.0, "qty": 500, "time": t_plunge.strftime("%H%M%S")},
+                {"code": "233740", "price": 9940.0, "qty": 50, "time": t_plunge_mild.strftime("%H%M%S")},
+                now_dt=t_plunge_mild,
+                now_ts=t_plunge_mild.timestamp(),
+            )
+            ev_mild = bot.market_index_filter.evaluate("KOSDAQ", now_dt=t_plunge_mild, now_ts=t_plunge_mild.timestamp())
+            self.assertNotIn("3분 -0.9% 급락", ev_mild["reason"])
+
+            t_plunge = t_gold + timedelta(seconds=15)
+            bot.on_real_tick(
+                {"code": "233740", "price": 9900.0, "qty": 500, "time": t_plunge.strftime("%H%M%S")},
                 now_dt=t_plunge,
                 now_ts=t_plunge.timestamp(),
             )
@@ -971,7 +985,7 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertFalse(res_kq_drop["should_buy"])
             self.assertIn("MARKET_INDEX_BLOCK", res_kq_drop["reason"])
-            self.assertIn("3분 -0.5% 급락", res_kq_drop["reason"])
+            self.assertIn("3분 -0.9% 급락", res_kq_drop["reason"])
 
             res_unk_drop = bot.evaluate_entry_candidate(
                 "320010", "미확인종목", fin_px, df_120t, df_2m, df_daily, df_1m,
@@ -1419,6 +1433,132 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertFalse(r_dup["should_buy"])
             self.assertIn("필터2 중복차단", r_dup["reason"])
+
+    def test_21_state_date_persists_on_zero_trade_rollover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "scalp_120t_state.json")
+            with open(state_path, "w", encoding="utf-8") as fp:
+                json.dump(
+                    {
+                        "date": "20200101",
+                        "position": None,
+                        "daily_realized_pnl_pct": -1.5,
+                        "trade_count": 1,
+                        "trade_history": [{"code": "136540", "side": "SELL"}],
+                    },
+                    fp,
+                )
+
+            bot = self._new_bot(tmp)
+            today_s = datetime.now().strftime("%Y%m%d")
+            self.assertEqual(bot.state["date"], today_s)
+            self.assertEqual(bot._persisted_state_date, "20200101")
+
+            # 매매가 0건이어도 첫 run_cycle 호출 시 디스크 상태 파일 날짜·당일 카운터 즉시 갱신
+            now_dt = datetime.now().replace(hour=9, minute=5, second=0, microsecond=0)
+            res = bot.run_cycle(now_dt=now_dt, now_ts=now_dt.timestamp())
+            self.assertIn(res["status"], ("SCANNING", "OUTSIDE_ENTRY_WINDOW", "REST_QUIET_WINDOW"))
+
+            with open(state_path, "r", encoding="utf-8") as fp:
+                saved = json.load(fp)
+            self.assertEqual(saved["date"], today_s)
+            self.assertEqual(saved["trade_count"], 0)
+            self.assertEqual(saved["trade_history"], [])
+            self.assertEqual(bot._persisted_state_date, today_s)
+
+            # 자정/다음날 롤오버(오버나잇 포지션 보존 + 날짜 갱신)
+            bot.state["position"] = {"code": "005930", "qty": 1, "entry_price": 70000.0}
+            next_day = now_dt + timedelta(days=1)
+            bot._ensure_today_state(next_day)
+            with open(state_path, "r", encoding="utf-8") as fp:
+                saved_next = json.load(fp)
+            self.assertEqual(saved_next["date"], next_day.strftime("%Y%m%d"))
+            self.assertEqual(saved_next["position"]["code"], "005930")
+
+    def test_22_rest_ttl_45s_and_accel_rvp_composite_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI()
+            calls = {"m2": 0, "m1": 0}
+            df_m2 = _make_gate_above_df(n=30, gate_base=10000.0, final_price=10500.0, freq="2min")
+            df_m1 = _make_gate_above_df(n=30, gate_base=10000.0, final_price=10500.0, freq="1min")
+
+            def _get_m2(code):
+                calls["m2"] += 1
+                return df_m2
+
+            def _get_m1(code):
+                calls["m1"] += 1
+                return df_m1
+
+            api.get_2m_candles = _get_m2
+            api.get_1m_candles = _get_m1
+
+            bot = self._new_bot(tmp, api=api)
+
+            # 1) 1분/2분봉 REST 캐시 TTL 45초 검증
+            with patch("execution.scalp_120t_bot.is_rest_quiet_window", return_value=False), \
+                 patch("execution.scalp_120t_bot.time.time", side_effect=[1000.0, 1000.0, 1040.0, 1040.0, 1046.0, 1046.0]):
+                bot._get_2m_df("042700")
+                bot._get_1m_df("042700")
+                bot._get_2m_df("042700")
+                bot._get_1m_df("042700")
+                self.assertEqual(calls, {"m2": 1, "m1": 1})
+                bot._get_2m_df("042700")
+                bot._get_1m_df("042700")
+                self.assertEqual(calls, {"m2": 2, "m1": 2})
+
+            # 2) 가속도 복합 판정: accel_3s=22일 때 RVP60=130%는 실패, RVP60>=150%는 통과 / accel_3s=19는 항상 실패
+            t0 = datetime(2026, 12, 8, 9, 50, 0).timestamp()
+            with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 130.0}):
+                bot.accel_engine.rankings["042000"] = 22.0
+                ok_low_rvp, info_low = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertFalse(ok_low_rvp)
+                self.assertFalse(info_low["accel_combo_used"])
+
+            with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 162.5}):
+                bot.accel_engine.rankings["042000"] = 22.0
+                ok_combo, info_combo = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertTrue(ok_combo)
+                self.assertTrue(info_combo["accel_combo_used"])
+
+                bot.accel_engine.rankings["042000"] = 19.0
+                ok_too_slow, _ = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertFalse(ok_too_slow)
+
+    def test_23_market_index_vwap_vrebound_override_and_crash_guard(self):
+        f = MarketIndexFilter()  # 기본 drop_3m=-0.9%, V반등 예외(+0.8% 저점반등 & 3분+0.20% & 양봉)
+        base_dt = datetime(2026, 12, 8, 9, 4, 0)
+
+        # 계단식 하락: 09:04 VWAP 상단 대량(4050 x 1000) -> 09:05~09:07 하락 후 음봉 마감 (저점 3900)
+        seq = [
+            (datetime(2026, 12, 8, 9, 4, 10), 4050.0, 1000),
+            (datetime(2026, 12, 8, 9, 5, 10), 4000.0, 200),
+            (datetime(2026, 12, 8, 9, 5, 50), 3950.0, 200),
+            (datetime(2026, 12, 8, 9, 6, 10), 3950.0, 200),
+            (datetime(2026, 12, 8, 9, 6, 50), 3900.0, 200),  # 09:06 음봉(3950->3900) 확정용
+        ]
+        for dt_i, px_i, v_i in seq:
+            f.on_tick("233740", px_i, v_i, now_dt=dt_i, now_ts=dt_i.timestamp(), time_hhmmss=dt_i.strftime("%H%M%S"))
+
+        # 09:07:05 아직 직전 완성봉(09:06) 음봉 -> 여전히 VWAP 하단 차단
+        t_down = datetime(2026, 12, 8, 9, 7, 5)
+        f.on_tick("233740", 3920.0, 10, now_dt=t_down, now_ts=t_down.timestamp(), time_hhmmss=t_down.strftime("%H%M%S"))
+        ev_down = f.evaluate("KOSDAQ", now_dt=t_down, now_ts=t_down.timestamp())
+        self.assertTrue(ev_down["blocked"])
+        self.assertFalse(ev_down["vwap_rebound_override"])
+        self.assertIn("VWAP 하단", ev_down["reason"])
+
+        # 09:08 양봉 완성(3910 -> 3945) 후 09:09:10 현재가 3960 (저점 3900 대비 +1.54% >= 0.8%, 3분 +1.54% >= 0.20%, VWAP ~4006 하단)
+        f.on_tick("233740", 3910.0, 20, now_dt=datetime(2026, 12, 8, 9, 8, 10), now_ts=datetime(2026, 12, 8, 9, 8, 10).timestamp(), time_hhmmss="090810")
+        f.on_tick("233740", 3945.0, 20, now_dt=datetime(2026, 12, 8, 9, 8, 50), now_ts=datetime(2026, 12, 8, 9, 8, 50).timestamp(), time_hhmmss="090850")
+        t_reb = datetime(2026, 12, 8, 9, 9, 10)
+        f.on_tick("233740", 3960.0, 20, now_dt=t_reb, now_ts=t_reb.timestamp(), time_hhmmss="090910")
+
+        ev_reb = f.evaluate("KOSDAQ", now_dt=t_reb, now_ts=t_reb.timestamp())
+        self.assertFalse(ev_reb["blocked"], ev_reb)
+        self.assertFalse(ev_reb["vwap_confirmed"])
+        self.assertTrue(ev_reb["vwap_rebound_override"])
+        self.assertGreaterEqual(ev_reb["rebound_from_low_pct"], 0.8)
 
 
 if __name__ == "__main__":

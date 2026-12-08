@@ -385,16 +385,22 @@ class MarketIndexFilter:
     def __init__(
         self,
         min_warmup_ticks: int = 5,
-        drop_3m_threshold_pct: float = -0.5,
+        drop_3m_threshold_pct: float = -0.9,
         consec_bear_bars: int = 3,
         vwap_buffer_pct: float = 0.0015,
         hold_sec: float = 30.0,
+        enable_vwap_rebound_override: bool = True,
+        rebound_from_low_pct: float = 0.8,
+        rebound_3m_pct: float = 0.20,
     ) -> None:
         self.min_warmup_ticks = max(1, int(min_warmup_ticks))
         self.drop_3m_threshold_pct = -abs(float(drop_3m_threshold_pct))
         self.consec_bear_bars = max(1, int(consec_bear_bars))
         self.vwap_buffer_pct = max(0.0, float(vwap_buffer_pct))
         self.hold_sec = max(0.0, float(hold_sec))
+        self.enable_vwap_rebound_override = bool(enable_vwap_rebound_override)
+        self.rebound_from_low_pct = max(0.0, float(rebound_from_low_pct))
+        self.rebound_3m_pct = float(rebound_3m_pct)
         self._lock = threading.RLock()
         self._states: Dict[str, Dict[str, Any]] = {}
         self._above_since: Dict[str, Optional[float]] = {}
@@ -415,6 +421,7 @@ class MarketIndexFilter:
                 "tick_count": 0,
                 "cum_pv": 0.0,
                 "cum_vol": 0.0,
+                "day_low": 0.0,
                 "last_price": 0.0,
                 "last_ts": 0.0,
                 "ticks": deque(),
@@ -481,6 +488,8 @@ class MarketIndexFilter:
             if vol > 0:
                 st["cum_pv"] += px * vol
                 st["cum_vol"] += vol
+            if st.get("day_low", 0.0) <= 0 or px < float(st["day_low"]):
+                st["day_low"] = px
             st["last_price"] = px
             st["last_ts"] = ts
             st["ticks"].append((ts, px))
@@ -580,15 +589,30 @@ class MarketIndexFilter:
                 and all(float(b["close"]) < float(b["open"]) for b in recent_bars)
             )
             vwap_ok, vwap_msg = self.is_vwap_confirmed(proxy_code, last_price, vwap, now=ref_ts)
+            day_low = float(st.get("day_low", 0.0) or 0.0)
+            rebound_from_low_pct = ((last_price - day_low) / day_low * 100.0) if day_low > 0 else 0.0
+            last_1m_bull = bool(completed and float(completed[-1]["close"]) > float(completed[-1]["open"]))
+            v_rebound_ok = bool(
+                self.enable_vwap_rebound_override
+                and day_low > 0
+                and rebound_from_low_pct >= self.rebound_from_low_pct
+                and change_3m_pct >= self.rebound_3m_pct
+                and last_1m_bull
+            )
 
         reasons: List[str] = []
-        if not vwap_ok:
+        if (not vwap_ok) and (not v_rebound_ok):
             reasons.append(vwap_msg)
         if change_3m_pct <= self.drop_3m_threshold_pct:
-            reasons.append(f"3분 -0.5% 급락({change_3m_pct:+.2f}%)")
+            reasons.append(f"3분 {self.drop_3m_threshold_pct:+.1f}% 급락({change_3m_pct:+.2f}%)")
         if three_consec_bear:
             reasons.append("1분봉 3연속 음봉")
 
+        eff_vwap_status = (
+            f"{vwap_msg} [V반등 예외: 저점+{rebound_from_low_pct:.2f}%, 3분{change_3m_pct:+.2f}%]"
+            if ((not vwap_ok) and v_rebound_ok)
+            else vwap_msg
+        )
         blocked = len(reasons) > 0
         reason_str = f"MARKET_INDEX_BLOCK: {' / '.join(reasons)}" if blocked else ""
         return {
@@ -599,10 +623,13 @@ class MarketIndexFilter:
             "market": mkt_label,
             "tick_count": tick_count,
             "last_price": round(last_price, 2),
+            "day_low": round(day_low, 2),
+            "rebound_from_low_pct": round(rebound_from_low_pct, 3),
             "vwap": round(vwap, 2),
             "vwap_threshold": round(vwap * (1.0 + self.vwap_buffer_pct), 2),
             "vwap_confirmed": vwap_ok,
-            "vwap_status": vwap_msg,
+            "vwap_rebound_override": v_rebound_ok,
+            "vwap_status": eff_vwap_status,
             "change_3m_pct": round(change_3m_pct, 3),
             "three_consec_bear_1m": three_consec_bear,
             "reasons": reasons,
@@ -619,7 +646,7 @@ class Scalp120tBot:
         self,
         dry_run: bool = True,
         budget_cap: float = 1_000_000.0,
-        max_tick_pct: float = 0.20,
+        max_tick_pct: float = 0.255,
         min_price: float = 1000.0,
         min_rvp_60s: float = 120.0,
         min_accel_3s: int = MIN_TICK_COUNT_3S,
@@ -749,6 +776,7 @@ class Scalp120tBot:
         self.should_stop: bool = False
         self._breaker_cancel_done: bool = False
 
+        self._persisted_state_date: str = ""
         self.state = self._load_state()
 
     # -----------------------------------------------------------------------
@@ -776,6 +804,7 @@ class Scalp120tBot:
     def _load_state(self, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
         today_s = (now_dt or datetime.now()).strftime("%Y%m%d")
         base = self._default_state(today_s)
+        saved_date = ""
         if os.path.exists(self.state_path):
             try:
                 with open(self.state_path, "r", encoding="utf-8") as fp:
@@ -788,21 +817,28 @@ class Scalp120tBot:
                         base["position"] = loaded.get("position")
             except Exception as exc:
                 logger.warning(f"단타 상태 파일 로드 실패({self.state_path}), 초기화: {exc}")
+        self._persisted_state_date = saved_date
         return base
 
     def _save_state(self) -> None:
         with self._state_lock:
             _atomic_write_json(self.state_path, self.state)
+            self._persisted_state_date = str(self.state.get("date") or "")
 
     def _ensure_today_state(self, now: datetime) -> None:
         today_s = now.strftime("%Y%m%d")
         with self._state_lock:
             cur_date = str(self.state.get("date") or "")
+            persisted_date = str(getattr(self, "_persisted_state_date", "") or "")
             if (not cur_date) or (today_s > cur_date):
                 pos = self.state.get("position")
                 self.state = self._default_state(today_s)
                 self.state["position"] = pos
                 self._breaker_cancel_done = False
+                self._save_state()
+            elif persisted_date != cur_date:
+                # 전일 상태 파일이 메모리에만 당일 기본 상태로 전환된 뒤 무거래가 지속돼도
+                # 디스크의 date 및 당일 누적 지표가 즉시 갱신되도록 1회 영속화한다.
                 self._save_state()
 
     # -----------------------------------------------------------------------
@@ -1221,12 +1257,20 @@ class Scalp120tBot:
         except Exception as exc:
             logger.debug(f"WS 0B/0D 구독 동기화 예외: {exc}")
 
-    def on_condition_insert(self, code: str, cond_name: str = "", price_hint: Optional[float] = None, name_hint: str = "") -> bool:
+    def on_condition_insert(
+        self,
+        code: str,
+        cond_name: str = "",
+        price_hint: Optional[float] = None,
+        name_hint: str = "",
+        now_dt: Optional[datetime] = None,
+        now_ts: Optional[float] = None,
+    ) -> bool:
         """
         키움 실시간 조건검색식 편입(CNSR) 콜백 (웹소켓 이벤트루프 블로킹 방지를 위해 무차단 인메모리 처리):
         1) 지수 프록시 ETF(122630/233740) 및 일봉 봇 보유·매수 예정 종목 무조건 제외
         2) code/name 기반 ETF/ETN/스팩/우선주/관리종목 제외
-        3) price_hint/실시간 체결가 기반 <1,000원 or 1호가 > 0.20% 제외 (가격 미수신 시 run_cycle에서 2차 검증)
+        3) price_hint/실시간 체결가 기반 <1,000원 or 1호가 > max_tick_pct(기본 0.255%) 제외 (가격 미수신 시 run_cycle에서 2차 검증)
         """
         cc = normalize_code(code)
         if not cc or len(cc) != 6 or not cc.isalnum() or cc == "000000":
@@ -1236,8 +1280,8 @@ class Scalp120tBot:
             logger.debug(f"🛡️ [지수 프록시 매매 격리 제외] 조건검색 편입({cc}, {cond_name}) 차단")
             return False
 
-        now = datetime.now()
-        now_ts = time.time()
+        now = now_dt or datetime.now()
+        now_ts = float(now_ts if now_ts is not None else (now_dt.timestamp() if now_dt is not None else time.time()))
         if cc in self.load_daily5_excluded_codes(now_dt=now):
             logger.info(f"🛡️ [일봉 봇 격리 제외] 조건검색 편입({cc}, {cond_name}) 차단")
             return False
@@ -1260,7 +1304,7 @@ class Scalp120tBot:
             tick_pct = calc_tick_pct(px)
             if px < self.min_price or tick_pct > self.max_tick_pct:
                 logger.info(
-                    f"⏭️ [유동성·호가 가드 제외] {nm}({cc}) 현재가:{px:,.0f}원, 1호가비율:{tick_pct:.3f}% (기준: >=1,000원, <={self.max_tick_pct:.2f}%)"
+                    f"⏭️ [유동성·호가 가드 제외] {nm}({cc}) 현재가:{px:,.0f}원, 1호가비율:{tick_pct:.3f}% (기준: >=1,000원, <={self.max_tick_pct:g}%)"
                 )
                 return False
 
@@ -1609,12 +1653,12 @@ class Scalp120tBot:
 
     def _get_2m_df(self, code: str) -> pd.DataFrame:
         if hasattr(self.api, "get_2m_candles"):
-            return self._get_cached_df(self._m2_cache, code, ttl_sec=10.0, fetcher=self.api.get_2m_candles)
+            return self._get_cached_df(self._m2_cache, code, ttl_sec=45.0, fetcher=self.api.get_2m_candles)
         return pd.DataFrame()
 
     def _get_1m_df(self, code: str) -> pd.DataFrame:
         if hasattr(self.api, "get_1m_candles"):
-            return self._get_cached_df(self._m1_cache, code, ttl_sec=10.0, fetcher=self.api.get_1m_candles)
+            return self._get_cached_df(self._m1_cache, code, ttl_sec=45.0, fetcher=self.api.get_1m_candles)
         return pd.DataFrame()
 
     def _seed_dm_120t_from_df(self, code: str, df_120t: pd.DataFrame) -> None:
@@ -2043,13 +2087,22 @@ class Scalp120tBot:
         accel_3s = float(self.accel_engine.rankings.get(cc, 0.0) or 0.0)
         req_rvp = float(min_rvp_override if min_rvp_override is not None else self.min_rvp_60s)
 
-        passed = bool(rvp_valid and rvp_60s >= req_rvp and accel_3s >= float(self.min_accel_3s))
+        accel_combo_used = False
+        accel_ok = accel_3s >= float(self.min_accel_3s)
+        if (not accel_ok) and self.min_accel_3s <= MIN_TICK_COUNT_3S:
+            # 순간 3초 틱폭발(30건) 문턱을 소폭 하회해도(20~29건), 거래량비율 RVP60>=150%가 동반되면 수급 유입으로 인정
+            if accel_3s >= 20.0 and rvp_60s >= max(req_rvp, 150.0):
+                accel_ok = True
+                accel_combo_used = True
+
+        passed = bool(rvp_valid and rvp_60s >= req_rvp and accel_ok)
         info = {
             **metrics,
             "rvp_60s": round(rvp_60s, 2),
             "accel_3s": accel_3s,
             "min_rvp_60s": req_rvp,
             "min_accel_3s": self.min_accel_3s,
+            "accel_combo_used": accel_combo_used,
             "filter3_passed": passed,
         }
         return passed, info
@@ -2274,10 +2327,10 @@ class Scalp120tBot:
         if cc in self.load_daily5_excluded_codes(now_dt=now):
             return {"should_buy": False, "code": cc, "reason": "일봉 봇 보유/예정 종목 격리 제외"}
 
-        # 유동성·호가 가드 (주가 >= 1,000원 AND 1호가 <= 0.20%)
+        # 유동성·호가 가드 (주가 >= 1,000원 AND 1호가 <= max_tick_pct)
         tick_pct = calc_tick_pct(price)
         if price < self.min_price or tick_pct > self.max_tick_pct:
-            return {"should_buy": False, "code": cc, "reason": f"유동성·호가 가드 미달({price:,.0f}원, {tick_pct:.3f}%>{self.max_tick_pct:.2f}%)"}
+            return {"should_buy": False, "code": cc, "reason": f"유동성·호가 가드 미달({price:,.0f}원, {tick_pct:.3f}%>{self.max_tick_pct:g}%)"}
 
         # 실시간 시장 지수 프록시 필터 (KOSPI=122630 / KOSDAQ·미확인=233740)
         mkt = self._resolve_stock_market(cc, explicit_market=market)
@@ -3290,6 +3343,7 @@ class Scalp120tBot:
             while not self.should_stop:
                 t0 = time.time()
                 now = datetime.now()
+                self._ensure_today_state(now)
                 if now.time() >= dtime(15, 25, 0) and self.state.get("position") is None:
                     logger.info("🏁 장 마감(15:25) & 포지션 없음 ➔ 120틱 단타 봇을 종료합니다.")
                     break
@@ -3326,6 +3380,7 @@ def main() -> None:
     parser.add_argument("--allow-live-breaking", action="store_true", help="--live에서도 10:30~14:20 BREAKING_CATALYST 진입 허용(Gate 1~3 검증 완료 후 사용)")
     parser.add_argument("--enable-discovery-worker", action="store_true", help="장중 돌발재료 탐색 워커(ka10023·ka10054·뉴스·DART) 활성화")
     parser.add_argument("--budget-cap", type=float, default=1_000_000.0, help="1슬롯 단타 최대 예산(원, 기본 1,000,000)")
+    parser.add_argument("--max-tick-pct", type=float, default=0.255, help="최대 허용 1호가 비율(%%, 기본 0.255)")
     parser.add_argument("--min-rvp-60s", type=float, default=120.0, help="최소 RVP 60초 기준(%%, 기본 120.0)")
     parser.add_argument("--min-accel", type=int, default=MIN_TICK_COUNT_3S, help="최소 3초 체결 가속도(건, 기본 30)")
     parser.add_argument("--no-ws", action="store_true", help="웹소켓 비활성화(테스트/점검용)")
@@ -3372,6 +3427,7 @@ def main() -> None:
         bot = Scalp120tBot(
             dry_run=dry_run,
             budget_cap=args.budget_cap,
+            max_tick_pct=args.max_tick_pct,
             min_rvp_60s=args.min_rvp_60s,
             min_accel_3s=args.min_accel,
             entry_start_time=args.entry_start,
