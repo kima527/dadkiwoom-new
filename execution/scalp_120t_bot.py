@@ -252,8 +252,8 @@ def is_overheated_entry(
     vwap: float,
     ma60_120t: float,
     recent_5m_low: float,
-    max_vwap_disp_pct: float = 2.5,   # VWAP 대비 최대 허용 이격 (+2.5%)
-    max_ma60_disp_pct: float = 2.0,   # 120틱 60이평 대비 최대 허용 이격 (+2.0%)
+    max_vwap_disp_pct: float = 3.5,   # VWAP 대비 최대 허용 이격 (+3.5%)
+    max_ma60_disp_pct: float = 3.0,   # 120틱 60이평(WMA60) 대비 최대 허용 이격 (+3.0%)
     max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (+5.0%)
 ) -> Tuple[bool, str]:
     """1파 수직 급등 꼭지(과열) 진입 여부 판별."""
@@ -280,9 +280,10 @@ def is_overheated_entry(
 
 def check_120t_entry_filter(
     df_120t: Optional[pd.DataFrame],
-    max_sma60_disp: float = 2.0,       # 단순60(주황선) 대비 최대 이격 (+2.0%)
+    max_sma60_disp: float = 3.0,       # 단순60(주황선) 대비 최대 이격 (+3.0%)
     max_tema_spread: float = 1.5,      # TEMA60(빨강) vs TEMA120(파랑) 최대 이격 (+1.5%)
     require_tema60_rising: bool = True, # TEMA60 우상향 유지 여부
+    min_tema_spread: float = -0.5,     # TEMA60 상승 전환 중 허용할 역배열 하한 이격 (-0.5%)
     current_price: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """
@@ -320,17 +321,34 @@ def check_120t_entry_filter(
     if not (np.isfinite(t60_cur) and np.isfinite(t60_prev) and np.isfinite(t120_cur)) or t120_cur <= 0:
         return False, "TEMA 계산 불가"
 
+    tema_spread = (t60_cur - t120_cur) / t120_cur * 100.0
+    is_t60_rising = t60_cur > t60_prev
+    min_spread_lim = min(0.0, float(min_tema_spread))
     if t60_cur <= t120_cur:
-        return False, f"TEMA 역배열(T60:{t60_cur:,.1f} <= T120:{t120_cur:,.1f})"
+        # SMA 10-60 GC 초기 구간: 현재가가 단순60 이상이고 TEMA60 상승 전환 중이며 역배열 이격이 작으면(-0.5% 이내) 초기 진입 허용
+        can_early_enter = (
+            (min_spread_lim < 0.0)
+            and (disp_sma60 >= 0.0)
+            and is_t60_rising
+            and (tema_spread >= min_spread_lim)
+        )
+        if not can_early_enter:
+            if not is_t60_rising:
+                detail = "T60미상승"
+            elif disp_sma60 < 0.0:
+                detail = f"SMA60하회({disp_sma60:+.2f}%)"
+            else:
+                detail = f"{tema_spread:+.2f}%<{min_spread_lim:+.2f}%"
+            return False, f"TEMA 역배열(T60:{t60_cur:,.1f} <= T120:{t120_cur:,.1f}, {detail})"
 
-    if require_tema60_rising and t60_cur <= t60_prev:
+    if require_tema60_rising and not is_t60_rising:
         return False, f"TEMA60 꺾임({t60_prev:,.1f} -> {t60_cur:,.1f})"
 
-    tema_spread = (t60_cur - t120_cur) / t120_cur * 100.0
     if tema_spread > max_tema_spread:
         return False, f"TEMA60-120 과열(+{tema_spread:.2f}% > +{max_tema_spread}%)"
 
-    return True, f"통과(SMA60이격:{disp_sma60:+.2f}%, TEMA이격:{tema_spread:+.2f}%)"
+    early_tag = "[초기상승]" if t60_cur <= t120_cur else ""
+    return True, f"통과(SMA60이격:{disp_sma60:+.2f}%, TEMA이격:{tema_spread:+.2f}%{early_tag})"
 
 
 def compute_entry_stop_price(entry_price: float, gate_line_at_entry: float = 0.0) -> float:
@@ -670,11 +688,12 @@ class Scalp120tBot:
         api: Optional[Any] = None,
         enable_ws: bool = True,
         enable_market_filter: bool = True,
-        max_vwap_disp_pct: float = 2.5,
-        max_ma60_disp_pct: float = 2.0,
+        max_vwap_disp_pct: float = 3.5,
+        max_ma60_disp_pct: float = 3.0,
         max_5m_surge_pct: float = 5.0,
-        max_sma60_disp: float = 2.0,
+        max_sma60_disp: float = 3.0,
         max_tema_spread: float = 1.5,
+        min_tema_spread: float = -0.5,
         require_tema60_rising: bool = True,
         state_path: str = DEFAULT_STATE_PATH,
         daily5_state_path: str = DEFAULT_DAILY5_STATE_PATH,
@@ -720,6 +739,7 @@ class Scalp120tBot:
         self.max_5m_surge_pct = float(max_5m_surge_pct)
         self.max_sma60_disp = float(max_sma60_disp)
         self.max_tema_spread = float(max_tema_spread)
+        self.min_tema_spread = min(0.0, float(min_tema_spread))
         self.require_tema60_rising = bool(require_tema60_rising)
         self.state_path = state_path
         self.daily5_state_path = daily5_state_path
@@ -2431,6 +2451,7 @@ class Scalp120tBot:
             max_sma60_disp=eff_filter_sma60,
             max_tema_spread=eff_tema_spread,
             require_tema60_rising=self.require_tema60_rising,
+            min_tema_spread=self.min_tema_spread,
             current_price=price,
         )
         if not ok_120t:
@@ -3389,11 +3410,12 @@ def main() -> None:
         action="store_true",
         help="시장 지수 프록시(122630/233740) 진입 차단 필터 비활성화 (기본값 False: 필터 활성화)",
     )
-    parser.add_argument("--max-vwap-disp-pct", type=float, default=2.5, help="VWAP 대비 최대 허용 이격(%%, 기본 2.5)")
-    parser.add_argument("--max-ma60-disp-pct", type=float, default=2.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 2.0)")
+    parser.add_argument("--max-vwap-disp-pct", type=float, default=3.5, help="VWAP 대비 최대 허용 이격(%%, 기본 3.5)")
+    parser.add_argument("--max-ma60-disp-pct", type=float, default=3.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 3.0)")
     parser.add_argument("--max-5m-surge-pct", type=float, default=5.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 5.0)")
-    parser.add_argument("--max-sma60-disp", type=float, default=2.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 2.0)")
+    parser.add_argument("--max-sma60-disp", type=float, default=3.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 3.0)")
     parser.add_argument("--max-tema-spread", type=float, default=1.5, help="120틱 TEMA60-TEMA120 최대 허용 이격(%%, 기본 1.5)")
+    parser.add_argument("--min-tema-spread", type=float, default=-0.5, help="120틱 TEMA60 상승 전환 시 허용 역배열 하한 이격(%%, 기본 -0.5)")
     parser.add_argument("--no-require-tema60-rising", action="store_true", help="TEMA60 우상향 유지 필수 조건 해제")
     parser.add_argument("--once", action="store_true", help="1사이클만 실행 후 종료")
     parser.add_argument("--interval", type=float, default=1.0, help="루프 주기(초, 기본 1.0)")
@@ -3443,6 +3465,7 @@ def main() -> None:
             max_5m_surge_pct=args.max_5m_surge_pct,
             max_sma60_disp=args.max_sma60_disp,
             max_tema_spread=args.max_tema_spread,
+            min_tema_spread=args.min_tema_spread,
             require_tema60_rising=not args.no_require_tema60_rising,
         )
         bot.run_loop(interval_sec=args.interval, once=args.once)
