@@ -99,13 +99,13 @@ def _int_to_native_korean(n: int) -> str:
 
 
 def normalize_ticker_tts(name: str) -> str:
-    """'카페24' -> '카페이십사' 등 브랜드 끝 숫자 발음 자연화."""
+    """'카페24' -> '카페 이십사' 등 브랜드 끝 숫자 발음 자연화(공백 분리)."""
     s = str(name or "").strip()
     if s == "카페24":
-        return "카페이십사"
+        return "카페 이십사"
     m = re.match(r"^(.*?)(\d+)$", s)
     if m and int(m.group(2)) < 1000:
-        return f"{m.group(1)}{_int_to_sino_korean(int(m.group(2)))}"
+        return f"{m.group(1)} {_int_to_sino_korean(int(m.group(2)))}".strip()
     return s
 
 
@@ -422,14 +422,14 @@ def _build_replay_showcase_beats(payload: Dict[str, Any]) -> Dict[str, Any]:
             "target_budget": 3.78,
             "gap_after": 0.22,
             "tts_text": (
-                f"제 파이썬 봇은 하루 {u_spoken} 개 종목 중, 딱 한 개만 고릅니다. "
-                f"오늘 봇이 일 순위로 찍은 종목은, {nm_tts}였습니다."
+                f"제 파이썬 봇은, 하루 {u_spoken} 개 종목 중, 딱 한 개만 고릅니다. "
+                f"오늘 시스템이 일 순위로 찍은 종목은, {nm_tts}, 였습니다."
             ),
             "clauses": [
                 {"display": f"제 파이썬 봇은 하루\n{u_cnt:,}개 종목 중", "highlight": f"{u_cnt:,}개", "tts_words": 7},
                 {"display": "딱 1개만 고릅니다", "highlight": "딱 1개", "tts_words": 3},
-                {"display": "오늘 봇이 1순위로\n찍은 종목은", "highlight": "1순위", "tts_words": 6},
-                {"display": f"{nm}였습니다", "highlight": nm, "tts_words": 1, "event": "TICKER_REVEAL"},
+                {"display": "오늘 시스템이 1순위로\n찍은 종목은", "highlight": "1순위", "tts_words": 6},
+                {"display": f"{nm}였습니다", "highlight": nm, "tts_words": 2, "event": "TICKER_REVEAL"},
             ],
             "screen_labels": {
                 "headline": f"{u_cnt:,}개 중 단 1개",
@@ -446,14 +446,14 @@ def _build_replay_showcase_beats(payload: Dict[str, Any]) -> Dict[str, Any]:
             "tts_text": (
                 f"조건검색식으로 {c_spoken} 개 후보를 추린 뒤, {sig_time_tts}, "
                 f"일 분 거래대금이 {normalize_float_tts(rvp_mult, 2)} 배 터지고, "
-                f"삼 초 만에 매수 {acc_spoken} 건이 몰린 {nm_tts}를 선택했습니다."
+                f"삼 초 만에 매수 {acc_spoken} 건이 몰린 {nm_tts}, 를 선택했습니다."
             ),
             "clauses": [
                 {"display": f"조건검색식으로\n{c_cnt}개 후보를 추린 뒤", "highlight": f"{c_cnt}개 후보", "tts_words": 5},
                 {"display": sig_time, "highlight": sig_time_short, "tts_words": 4},
                 {"display": f"1분 거래대금이\n{rvp_mult:.2f}배 터지고", "highlight": f"{rvp_mult:.2f}배", "tts_words": 5, "event": "VOLUME_SPIKE"},
                 {"display": f"3초 만에 매수 {acc3_cnt}건이 몰린", "highlight": f"매수 {acc3_cnt}건", "tts_words": 6, "event": "ORDERFLOW_SURGE"},
-                {"display": f"{nm}를 선택했습니다", "highlight": nm, "tts_words": 2},
+                {"display": f"{nm}를 선택했습니다", "highlight": nm, "tts_words": 3},
             ],
             "screen_labels": {
                 "headline": "3단계 깔때기 그래픽",
@@ -514,11 +514,11 @@ def _build_replay_showcase_beats(payload: Dict[str, Any]) -> Dict[str, Any]:
             "target_budget": 6.65,
             "gap_after": 0.35,
             "tts_text": (
-                "내일 아침 아홉 시, 패치된 봇의 진짜 첫 매매 영수증. "
+                "내일 아침 아홉 시, 패치된 자동매매 시스템이 남긴 진짜 첫 매매 영수증. "
                 "내일 오후 네 시에 바로 공개합니다."
             ),
             "clauses": [
-                {"display": "내일 아침 9시\n패치된 봇의 진짜 첫 매매 영수증", "highlight": "진짜 첫 매매 영수증", "tts_words": 8},
+                {"display": "내일 아침 9시\n패치된 시스템이 남긴 첫 매매 영수증", "highlight": "첫 매매 영수증", "tts_words": 9},
                 {"display": "내일 오후 4시에\n바로 공개합니다", "highlight": "내일 오후 4시", "tts_words": 5, "event": "CTA_DROP"},
             ],
             "screen_labels": {
@@ -616,7 +616,7 @@ def _build_daily_auto_beats(payload: Dict[str, Any]) -> Dict[str, Any]:
             },
             {
                 "id": "B3", "name": "차트 복기", "target_budget": 12.78, "gap_after": 0.22,
-                "tts_text": f"실제 거래량이 가장 많이 몰린 {nm_tts} 차트에서도, 봇은 원칙 미충족으로 진입을 보류하며 손실 영 원을 지켜냈습니다.",
+                "tts_text": f"실제 거래량이 가장 많이 몰린 {nm_tts} 차트에서도, 시스템은 원칙 미충족으로 진입을 보류하며 손실 영 원을 지켜냈습니다.",
                 "clauses": [
                     {"display": f"최대 수급 {nm} 차트\n원칙 미충족 보류", "highlight": nm, "event": "BUY_FILL"},
                     {"display": "손실 0원 완벽 방어", "highlight": "손실 0원", "event": "RECEIPT_STAMP"},

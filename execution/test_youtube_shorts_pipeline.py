@@ -20,6 +20,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from execution.render_trade_receipt_shorts import (
+    DarkQuantVisualEngine,
     _align_clauses_to_beat,
     _trim_silence_pcm,
     render_trade_receipt_shorts,
@@ -74,10 +75,11 @@ def _write_sample_bars_jsonl(path: str, n: int = 30) -> None:
 
 class TestShortsReceiptBuilder(unittest.TestCase):
     def test_tts_normalizations(self) -> None:
-        self.assertEqual(normalize_ticker_tts("카페24"), "카페이십사")
+        self.assertEqual(normalize_ticker_tts("카페24"), "카페 이십사")
         self.assertIn("아홉 시 오십 분", normalize_time_tts("09:50:44"))
         self.assertEqual(normalize_float_tts(9.12, 2), "구점일이")
         self.assertEqual(normalize_signal_time_tts("오전 9시 50분"), "오전 아홉 시 오십 분")
+        self.assertLessEqual(DarkQuantVisualEngine.SUB_Y1, 1300)
 
     def test_override_receipt_showcase_and_chart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
