@@ -165,11 +165,104 @@ def load_or_refresh_credentials(
                 "유효한 Google OAuth client_secret_*.json 파일을 찾지 못했습니다. "
                 "--client-secret 인자 또는 Downloads 폴더에 OAuth JSON을 배치하세요."
             )
-        flow = InstalledAppFlow.from_client_secrets_file(resolved_secret, YOUTUBE_SCOPES)
-        creds = flow.run_local_server(port=0, prompt="consent")
+        creds = _run_dualstack_oauth_flow(resolved_secret, YOUTUBE_SCOPES)
         _atomic_write_text(token_path, creds.to_json())
 
     return creds, resolved_secret or ""
+
+
+def _run_dualstack_oauth_flow(client_secret_path: str, scopes: List[str], timeout_sec: int = 300) -> Any:
+    """Windows IPv6(::1) / IPv4(127.0.0.1) localhost 충돌 없는 DualStack OAuth 브라우저 인증."""
+    import socket
+    import threading
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    received: Dict[str, Optional[str]] = {"url": None}
+    done_ev = threading.Event()
+
+    class _DualStackServer(HTTPServer):
+        address_family = socket.AF_INET6
+        allow_reuse_address = True
+
+        def server_bind(self) -> None:
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except Exception:
+                pass
+            super().server_bind()
+
+    class _IPv4Server(HTTPServer):
+        allow_reuse_address = True
+
+    port_holder: Dict[int, int] = {}
+
+    class _CallbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if "code=" in self.path:
+                port = port_holder.get(0, 8080)
+                received["url"] = f"https://localhost:{port}{self.path}"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                html = (
+                    "<!DOCTYPE html><html><head><meta charset='utf-8'><title>YouTube 인증 완료</title></head>"
+                    "<body style='font-family:sans-serif;text-align:center;padding:60px;background:#0f172a;color:#f8fafc;'>"
+                    "<h1 style='color:#4ade80;'>YouTube 업로드 인증 완료</h1>"
+                    "<p>이 창을 닫으셔도 됩니다. 쇼츠 영상 업로드가 자동으로 계속됩니다.</p>"
+                    "</body></html>"
+                )
+                self.wfile.write(html.encode("utf-8"))
+                done_ev.set()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    try:
+        server: HTTPServer = _DualStackServer(("::", 0), _CallbackHandler)
+    except Exception:
+        server = _IPv4Server(("127.0.0.1", 0), _CallbackHandler)
+
+    port = int(server.server_address[1])
+    port_holder[0] = port
+    server.timeout = 0.5
+
+    def _serve() -> None:
+        while not done_ev.is_set():
+            server.handle_request()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    flow = InstalledAppFlow.from_client_secrets_file(
+        client_secret_path,
+        scopes=scopes,
+        redirect_uri=f"http://localhost:{port}/",
+    )
+    auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline")
+    print(f"Please visit this URL to authorize this application: {auth_url}", flush=True)
+    try:
+        webbrowser.open(auth_url)
+    except Exception:
+        pass
+
+    done_ev.wait(timeout=timeout_sec)
+    try:
+        server.server_close()
+    except Exception:
+        pass
+
+    if not received["url"]:
+        raise AuthRequiredError(
+            "YouTube OAuth 브라우저 콜백 대기 시간이 초과되었습니다. 다시 --authenticate를 실행해 주세요."
+        )
+
+    flow.fetch_token(authorization_response=received["url"])
+    return flow.credentials
 
 
 def sanitize_metadata(meta: Dict[str, Any]) -> Tuple[str, str, List[str], str, str, str]:
