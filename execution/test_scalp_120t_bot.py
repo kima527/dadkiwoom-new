@@ -2,14 +2,17 @@
 test_scalp_120t_bot.py - 조건검색 기반 120틱 단타 봇(scalp_120t_bot.py) 종합 검증 테스트
 """
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from collections import deque
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -2005,6 +2008,221 @@ class TestScalp120tBot(unittest.TestCase):
                 self.assertEqual(r_bep_p["exit_type"], "STOP_LOSS_BREAKEVEN")
                 self.assertIn("본전보호 청산", r_bep_p["reason"])
                 self.assertEqual(r_bep_p["qty"], 5)
+
+    def test_27_continuous_top5_strength_worker_dedup_vref_and_pinning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI()
+            # 1) _v_ref_cache가 하드코딩 20M이 아니라 실제 1분봉 거래대금 기준으로 계산되는지 검증
+            t_bars = pd.date_range("2026-12-05 09:00:00", periods=25, freq="1min")
+            api.m1_dfs["042000"] = pd.DataFrame({
+                "time": [dt.strftime("%Y-%m-%d %H:%M:%S") for dt in t_bars],
+                "open": [20000.0] * 25,
+                "high": [20100.0] * 25,
+                "low": [19900.0] * 25,
+                "close": [20000.0] * 25,
+                "volume": [5000] * 25,  # 20,000 * 5,000 = 100,000,000원/분
+            })
+
+            bot = self._new_bot(tmp, api=api, enable_market_filter=False)
+            df_1m = bot._get_1m_df("042000")
+            self.assertFalse(df_1m.empty)
+            self.assertIn("042000", bot._v_ref_cache)
+            self.assertGreater(bot._v_ref_cache["042000"], 90_000_000.0)
+
+            # 2) grp_no='3'+'5' 중복 0B 틱 수신 시 strength_engine / accel_engine / 120틱 중복 집계 차단 검증
+            t_tick = datetime(2026, 12, 5, 9, 50, 10)
+            bot.on_condition_insert(
+                "042000", "Traiding", price_hint=20000.0, name_hint="카페24",
+                now_dt=t_tick - timedelta(seconds=2), now_ts=t_tick.timestamp() - 2.0,
+            )
+            base_tick = {
+                "code": "042000",
+                "exchange": "KRX",
+                "price": 20000.0,
+                "qty": 500,
+                "raw_15": "+500",
+                "accum_volume": 54000,
+                "time": "095009",
+                "gangdo": 150.0,
+            }
+            bot.on_real_tick(base_tick, now_dt=t_tick - timedelta(seconds=1), now_ts=t_tick.timestamp() - 1.0)
+            dup_tick = {
+                "code": "042000",
+                "exchange": "KRX",
+                "price": 20000.0,
+                "qty": 1000,
+                "raw_15": "+1000",
+                "accum_volume": 55000,
+                "time": "095010",
+                "gangdo": 160.0,
+            }
+            bot.on_real_tick(dict(dup_tick), now_dt=t_tick, now_ts=t_tick.timestamp())
+            bot.on_real_tick(dict(dup_tick), now_dt=t_tick, now_ts=t_tick.timestamp() + 0.01)
+            snap_after_dup = bot.strength_engine.evaluate_entry_strength(
+                "042000", df_1m=df_1m, now_ts=t_tick.timestamp() + 0.02, enforce_min_turnover=False, mutate_state=False
+            )
+            self.assertEqual(snap_after_dup["live_ticks"], 2)
+            # base(500*20,000=10M) + 1회 dup(1000*20,000=20M) = ~30M (중복이면 50M)
+            self.assertAlmostEqual(bot.strength_engine._states["042000"].b_60, 30_000_000.0, delta=300_000.0)
+            self.assertEqual(bot.accel_engine.rankings.get("042000", 0.0), 1.0)
+            self.assertEqual(len(bot.data_managers["042000"].current_120t_buffer), 2)
+            self.assertEqual(bot._stock_vwap_state["042000"]["ticks"], 2)
+
+            # 동일 초(095010) 내 누적거래량이 증가한 실제 다음 체결은 정상 반영
+            next_tick = {**dup_tick, "qty": 500, "raw_15": "+500", "accum_volume": 55500}
+            bot.on_real_tick(next_tick, now_dt=t_tick, now_ts=t_tick.timestamp() + 0.05)
+            snap_after_next = bot.strength_engine.evaluate_entry_strength(
+                "042000", df_1m=df_1m, now_ts=t_tick.timestamp() + 0.06, enforce_min_turnover=False, mutate_state=False
+            )
+            self.assertEqual(snap_after_next["live_ticks"], 3)
+            self.assertAlmostEqual(bot.strength_engine._states["042000"].b_60, 40_000_000.0, delta=400_000.0)
+            self.assertEqual(bot.accel_engine.rankings.get("042000", 0.0), 2.0)
+            self.assertEqual(len(bot.data_managers["042000"].current_120t_buffer), 3)
+            self.assertEqual(bot._stock_vwap_state["042000"]["ticks"], 3)
+
+            # ExecutionStrengthEngine.on_tick 직접 중복 호출(accum_volume + time 동일) 방어 확인
+            bot.strength_engine.on_tick(next_tick, v_ref_1m=bot._v_ref_cache["042000"], now_ts=t_tick.timestamp() + 0.07)
+            snap_direct_dup = bot.strength_engine.evaluate_entry_strength(
+                "042000", df_1m=df_1m, now_ts=t_tick.timestamp() + 0.08, enforce_min_turnover=False, mutate_state=False
+            )
+            self.assertEqual(snap_direct_dup["live_ticks"], 3)
+            self.assertAlmostEqual(bot.strength_engine._states["042000"].b_60, 40_000_000.0, delta=400_000.0)
+
+            # 3) 3초 이상 침묵 종목의 accel_3s 왜곡(고정값 잔존) 방지 & mocking 호환 검증
+            bot.accel_engine.tick_buffers["005010"] = deque([time.time() - 5.0, time.time() - 4.0])
+            bot.accel_engine.rankings["005010"] = 35.0
+            self.assertEqual(bot._prune_and_get_accel_3s("005010"), 0.0)
+            self.assertEqual(bot.accel_engine.rankings["005010"], 0.0)
+            bot.accel_engine.rankings["005020"] = 22.0  # tick_buffers 없는 mock 값 보존
+            self.assertEqual(bot._prune_and_get_accel_3s("005020"), 22.0)
+
+            # 4) 10개 후보 중 grp_no='5' 감시 풀 상시 체결강도 측정 -> 항상 Top 5 선정 & WS 핀닝 검증
+            ws = _DummyWSClient()
+            bot2 = self._new_bot(tmp, api=_DummyAPI(), enable_market_filter=False)
+            bot2.ws_client = ws
+            t_scan = datetime(2026, 12, 5, 9, 40, 0)
+            codes_10 = [f"0051{i}0" for i in range(10)]
+            for idx, cc in enumerate(codes_10):
+                bot2.on_condition_insert(
+                    cc,
+                    "Traiding",
+                    price_hint=10500.0,
+                    name_hint=f"후보{idx}",
+                    now_dt=t_scan,
+                    now_ts=t_scan.timestamp() + idx * 0.01,
+                )
+
+            # 체결 틱 워밍 전에도 항상 5개 Top 5 선정 보장
+            cold_top5 = bot2.refresh_watch_pool_strength(now_dt=t_scan, now_ts=t_scan.timestamp(), allow_rest_seed=False)
+            self.assertEqual(len(cold_top5), 5)
+            self.assertEqual(len(bot2.get_top5_strength_picks()), 5)
+
+            # 앞쪽 5종목(005100~005140: 초기 cold_top5에 없던 종목들)에 강한 30초+ 실체결 수급 유입
+            # -> 히스테리시스(*1.08+2)를 뚫고 Top 5 자동 승격 + grp_no='5'(최대 15슬롯=지수2+후보13) 핀닝 검증
+            surge_codes = codes_10[:5]
+            for s_idx, cc in enumerate(surge_codes):
+                _seed_strong_orderflow_and_accel(bot2, cc, 10500.0, t_scan, n_ticks=32 + s_idx)
+
+            # 추가 후보 6종목 편입 -> 총 16개 후보(>13) 상황에서도 Top 5 + 지수2가 15슬롯 안에 고정되는지 확인
+            extra_codes = [f"0052{i}0" for i in range(6)]
+            for idx, cc in enumerate(extra_codes):
+                bot2.on_condition_insert(
+                    cc, "Traiding", price_hint=10500.0, name_hint=f"추가{idx}",
+                    now_dt=t_scan, now_ts=t_scan.timestamp() + 0.5 + idx * 0.01,
+                )
+
+            warm_top5 = bot2.refresh_watch_pool_strength(now_dt=t_scan, now_ts=t_scan.timestamp(), allow_rest_seed=False)
+            self.assertEqual(len(warm_top5), 5)
+            self.assertEqual(set(p["code"] for p in warm_top5), set(surge_codes))
+            self.assertEqual(warm_top5[0]["code"], surge_codes[-1])
+
+            bot2._sync_ws_subscriptions()
+            self.assertTrue(ws.top10_sync_calls)
+            synced = ws.top10_sync_calls[-1][0]
+            self.assertEqual(len(synced), 15)
+            for proxy in MARKET_INDEX_PROXY_CODES:
+                self.assertIn(proxy, synced)
+            for cc in surge_codes:
+                self.assertIn(cc, synced)
+            self.assertEqual(ws._focus_ob_code[0], warm_top5[0]["code"])
+
+            # 4-b) KiwoomWebSocketClient.receive_messages 단계에서 0B 중복 프레임 사전 차단 검증
+            from execution.test_p0_catalyst_foundation import _import_ws_client_class
+            WSCls = _import_ws_client_class()
+
+            class _FakeWS:
+                def __init__(self, msgs, client):
+                    self.msgs = list(msgs)
+                    self.client = client
+
+                async def recv(self):
+                    if not self.msgs:
+                        self.client.connected = False
+                        self.client.keep_running = False
+                        raise asyncio.CancelledError()
+                    return self.msgs.pop(0)
+
+            ws_got = []
+            with patch("websocket_client.TokenManager"):
+                real_ws = WSCls(
+                    "Traiding",
+                    lambda *a: None,
+                    lambda *a: None,
+                    on_real_tick=lambda d: ws_got.append(d),
+                    token_manager=MagicMock(),
+                )
+            f1 = json.dumps({"trnm": "REAL", "data": [{"name": "주식체결", "item": "042000", "values": {"10": "+20000", "13": "55000", "15": "+1000", "20": "095010", "228": "160.0"}}]})
+            f2 = json.dumps({"trnm": "REAL", "data": [{"name": "주식체결", "item": "042000", "values": {"10": "+20000", "13": "55500", "15": "+500", "20": "095010", "228": "162.0"}}]})
+            real_ws.connected = True
+            real_ws.keep_running = True
+            real_ws.websocket = _FakeWS([f1, f1, f2], real_ws)
+
+            async def _run_ws():
+                try:
+                    await asyncio.wait_for(real_ws.receive_messages(), timeout=2.0)
+                except asyncio.CancelledError:
+                    pass
+
+            asyncio.run(_run_ws())
+            self.assertEqual([g.get("accum_volume") for g in ws_got], [55000, 55500])
+
+            # 5) run_cycle에서 Top 5 후보가 비-Top 5보다 먼저 evaluate_entry_candidate 평가되는지 검증
+            eval_order = []
+
+            def _record_eval(*args, **kwargs):
+                eval_order.append(kwargs.get("code") or (args[0] if args else ""))
+                return {"should_buy": False, "code": kwargs.get("code", ""), "reason": "TEST_STOP"}
+
+            for cc in codes_10 + extra_codes:
+                bot2._live_prices[cc] = 10500.0
+            with patch.object(bot2, "evaluate_entry_candidate", side_effect=_record_eval):
+                bot2.run_cycle(now_dt=t_scan, now_ts=t_scan.timestamp())
+            self.assertGreaterEqual(len(eval_order), 5)
+            self.assertEqual(set(eval_order[:5]), set(surge_codes))
+
+            # 6) run_loop에서 백그라운드 strength_thread 시작 및 깔끔한 종료 검증
+            bot_bg = self._new_bot(
+                tmp,
+                api=_DummyAPI(),
+                enable_market_filter=False,
+                enable_strength_worker=True,
+                strength_worker_interval_sec=0.3,
+            )
+            bot_bg.on_condition_insert("005930", "Traiding", price_hint=70000.0, name_hint="삼성전자", now_dt=t_scan, now_ts=t_scan.timestamp())
+            cycles = {"n": 0}
+
+            def _stop_after_one(**kwargs):
+                cycles["n"] += 1
+                time.sleep(0.15)
+                bot_bg.should_stop = True
+                return {"status": "SCANNING"}
+
+            with patch.object(bot_bg, "run_cycle", side_effect=_stop_after_one):
+                with patch("execution.scalp_120t_bot.datetime") as mock_dt:
+                    mock_dt.now.return_value = t_scan
+                    bot_bg.run_loop(interval_sec=0.05, once=False)
+            self.assertIsNotNone(bot_bg.strength_thread)
+            self.assertFalse(bot_bg.strength_thread.is_alive())
 
 
 if __name__ == "__main__":

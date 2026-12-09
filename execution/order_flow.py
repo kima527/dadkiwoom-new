@@ -329,6 +329,7 @@ class _StockFlowState:
     bid1: float = 0.0
     quote_ts: float = 0.0
     last_accum_vol: int = 0
+    last_tick_time: str = ""
     last_gangdo: float = 100.0
     first_tick_ts: float = 0.0
     last_tick_ts: float = 0.0
@@ -360,6 +361,7 @@ class _StockFlowState:
         self.bid1 = 0.0
         self.quote_ts = 0.0
         self.last_accum_vol = 0
+        self.last_tick_time = ""
         self.last_gangdo = 100.0
         self.first_tick_ts = 0.0
         self.last_tick_ts = 0.0
@@ -539,12 +541,22 @@ class ExecutionStrengthEngine:
         sess_key, sess_open_ts, _, _ = get_session_info(ts, is_nxt=is_nxt)
         accum_vol = abs(int(tick_data.get("accum_volume", 0) or 0))
         gangdo = abs(float(tick_data.get("gangdo", 0) or 0))
-        tick_time = tick_data.get("time", "")
+        tick_time = str(tick_data.get("time", "") or "").replace(":", "").strip()
 
         with self._lock:
             st = self.get_state(cc)
             if st.session_key != sess_key:
                 st.reset_for_session(sess_key, sess_open_ts)
+
+            # 동일 세션 내 grp_no='3'/'5' 중복 구독 등으로 동일 (accum_volume, time) 틱이 중복 유입되면 이중 합산 방지
+            if (
+                accum_vol > 0
+                and st.last_accum_vol > 0
+                and accum_vol == st.last_accum_vol
+                and tick_time
+                and tick_time == st.last_tick_time
+            ):
+                return
 
             ask1 = float(tick_data.get("ask1", 0) or 0)
             bid1 = float(tick_data.get("bid1", 0) or 0)
@@ -624,6 +636,8 @@ class ExecutionStrengthEngine:
 
             if accum_vol > 0:
                 st.last_accum_vol = accum_vol
+            if tick_time:
+                st.last_tick_time = tick_time
             if gangdo > 0:
                 st.last_gangdo = gangdo
 

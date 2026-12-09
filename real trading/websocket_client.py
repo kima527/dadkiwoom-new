@@ -685,6 +685,18 @@ class KiwoomWebSocketClient:
                                 prev_st = self._last_tick_state.get(ob_key, {})
                                 prev_price = float(prev_st.get('price', 0.0) or 0.0)
                                 prev_is_buy = bool(prev_st.get('is_buy', True))
+                                prev_accum = int(prev_st.get('accum_volume', 0) or 0)
+                                prev_time = str(prev_st.get('time', '') or '')
+
+                                # 동일 (종목, 거래소)에 대해 grp_no='3'/'5' 중복 구독 등으로 동일 누적거래량 0B 프레임이 중복 수신되면 폐기
+                                if (
+                                    accum_volume > 0
+                                    and prev_accum > 0
+                                    and accum_volume == prev_accum
+                                    and tick_time == prev_time
+                                    and tick_qty > 0
+                                ):
+                                    continue
 
                                 if raw_15.startswith('+'):
                                     is_buy = True
@@ -704,7 +716,13 @@ class KiwoomWebSocketClient:
                                     is_buy = prev_is_buy
 
                                 if current_price > 0:
-                                    self._last_tick_state[ob_key] = {'price': current_price, 'is_buy': is_buy}
+                                    self._last_tick_state[ob_key] = {
+                                        'price': current_price,
+                                        'is_buy': is_buy,
+                                        'accum_volume': accum_volume,
+                                        'time': tick_time,
+                                        'qty': tick_qty,
+                                    }
                                 tick_amount = current_price * tick_qty
                                 
                                 if current_price > 0 and self.on_real_tick:

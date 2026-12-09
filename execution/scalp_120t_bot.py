@@ -33,6 +33,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -65,14 +66,18 @@ from execution.indicators import (  # noqa: E402
     calculate_theme_seryek_line,
     evaluate_daily_5lines_priority,
 )
-from execution.order_flow import ExecutionStrengthEngine, get_session_info  # noqa: E402
+from execution.order_flow import ExecutionStrengthEngine, compute_v_ref_1m, get_session_info  # noqa: E402
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code  # noqa: E402
 from MovingAveragelineTraid.execution.strategy_120t_wma60 import (  # noqa: E402
     calculate_tema as calc_tema,
     calculate_wma,
 )
 from data_manager import RealtimeDataManager  # noqa: E402
-from tick_acceleration_agent import MIN_TICK_COUNT_3S, TickAccelerationEngine  # noqa: E402
+from tick_acceleration_agent import (  # noqa: E402
+    MIN_TICK_COUNT_3S,
+    WINDOW_SECONDS as ACCEL_WINDOW_SECONDS,
+    TickAccelerationEngine,
+)
 
 try:
     from real_api_adapter import RealAPIAdapter  # noqa: E402
@@ -738,6 +743,9 @@ class Scalp120tBot:
         tick_cache_dir: str = DEFAULT_TICK_CACHE_DIR,
         log_dir: str = DEFAULT_LOG_DIR,
         wma_params: Optional[Any] = None,
+        enable_strength_worker: bool = True,
+        strength_worker_interval_sec: float = 1.0,
+        top5_limit: int = 5,
     ) -> None:
         if (not HAS_REAL_API or RealAPIAdapter is None) and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_API_ERR}")
@@ -819,6 +827,7 @@ class Scalp120tBot:
         self._rest_120t_seeded: Set[str] = set()
         self._evicted_cooldowns: Dict[str, float] = {}
         self._synthetic_accum_vol: Dict[str, int] = {}
+        self._last_tick_dedup: Dict[str, Tuple[str, int, str]] = {}
         self._stock_vwap_state: Dict[str, Dict[str, Any]] = {}
         self._ka10003_seeded: Set[str] = set()
         self._v_ref_cache: Dict[str, float] = {}
@@ -828,6 +837,21 @@ class Scalp120tBot:
         self._block_log_throttle_sec: float = 15.0
         self._last_filter_reject_log: Dict[Tuple[str, str], float] = {}
         self._filter_reject_log_throttle_sec: float = 60.0
+
+        # 실시간 Top 5 체결강도 상시 워커 상태 (grp_no='5' 감시 풀 전용)
+        self.enable_strength_worker: bool = bool(enable_strength_worker)
+        self.strength_worker_interval_sec: float = max(0.3, float(strength_worker_interval_sec))
+        self.top5_limit: int = max(1, int(top5_limit))
+        self._strength_lock = threading.RLock()
+        self._accel_lock = threading.RLock()
+        self.top5_strength_picks: List[Dict[str, Any]] = []
+        self._top5_codes: List[str] = []
+        self._live_strength_snapshots: Dict[str, Dict[str, Any]] = {}
+        self._last_strength_refresh_ts: float = 0.0
+        self._last_top5_log_sig: Tuple[str, ...] = ()
+        self._last_top5_log_ts: float = 0.0
+        self.strength_thread: Optional[threading.Thread] = None
+        self._strength_stop_event = threading.Event()
 
         # 웹소켓 단일 소유 관련 핸들
         self.ws_client: Optional[Any] = None
@@ -1251,35 +1275,276 @@ class Scalp120tBot:
                 return True
         return False
 
-    def _sync_ws_subscriptions(self) -> None:
-        """조건검색 + priority_picks 활성 풀 + 지수 프록시(122630/233740) + 보유 포지션에 대해 WS 0B/0D 스트림 동기화."""
-        if self.ws_client is None:
-            return
+    MAX_WATCH_POOL_CANDIDATES = 13
+
+    def _collect_merged_active_picks(self) -> List[Dict[str, Any]]:
+        """condition_picks + priority_picks의 active 후보를 병합해 스냅샷 반환."""
         with self._cond_lock:
             merged_active: Dict[str, Dict[str, Any]] = {}
             for src in (self.condition_picks, self.priority_picks):
                 for c, info in src.items():
                     nc = normalize_code(c)
-                    if not info.get("active") or nc in MARKET_INDEX_PROXY_SET:
+                    if not info.get("active") or not nc or nc in MARKET_INDEX_PROXY_SET:
                         continue
                     cur = merged_active.get(nc)
                     if cur is None:
                         merged_active[nc] = dict(info)
+                        merged_active[nc]["code"] = nc
                     else:
                         cur.update({k: v for k, v in info.items() if v not in (None, "", 0, 0.0, False)})
+            return list(merged_active.values())
 
-            cond_items = sorted(
-                merged_active.values(),
-                key=lambda x: (
-                    self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
-                    float(x.get("daily_5line_score", 0.0) or 0.0),
-                    float(x.get("leader_score", 0.0) or 0.0),
-                    float(self.accel_engine.rankings.get(x["code"], 0.0) or 0.0),
-                    float(x.get("last_seen", 0.0) or 0.0),
-                ),
-                reverse=True,
+    def get_top5_strength_picks(self) -> List[Dict[str, Any]]:
+        """현재 grp_no='5' 감시 풀에서 상시 선정된 실시간 체결강도 Top 5 스냅샷 반환."""
+        with self._strength_lock:
+            return [dict(item) for item in self.top5_strength_picks]
+
+    def _compute_live_strength_snapshot(
+        self,
+        cand: Dict[str, Any],
+        df_1m: pd.DataFrame,
+        now_ts: float,
+        prev_top5_set: Set[str],
+    ) -> Dict[str, Any]:
+        cc = cand["code"]
+        norm_df = _normalize_candle_df(df_1m) if (df_1m is not None and not df_1m.empty) else pd.DataFrame()
+        if not norm_df.empty and cc not in self._v_ref_cache:
+            self._update_v_ref_cache_from_df(cc, norm_df)
+        metrics = self.strength_engine.evaluate_entry_strength(
+            cc,
+            df_1m=norm_df,
+            v_ref_1m=self._v_ref_cache.get(cc),
+            now_ts=now_ts,
+            enforce_min_turnover=False,
+            mutate_state=False,
+        )
+        rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
+        rvp_180s = float(metrics.get("rvp_180s", 100.0) or 100.0)
+        rvp_valid = bool(metrics.get("rvp_valid", False))
+        live_ticks = int(metrics.get("live_ticks", 0) or 0)
+        history_sec = float(metrics.get("live_coverage_sec", 0.0) or 0.0)
+        v_ref_1m = float(metrics.get("v_ref_1m", 0.0) or self._v_ref_cache.get(cc, 20_000_000.0) or 20_000_000.0)
+
+        st = self.strength_engine._states.get(cc)
+        if st is not None:
+            dt_decay = max(0.0, now_ts - float(getattr(st, "last_decay_ts", now_ts) or now_ts))
+            decay_w = math.exp(-math.log(2.0) * dt_decay / 60.0) if dt_decay > 0.0 else 1.0
+            b_60 = float(getattr(st, "b_60", 0.0) or 0.0) * decay_w
+            s_60 = float(getattr(st, "s_60", 0.0) or 0.0) * decay_w
+            quote_ts = float(getattr(st, "quote_ts", 0.0) or 0.0)
+            ask1 = float(getattr(st, "ask1", 0.0) or 0.0)
+            bid1 = float(getattr(st, "bid1", 0.0) or 0.0)
+            ob_age_sec = (now_ts - quote_ts) if quote_ts > 0.0 else None
+            ob_ratio = (bid1 / ask1) if (ask1 > 0.0 and bid1 > 0.0) else 0.0
+        else:
+            b_60, s_60 = 0.0, 0.0
+            ob_age_sec, ob_ratio = None, 0.0
+
+        v_60 = b_60 + s_60
+        imbalance = ((b_60 - s_60) / v_60) if v_60 > 0.0 else 0.0
+        accel_3s = self._prune_and_get_accel_3s(cc)
+        tier_rank = self._tier_priority_rank(cand.get("catalyst_tier", "BASE"))
+        d5_score = float(cand.get("daily_5line_score", 0.0) or 0.0)
+        leader_score = float(cand.get("leader_score", 0.0) or 0.0)
+        last_seen = float(cand.get("last_seen", 0.0) or 0.0)
+
+        if rvp_valid:
+            flow_score = rvp_60s + (20.0 if rvp_60s >= 80.0 else 0.0) + 0.15 * max(0.0, rvp_180s - 100.0)
+        elif v_60 > 0.0 or live_ticks > 0:
+            warm_turnover_bonus = min(30.0, (v_60 / max(1.0, v_ref_1m)) * 30.0) if v_60 > 0 else 0.0
+            flow_score = (0.65 * rvp_60s if rvp_60s > 0 else 0.0) + warm_turnover_bonus
+        else:
+            flow_score = 0.0
+
+        micro_bonus = max(0.0, imbalance) * 20.0
+        if ob_age_sec is not None and float(ob_age_sec) <= 5.0 and ob_ratio > 1.0:
+            micro_bonus += min(20.0, (ob_ratio - 1.0) * 10.0)
+
+        accel_score = min(accel_3s, 60.0) * 1.5
+        prior_score = (tier_rank * 25.0) + (d5_score * 5.0) + (leader_score * 0.5)
+        raw_score = flow_score + accel_score + micro_bonus + prior_score
+        effective_score = (raw_score * 1.08 + 2.0) if (cc in prev_top5_set) else raw_score
+
+        return {
+            "code": cc,
+            "name": str(cand.get("name") or self._name_cache.get(cc) or cc),
+            "price": float(self._live_prices.get(cc, 0.0) or cand.get("price", 0.0) or 0.0),
+            "raw_strength_score": round(raw_score, 2),
+            "effective_score": round(effective_score, 2),
+            "strength_score": round(raw_score, 2),
+            "rvp_60s": round(rvp_60s, 2),
+            "rvp_valid": rvp_valid,
+            "accel_3s": round(accel_3s, 1),
+            "b_60": round(b_60, 1),
+            "s_60": round(s_60, 1),
+            "v_60": round(v_60, 1),
+            "imbalance": round(imbalance, 4),
+            "ob_ratio": round(ob_ratio, 3),
+            "v_ref_1m": round(v_ref_1m, 1),
+            "history_sec": round(history_sec, 1),
+            "catalyst_tier": str(cand.get("catalyst_tier", "BASE") or "BASE"),
+            "tier_rank": tier_rank,
+            "daily_5line_score": round(d5_score, 2),
+            "leader_score": round(leader_score, 2),
+            "last_seen": last_seen,
+            "updated_ts": now_ts,
+            "is_top5": False,
+            "rank": 0,
+        }
+
+    def refresh_watch_pool_strength(
+        self,
+        now_dt: Optional[datetime] = None,
+        now_ts: Optional[float] = None,
+        allow_rest_seed: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        grp_no='5' 감시 풀(지수 2개 제외 상위 13후보 이내)에 한해 체결강도를 연속 측정·감쇠·정규화해
+        실시간 왜곡(중복 틱, v_ref 미갱신, 3초 가속도 정체)을 차단하고 Top 5를 상시 유지한다.
+        """
+        now = now_dt or datetime.now()
+        ts = float(now_ts if now_ts is not None else (now_dt.timestamp() if now_dt is not None else time.time()))
+        active_picks = self._collect_merged_active_picks()
+        if not active_picks:
+            with self._strength_lock:
+                self.top5_strength_picks = []
+                self._top5_codes = []
+                self._live_strength_snapshots.clear()
+                self._last_strength_refresh_ts = ts
+            return []
+
+        with self._strength_lock:
+            prev_top5_set = set(self._top5_codes)
+            prev_snaps = dict(self._live_strength_snapshots)
+
+        filtered: List[Dict[str, Any]] = []
+        for cand in active_picks:
+            cc = cand["code"]
+            nm = str(cand.get("name") or self._name_cache.get(cc) or cc)
+            is_bad, _ = is_excluded_instrument(cc, nm)
+            if is_bad:
+                continue
+            filtered.append({**cand, "name": nm})
+
+        if not filtered:
+            with self._strength_lock:
+                self.top5_strength_picks = []
+                self._top5_codes = []
+                self._live_strength_snapshots.clear()
+                self._last_strength_refresh_ts = ts
+            return []
+
+        filtered.sort(
+            key=lambda x: (
+                1 if x["code"] in prev_top5_set else 0,
+                self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
+                float(x.get("daily_5line_score", 0.0) or 0.0),
+                float(x.get("leader_score", 0.0) or 0.0),
+                float(prev_snaps.get(x["code"], {}).get("effective_score", 0.0) or 0.0),
+                self._prune_and_get_accel_3s(x["code"]),
+                float(x.get("last_seen", 0.0) or 0.0),
+            ),
+            reverse=True,
+        )
+        watch_pool = filtered[: self.MAX_WATCH_POOL_CANDIDATES]
+
+        quiet_rest = is_rest_quiet_window(now)
+        snapshots: List[Dict[str, Any]] = []
+        for cand in watch_pool:
+            cc = cand["code"]
+            hit = self._m1_cache.get(cc)
+            cached_df = hit[1] if hit is not None else pd.DataFrame()
+            df_1m = cached_df
+            if allow_rest_seed and not quiet_rest:
+                if hasattr(self.api, "get_1m_candles") and (
+                    hit is None or (time.time() - hit[0]) > 45.0 or cc not in self._v_ref_cache
+                ):
+                    fetched_1m = self._get_1m_df(cc)
+                    if fetched_1m is not None and not fetched_1m.empty:
+                        df_1m = fetched_1m
+                self._seed_ka10003_if_needed(cc, now_dt=now)
+            snap = self._compute_live_strength_snapshot(
+                cand, df_1m=df_1m, now_ts=ts, prev_top5_set=prev_top5_set
             )
-            cond_codes = [it["code"] for it in cond_items]
+            snapshots.append(snap)
+
+        snapshots.sort(
+            key=lambda s: (
+                float(s["effective_score"]),
+                float(s["raw_strength_score"]),
+                float(s["rvp_60s"]),
+                float(s["accel_3s"]),
+                int(s["tier_rank"]),
+                float(s["last_seen"]),
+            ),
+            reverse=True,
+        )
+        top5_count = min(self.top5_limit, len(snapshots))
+        top5_list: List[Dict[str, Any]] = []
+        snap_map: Dict[str, Dict[str, Any]] = {}
+        for idx, snap in enumerate(snapshots, start=1):
+            snap["rank"] = idx
+            snap["is_top5"] = idx <= top5_count
+            snap_map[snap["code"]] = snap
+            if idx <= top5_count:
+                top5_list.append(snap)
+
+        top5_codes = [p["code"] for p in top5_list]
+        top5_sig = tuple(top5_codes)
+        with self._strength_lock:
+            self.top5_strength_picks = top5_list
+            self._top5_codes = top5_codes
+            self._live_strength_snapshots = snap_map
+            self._last_strength_refresh_ts = ts
+            should_log = (
+                bool(top5_list)
+                and any(
+                    float(p["v_60"]) > 0 or float(p["accel_3s"]) > 0 or float(p["rvp_60s"]) > 0
+                    for p in top5_list
+                )
+                and (
+                    (top5_sig != self._last_top5_log_sig and (ts - self._last_top5_log_ts) >= 5.0)
+                    or (ts - self._last_top5_log_ts) >= 30.0
+                )
+            )
+            if should_log:
+                self._last_top5_log_sig = top5_sig
+                self._last_top5_log_ts = ts
+
+        if should_log:
+            summary = " | ".join(
+                f"{p['rank']}.{p['name']}({p['code']} RVP:{p['rvp_60s']:.0f}%{'*' if p['rvp_valid'] else '~'} A3s:{p['accel_3s']:.0f})"
+                for p in top5_list
+            )
+            logger.info(f"📊 [실시간 체결강도 Top 5] (감시풀 {len(watch_pool)}종목) {summary}")
+
+        return [dict(p) for p in top5_list]
+
+    def _sync_ws_subscriptions(self) -> None:
+        """조건검색 + priority_picks 활성 풀 + 실시간 Top 5 + 지수 프록시(122630/233740) + 보유 포지션에 대해 WS 0B/0D 스트림 동기화."""
+        if self.ws_client is None:
+            return
+        active_picks = self._collect_merged_active_picks()
+        active_set = {it["code"] for it in active_picks}
+        with self._strength_lock:
+            top5_codes = [c for c in self._top5_codes if c in active_set]
+            live_snaps = dict(self._live_strength_snapshots)
+        top5_set = set(top5_codes)
+
+        cond_items = sorted(
+            active_picks,
+            key=lambda x: (
+                1 if x["code"] in top5_set else 0,
+                self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
+                float(live_snaps.get(x["code"], {}).get("effective_score", 0.0) or 0.0),
+                float(x.get("daily_5line_score", 0.0) or 0.0),
+                float(x.get("leader_score", 0.0) or 0.0),
+                self._prune_and_get_accel_3s(x["code"]),
+                float(x.get("last_seen", 0.0) or 0.0),
+            ),
+            reverse=True,
+        )
+        cond_codes = [it["code"] for it in cond_items]
         pos = self.state.get("position")
         held_code = normalize_code(pos["code"]) if (isinstance(pos, dict) and pos.get("code")) else ""
 
@@ -1292,23 +1557,29 @@ class Scalp120tBot:
                 seen.add(nc)
                 ordered.append(nc)
 
-        # 1) 보유 종목(있다면) 또는 최우선 후보를 인덱스 0에 배치해 집중 호가 0D 대상 유지
+        # 1) 보유 종목(있다면) 또는 실시간 Top 1 후보를 인덱스 0에 배치해 집중 호가 0D 대상 유지
         if held_code:
             _push(held_code)
+        elif top5_codes:
+            _push(top5_codes[0])
         elif cond_codes:
             _push(cond_codes[0])
 
-        # 2) 코스피/코스닥 지수 프록시(122630, 233740) 항상 0B 구독 핀닝 (Top15 교체 시 해제 금지)
+        # 2) 코스피/코스닥 지수 프록시(122630, 233740) 항상 0B+0D 구독 핀닝 (Top15 교체 시 해제 금지)
         for proxy_code in MARKET_INDEX_PROXY_CODES:
             _push(proxy_code)
 
-        # 3) 나머지 조건검색 활성 후보
+        # 3) 상시 선정된 실시간 체결강도 Top 5를 grp_no='5'(0B+0D)에 우선 고정
+        for c in top5_codes:
+            _push(c)
+
+        # 4) 나머지 조건검색 활성 후보
         for c in cond_codes:
             _push(c)
 
         if not ordered:
             return
-        focus_code = held_code or (cond_codes[0] if cond_codes else ordered[0])
+        focus_code = held_code or (top5_codes[0] if top5_codes else (cond_codes[0] if cond_codes else ordered[0]))
         try:
             if hasattr(self.ws_client, "sync_top10_stream_sync"):
                 self.ws_client.sync_top10_stream_sync(ordered[:15], exchange_hint="KRX")
@@ -1476,7 +1747,8 @@ class Scalp120tBot:
         """TickAccelerationEngine.process_tick을 동기/비동기 어느 스레드에서도 경고 없이 실행."""
         coro = self.accel_engine.process_tick(tick_payload)
         try:
-            coro.send(None)
+            with self._accel_lock:
+                coro.send(None)
         except StopIteration:
             return
         except Exception:
@@ -1486,6 +1758,24 @@ class Scalp120tBot:
                 loop.create_task(self.accel_engine.process_tick(tick_payload))
             except RuntimeError:
                 asyncio.run(self.accel_engine.process_tick(tick_payload))
+
+    def _prune_and_get_accel_3s(self, code: str, now_wall_ts: Optional[float] = None) -> float:
+        """3초 이상 침묵한 종목의 accel_3s가 마지막 체결 빈도에 고정되는 왜곡을 방지."""
+        cc = normalize_code(code)
+        if not cc:
+            return 0.0
+        now_wall = float(now_wall_ts if now_wall_ts is not None else time.time())
+        cutoff = now_wall - float(ACCEL_WINDOW_SECONDS)
+        with self._accel_lock:
+            tick_buffers = getattr(self.accel_engine, "tick_buffers", None)
+            if isinstance(tick_buffers, dict) and cc in tick_buffers:
+                buf = tick_buffers[cc]
+                while buf and buf[0] < cutoff:
+                    buf.popleft()
+                live_cnt = float(len(buf))
+                self.accel_engine.rankings[cc] = live_cnt
+                return live_cnt
+            return float(self.accel_engine.rankings.get(cc, 0.0) or 0.0)
 
     def _ensure_data_manager(self, code: str, name: str = "", ref_price: float = 0.0) -> RealtimeDataManager:
         cc = normalize_code(code)
@@ -1508,10 +1798,18 @@ class Scalp120tBot:
         if price <= 0 or qty <= 0:
             return
 
-        self._live_prices[cc] = price
-        self._last_ws_tick_ts[cc] = ts
         raw_t = str(tick_data.get("time") or dt.strftime("%H%M%S")).replace(":", "").strip()
         time_hhmmss = raw_t[:6] if len(raw_t) >= 6 and raw_t[:6].isdigit() else dt.strftime("%H%M%S")
+        date_s_dedup = dt.strftime("%Y%m%d")
+        raw_accum = int(_abs_float(tick_data.get("accum_volume", 0)))
+        if raw_accum > 0:
+            dedup_key = (date_s_dedup, raw_accum, time_hhmmss)
+            if self._last_tick_dedup.get(cc) == dedup_key:
+                return
+            self._last_tick_dedup[cc] = dedup_key
+
+        self._live_prices[cc] = price
+        self._last_ws_tick_ts[cc] = ts
 
         # 시장 지수 프록시(122630/233740) 0B 체결은 MarketIndexFilter로만 전달해 매매 엔진과 완전 격리
         if cc in MARKET_INDEX_PROXY_SET:
@@ -1661,6 +1959,42 @@ class Scalp120tBot:
             except Exception:
                 pass
 
+    def _strength_worker_loop(self) -> None:
+        """grp_no='5' 감시 풀(최대 13종목)의 체결강도를 백그라운드에서 상시 측정하고 Top 5를 유지."""
+        while not self.should_stop and not self._strength_stop_event.is_set():
+            t0 = time.time()
+            try:
+                now_dt = datetime.now()
+                self.refresh_watch_pool_strength(now_dt=now_dt, now_ts=t0, allow_rest_seed=True)
+                self._sync_ws_subscriptions()
+            except Exception as exc:
+                logger.debug(f"실시간 Top 5 체결강도 워커 예외: {exc}")
+            elapsed = time.time() - t0
+            wait_sec = max(0.2, self.strength_worker_interval_sec - elapsed)
+            if self._strength_stop_event.wait(wait_sec):
+                break
+
+    def _start_strength_worker(self) -> None:
+        if not self.enable_strength_worker:
+            return
+        if self.strength_thread is not None and self.strength_thread.is_alive():
+            return
+        self._strength_stop_event.clear()
+        self.strength_thread = threading.Thread(
+            target=self._strength_worker_loop,
+            name="Scalp120tStrengthWorker",
+            daemon=True,
+        )
+        self.strength_thread.start()
+
+    def _stop_strength_worker(self) -> None:
+        self._strength_stop_event.set()
+        if self.strength_thread is not None and self.strength_thread.is_alive():
+            try:
+                self.strength_thread.join(timeout=2.0)
+            except Exception:
+                pass
+
     def _seed_ka10003_if_needed(self, code: str, now_dt: Optional[datetime] = None) -> None:
         cc = normalize_code(code)
         if cc in self._ka10003_seeded:
@@ -1717,9 +2051,29 @@ class Scalp120tBot:
             return self._get_cached_df(self._m2_cache, code, ttl_sec=45.0, fetcher=self.api.get_2m_candles)
         return pd.DataFrame()
 
+    def _update_v_ref_cache_from_df(self, code: str, df_1m: Optional[pd.DataFrame]) -> Optional[float]:
+        cc = normalize_code(code)
+        if not cc or df_1m is None or df_1m.empty:
+            return self._v_ref_cache.get(cc)
+        try:
+            norm_df = _normalize_candle_df(df_1m)
+            if norm_df is not None and not norm_df.empty:
+                res = compute_v_ref_1m(norm_df)
+                v_ref_raw = res[0] if isinstance(res, (tuple, list)) else res
+                v_ref = float(v_ref_raw or 0.0)
+                if v_ref > 0:
+                    self._v_ref_cache[cc] = v_ref
+                    return v_ref
+        except Exception:
+            pass
+        return self._v_ref_cache.get(cc)
+
     def _get_1m_df(self, code: str) -> pd.DataFrame:
         if hasattr(self.api, "get_1m_candles"):
-            return self._get_cached_df(self._m1_cache, code, ttl_sec=45.0, fetcher=self.api.get_1m_candles)
+            df = self._get_cached_df(self._m1_cache, code, ttl_sec=45.0, fetcher=self.api.get_1m_candles)
+            if df is not None and not df.empty:
+                self._update_v_ref_cache_from_df(code, df)
+            return df
         return pd.DataFrame()
 
     def _seed_dm_120t_from_df(self, code: str, df_120t: pd.DataFrame) -> None:
@@ -1828,8 +2182,13 @@ class Scalp120tBot:
         self._bar_120t_ts.pop(cc, None)
         self._ws_bar_count.pop(cc, None)
         self._last_ws_tick_ts.pop(cc, None)
+        self._last_tick_dedup.pop(cc, None)
         self._t120_cache.pop(cc, None)
         self._rest_120t_seeded.discard(cc)
+        with self._strength_lock:
+            self._live_strength_snapshots.pop(cc, None)
+            self._top5_codes = [c for c in self._top5_codes if c != cc]
+            self.top5_strength_picks = [p for p in self.top5_strength_picks if p.get("code") != cc]
         if self.ws_client is not None and hasattr(self.ws_client, "unsubscribe_real_tick_sync"):
             try:
                 self.ws_client.unsubscribe_real_tick_sync([cc])
@@ -2288,9 +2647,12 @@ class Scalp120tBot:
         """
         cc = normalize_code(code)
         ts = float(now_ts if now_ts is not None else time.time())
+        norm_df_1m = _normalize_candle_df(df_1m)
+        if norm_df_1m is not None and not norm_df_1m.empty:
+            self._update_v_ref_cache_from_df(cc, norm_df_1m)
         metrics = self.strength_engine.evaluate_entry_strength(
             cc,
-            df_1m=_normalize_candle_df(df_1m),
+            df_1m=norm_df_1m,
             v_ref_1m=self._v_ref_cache.get(cc),
             now_ts=ts,
             enforce_min_turnover=False,
@@ -2298,7 +2660,7 @@ class Scalp120tBot:
         )
         rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
         rvp_valid = bool(metrics.get("rvp_valid", False))
-        accel_3s = float(self.accel_engine.rankings.get(cc, 0.0) or 0.0)
+        accel_3s = self._prune_and_get_accel_3s(cc)
         req_rvp = float(min_rvp_override if min_rvp_override is not None else self.min_rvp_60s)
 
         accel_combo_used = False
@@ -3442,6 +3804,7 @@ class Scalp120tBot:
                 ok_h, fetched_h = self._fetch_verified_holdings()
                 holdings = fetched_h if ok_h else None
             exit_res = self.evaluate_position_exit(now_dt=now, now_ts=ts, holdings=holdings)
+            self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
             if exit_res and exit_res.get("pending"):
                 return {"status": "PENDING_EXIT", "exit": exit_res}
             return {"status": "POSITION_EXITED" if exit_res else "HOLDING", "exit": exit_res}
@@ -3462,18 +3825,7 @@ class Scalp120tBot:
         in_breaking_only = (not in_normal_window) and in_breaking_window
 
         # 4) 실시간 조건검색 + priority_picks 활성 후보 병합 순회
-        with self._cond_lock:
-            pool_map: Dict[str, Dict[str, Any]] = {}
-            for src in (self.condition_picks, self.priority_picks):
-                for cc, info in src.items():
-                    if not info.get("active"):
-                        continue
-                    cur = pool_map.get(cc)
-                    if cur is None:
-                        pool_map[cc] = dict(info)
-                    else:
-                        cur.update({k: v for k, v in info.items() if v not in (None, "", 0, 0.0, False)})
-            active_picks = list(pool_map.values())
+        active_picks = self._collect_merged_active_picks()
 
         if in_breaking_only:
             active_picks = [
@@ -3481,10 +3833,12 @@ class Scalp120tBot:
                 if str(p.get("catalyst_tier", "")).upper() == "BREAKING_CATALYST"
             ]
         elif not in_normal_window:
+            self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
             self._sync_ws_subscriptions()
             return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
         if in_breaking_only and not active_picks:
+            self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
             self._sync_ws_subscriptions()
             return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
@@ -3552,15 +3906,22 @@ class Scalp120tBot:
                 d5_score = float(d5_res.get("score", d5_score) or d5_score)
             eligible_picks.append({**cand, "name": nm, "live_px": live_px, "daily_5line_score": d5_score})
 
+        self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
         self._sync_ws_subscriptions()
 
-        # 촉매등급 · 일봉5대선(급등관문고가선/기준선/세력선) · 리더점수 · 가속도 · 최근성 순 정렬
+        with self._strength_lock:
+            top5_set = set(self._top5_codes)
+            live_snaps = dict(self._live_strength_snapshots)
+
+        # Top 5 우선 · 촉매등급 · 실시간 체결강도 · 일봉5대선 · 리더점수 · 가속도 · 최근성 순 정렬
         eligible_picks.sort(
             key=lambda x: (
+                1 if x["code"] in top5_set else 0,
                 self._tier_priority_rank(x.get("catalyst_tier", "BASE")),
+                float(live_snaps.get(x["code"], {}).get("effective_score", 0.0) or 0.0),
                 float(x.get("daily_5line_score", 0.0) or 0.0),
                 float(x.get("leader_score", 0.0) or 0.0),
-                float(self.accel_engine.rankings.get(x["code"], 0.0) or 0.0),
+                self._prune_and_get_accel_3s(x["code"]),
                 float(x.get("last_seen", 0.0) or 0.0),
             ),
             reverse=True,
@@ -3612,6 +3973,9 @@ class Scalp120tBot:
         )
         if not once and self.enable_ws:
             self._start_ws_daemon()
+        if not once and self.enable_strength_worker:
+            self._start_strength_worker()
+            logger.info("📡 [실시간 Top 5 체결강도 워커 가동] grp_no='5' 감시 풀(지수 2+후보 13) 상시 측정 활성화")
         if not once and self.enable_discovery_worker:
             try:
                 from execution.intraday_catalyst_worker import IntradayDiscoveryWorker
@@ -3641,6 +4005,7 @@ class Scalp120tBot:
         except KeyboardInterrupt:
             logger.info("🛑 사용자 요청으로 120틱 단타 봇을 종료합니다.")
         finally:
+            self._stop_strength_worker()
             if self.discovery_worker is not None:
                 try:
                     self.discovery_worker.stop()
