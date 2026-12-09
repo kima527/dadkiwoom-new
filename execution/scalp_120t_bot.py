@@ -62,6 +62,7 @@ if os.path.exists(_real_cfg_path) and "config" not in sys.modules:
 
 from execution.indicators import (  # noqa: E402
     calculate_theme_gate_line,
+    calculate_theme_seryek_line,
     evaluate_daily_5lines_priority,
 )
 from execution.order_flow import ExecutionStrengthEngine, get_session_info  # noqa: E402
@@ -252,7 +253,7 @@ def is_overheated_entry(
     vwap: float,
     ma60_120t: float,
     recent_5m_low: float,
-    max_vwap_disp_pct: float = 3.5,   # VWAP 대비 최대 허용 이격 (+3.5%)
+    max_vwap_disp_pct: float = 5.0,   # VWAP 대비 최대 허용 이격 (+5.0%)
     max_ma60_disp_pct: float = 3.0,   # 120틱 60이평(WMA60) 대비 최대 허용 이격 (+3.0%)
     max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (+5.0%)
 ) -> Tuple[bool, str]:
@@ -365,15 +366,20 @@ def check_120t_entry_filter(
     return True, f"통과(SMA60이격:{disp_sma60:+.2f}%, TEMA이격:{tema_spread:+.2f}%{early_tag})"
 
 
-def compute_entry_stop_price(entry_price: float, gate_line_at_entry: float = 0.0) -> float:
-    """매수 체결 시점 손절라인 고정 (관문선 vs -2.0% 중 높은 가격, 진입가 이상 비지지 관문선은 제외)."""
+def compute_entry_stop_price(
+    entry_price: float,
+    gate_line_at_entry: float = 0.0,
+    gate_buffer_pct: float = 0.002,
+) -> float:
+    """매수 체결 시점 손절라인 고정 (관문선 -0.2% 버퍼 vs -2.0% 중 높은 가격, 진입가 이상 비지지 관문선은 제외)."""
     ep = float(entry_price or 0.0)
     if not np.isfinite(ep) or ep <= 0:
         return 0.0
     gl = float(gate_line_at_entry or 0.0)
-    if not np.isfinite(gl) or gl <= 0 or gl >= ep:
-        gl = 0.0
-    return max(gl, ep * 0.98)
+    buffered_gl = gl * (1.0 - max(0.0, float(gate_buffer_pct))) if (np.isfinite(gl) and gl > 0) else 0.0
+    if buffered_gl >= ep:
+        buffered_gl = 0.0
+    return round(max(buffered_gl, ep * 0.98), 2)
 
 
 def check_exit_signal(
@@ -382,30 +388,44 @@ def check_exit_signal(
     entry_stop_price: float,
     max_profit_pct: float,
     is_sma_dc: bool = False,
+    base_line: float = 0.0,
+    whale_line: float = 0.0,
+    half_sold: bool = False,
     **kwargs: Any,
 ) -> Tuple[bool, str]:
     """
-    120틱 보유 포지션 청산 신호 판별:
-      1) cur_price < entry_stop_price -> 최우선 관문선/(-2%) 칼손절
-      2) max_profit_pct < 0.5 -> 관문선 위 휩쏘 매도 금지
-      3) max_profit_pct >= 0.5 and is_sma_dc -> 단순10-60 데드크로스 추세 익절
+    보유 포지션 청산 신호 판별:
+      1) 하단 손절: 1차 익절(half_sold) 전엔 관문선 -0.2% 버퍼(entry_stop_price), 후엔 본전(+0.1%) 보호
+      2) 상단 1차 익절: 기준선(base_line) 도달 시 50% 분할 매도
+      3) 상단 2차 익절: 세력선(whale_line) 도달 시 잔여 전량 매도
+      4) 기준선/세력선 모두 미형성 포지션에 한해 max_profit_pct >= 0.5 & 단순10-60 DC 추세 익절 fallback
     """
     profit_pct = ((cur_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
     dc_active = bool(kwargs["is_tema_dc"]) if "is_tema_dc" in kwargs else bool(is_sma_dc)
+    stop_line = (entry_price * 1.001) if (half_sold and entry_price > 0) else float(entry_stop_price or 0.0)
 
-    # 1) 최우선 칼손절: 테마급등관문선(또는 -2% 상한) 이탈 시 즉시 매도
-    if entry_stop_price > 0 and cur_price < entry_stop_price:
-        return True, f"관문선 칼손절({cur_price:,.0f} < {entry_stop_price:,.0f}, {profit_pct:+.2f}%)"
+    # 1) 최우선 하단 손절/본전보호
+    if stop_line > 0 and cur_price < stop_line:
+        if half_sold:
+            return True, f"본전보호 청산({cur_price:,.0f} < {stop_line:,.0f}, {profit_pct:+.2f}%)"
+        return True, f"관문선 이탈 손절({cur_price:,.0f} < {stop_line:,.0f}, {profit_pct:+.2f}%)"
 
-    # 2) 수익(+0.5%) 도달 전에는 관문선 위에서 매도 금지 (휩쏘 방어)
-    if max_profit_pct < 0.5:
-        return False, "관문선 지지 중(매도 금지)"
+    # 2) 상단 1차 익절: 기준선 도달 시 50% 분할 매도
+    if (not half_sold) and base_line > 0 and cur_price >= base_line:
+        return True, f"기준선 1차 익절({base_line:,.0f}, {profit_pct:+.2f}%)"
 
-    # 3) 수익 확보 이후에는 단순 10-60 데드크로스로 추세 익절
-    if dc_active:
-        return True, f"수익 구간 단순10-60 DC 익절({profit_pct:+.2f}%)"
+    # 3) 상단 2차 익절: 세력선 도달 시 잔여 물량 전량 매도
+    if whale_line > 0 and cur_price >= whale_line:
+        return True, f"세력선 전량 익절({whale_line:,.0f}, {profit_pct:+.2f}%)"
 
-    return False, "수익 구간 보유 유지"
+    # 4) 목표선(기준선/세력선) 미형성 시 기존 추세 이탈 fallback
+    if base_line <= 0 and whale_line <= 0 and not half_sold:
+        if max_profit_pct < 0.5:
+            return False, "관문선 지지 중(매도 금지)"
+        if dc_active:
+            return True, f"수익 구간 단순10-60 DC 익절({profit_pct:+.2f}%)"
+
+    return False, "목표선·손절선 대기 보유" if (base_line > 0 or whale_line > 0 or half_sold) else "수익 구간 보유 유지"
 
 
 class MarketIndexFilter:
@@ -702,7 +722,7 @@ class Scalp120tBot:
         api: Optional[Any] = None,
         enable_ws: bool = True,
         enable_market_filter: bool = True,
-        max_vwap_disp_pct: float = 3.5,
+        max_vwap_disp_pct: float = 5.0,
         max_ma60_disp_pct: float = 3.0,
         max_5m_surge_pct: float = 5.0,
         max_sma60_disp: float = 3.0,
@@ -1968,6 +1988,101 @@ class Scalp120tBot:
         return round(float(best_val), 2), best_src
 
     @staticmethod
+    def _extract_tf_gijun_seryek(
+        raw_df: Optional[pd.DataFrame],
+        allow_compute: bool = True,
+    ) -> Tuple[float, str, float, str]:
+        """단일 DataFrame에서 명시 컬럼 또는 수식 3·4(theme_gijun / theme_seryek) 최신 값을 추출."""
+        df_c = _normalize_candle_df(raw_df)
+        if df_c.empty:
+            return 0.0, "", 0.0, ""
+
+        gijun_val, gijun_src = 0.0, ""
+        seryek_val, seryek_src = 0.0, ""
+        for col in ("base_line", "theme_gijun", "gijun"):
+            if col in df_c.columns:
+                s = pd.to_numeric(df_c[col], errors="coerce").dropna()
+                if not s.empty:
+                    v = float(s.iloc[-1])
+                    if np.isfinite(v) and v > 0:
+                        gijun_val, gijun_src = v, col
+                        break
+        for col in ("whale_line", "theme_seryek", "seryek"):
+            if col in df_c.columns:
+                s = pd.to_numeric(df_c[col], errors="coerce").dropna()
+                if not s.empty:
+                    v = float(s.iloc[-1])
+                    if np.isfinite(v) and v > 0:
+                        seryek_val, seryek_src = v, col
+                        break
+
+        if (gijun_val <= 0 or seryek_val <= 0) and allow_compute and "close" in df_c.columns and len(df_c) >= 62:
+            ind_df = calculate_theme_seryek_line(df_c, p_fast=5, p_mid=20, p_slow=60, gate_p1=5, gate_p2=20)
+            if gijun_val <= 0 and "theme_gijun" in ind_df.columns:
+                s_gj = pd.to_numeric(ind_df["theme_gijun"], errors="coerce").dropna()
+                if not s_gj.empty and np.isfinite(float(s_gj.iloc[-1])) and float(s_gj.iloc[-1]) > 0:
+                    gijun_val, gijun_src = float(s_gj.iloc[-1]), "calc:theme_gijun"
+            if seryek_val <= 0 and "theme_seryek" in ind_df.columns:
+                s_sy = pd.to_numeric(ind_df["theme_seryek"], errors="coerce").dropna()
+                if not s_sy.empty and np.isfinite(float(s_sy.iloc[-1])) and float(s_sy.iloc[-1]) > 0:
+                    seryek_val, seryek_src = float(s_sy.iloc[-1]), "calc:theme_seryek"
+
+        return gijun_val, gijun_src, seryek_val, seryek_src
+
+    @classmethod
+    def extract_entry_target_lines(
+        cls,
+        entry_price: float,
+        df_120t: Optional[pd.DataFrame] = None,
+        df_2m: Optional[pd.DataFrame] = None,
+        df_daily: Optional[pd.DataFrame] = None,
+        df_1m: Optional[pd.DataFrame] = None,
+    ) -> Tuple[float, str, float, str]:
+        """
+        매수 후보의 상단 목표 기준선(base_line)과 세력선(whale_line)을 추출합니다.
+          - 2분봉/일봉 및 명시 컬럼을 우선해 현재가 직상방/인근(>= ep * 0.995) 기준선 중 최근접 레벨을 1차 목표로 선택
+          - 세력선은 max(ep * 1.004, base_line) 상단의 최근접 레벨을 2차 목표로 선택
+        반환: (base_line, base_src, whale_line, whale_src)
+        """
+        ep = float(entry_price or 0.0)
+        if not np.isfinite(ep) or ep <= 0:
+            return 0.0, "", 0.0, ""
+
+        macro_gijun_cands: List[Tuple[float, str]] = []
+        intraday_gijun_cands: List[Tuple[float, str]] = []
+        seryek_cands: List[Tuple[float, str]] = []
+
+        for tf_label, raw_df in (("2m", df_2m), ("daily", df_daily), ("1m", df_1m), ("120t", df_120t)):
+            gj, gj_src, sy, sy_src = cls._extract_tf_gijun_seryek(raw_df, allow_compute=True)
+            is_explicit_gj = gj_src in ("base_line", "theme_gijun", "gijun")
+            if gj > 0:
+                if tf_label in ("2m", "daily") or is_explicit_gj:
+                    if gj >= ep * 0.995:
+                        macro_gijun_cands.append((gj, f"{tf_label}:{gj_src}"))
+                else:
+                    if gj >= ep * 1.004:
+                        intraday_gijun_cands.append((gj, f"{tf_label}:{gj_src}"))
+            if sy > 0:
+                seryek_cands.append((sy, f"{tf_label}:{sy_src}"))
+
+        base_pool = macro_gijun_cands if macro_gijun_cands else intraday_gijun_cands
+        if base_pool:
+            base_line, base_src = min(base_pool, key=lambda x: x[0])
+            base_line = round(float(base_line), 2)
+        else:
+            base_line, base_src = 0.0, ""
+
+        whale_floor = max(ep * 1.004, (base_line * 1.0005) if base_line > 0 else 0.0)
+        valid_whales = [(v, s) for v, s in seryek_cands if v >= whale_floor]
+        if valid_whales:
+            whale_line, whale_src = min(valid_whales, key=lambda x: x[0])
+            whale_line = round(float(whale_line), 2)
+        else:
+            whale_line, whale_src = 0.0, ""
+
+        return base_line, base_src, whale_line, whale_src
+
+    @staticmethod
     def check_macro_theme_gate_above(
         price: float,
         df_2m: Optional[pd.DataFrame] = None,
@@ -1999,6 +2114,58 @@ class Scalp120tBot:
             return False, f"급등관문선 하단({', '.join(failed)} > 현재가 {price:,.0f})"
         passed_lbl = ", ".join(f"{lbl}({gv:,.0f})" for lbl, gv, _ in checks)
         return True, f"급등관문선 상단({passed_lbl})"
+
+    @classmethod
+    def evaluate_120t_vwap_sma3_5_entry(
+        cls,
+        df_120t: Optional[pd.DataFrame],
+        vwap_val: float,
+        current_price: Optional[float] = None,
+    ) -> Tuple[bool, str, str]:
+        """
+        필터 2(개편): 120틱 VWAP 안착(종가 > VWAP * 1.001) + SMA 3-5 골든크로스/돌파 첫 전환 판별.
+        반환: (통과 여부, 사유, 진입 봉 dedup key)
+        """
+        vw = float(vwap_val or 0.0)
+        if not np.isfinite(vw) or vw <= 0:
+            return False, "VWAP 미산출", ""
+
+        df_work = _normalize_candle_df(df_120t)
+        if df_work.empty or "close" not in df_work.columns or len(df_work) < 6:
+            n_bars = len(df_work) if not df_work.empty else 0
+            return False, f"120틱 봉 부족({n_bars} < 6)", ""
+
+        close_num = pd.to_numeric(df_work["close"], errors="coerce")
+        valid_mask = close_num.notna() & (close_num > 0)
+        if int(valid_mask.sum()) < 6:
+            return False, f"유효 종가 봉 부족({int(valid_mask.sum())} < 6)", ""
+
+        df_work = df_work.loc[valid_mask].reset_index(drop=True)
+        close_s = close_num.loc[valid_mask].astype(float).reset_index(drop=True)
+        if current_price is not None and float(current_price) > 0:
+            close_s.iloc[-1] = float(current_price)
+
+        sma3 = close_s.rolling(3).mean()
+        sma5 = close_s.rolling(5).mean()
+        curr_close, prev_close = float(close_s.iloc[-1]), float(close_s.iloc[-2])
+        s3_cur, s3_prev = float(sma3.iloc[-1]), float(sma3.iloc[-2])
+        s5_cur, s5_prev = float(sma5.iloc[-1]), float(sma5.iloc[-2])
+        if not (np.isfinite(s3_cur) and np.isfinite(s3_prev) and np.isfinite(s5_cur) and np.isfinite(s5_prev)):
+            return False, "SMA3-5 계산 불가", ""
+
+        vwap_floor = vw * 1.001
+        curr_ok = (curr_close > vwap_floor) and (s3_cur > s5_cur)
+        prev_ok = (prev_close > vwap_floor) and (s3_prev > s5_prev)
+        if not (curr_ok and not prev_ok):
+            return False, (
+                f"VWAP+SMA3-5 진입 전환 미충족"
+                f"(C:{curr_close:,.0f}/{vwap_floor:,.0f}, S3:{s3_cur:,.1f}/S5:{s5_cur:,.1f}, curr={curr_ok}, prev={prev_ok})"
+            ), ""
+
+        t_bar = str(df_work["time"].iloc[-1]).strip() if "time" in df_work.columns else ""
+        gc_key = f"VWAP_SMA3_5|{t_bar or round(prev_close, 2)}|{round(s5_cur, 2)}"
+        msg = f"VWAP+SMA3-5 첫돌파(C:{curr_close:,.0f}>{vwap_floor:,.0f}, S3:{s3_cur:,.1f}>S5:{s5_cur:,.1f})"
+        return True, msg, gc_key
 
     @staticmethod
     def _extract_sma10_60_series(
@@ -2415,13 +2582,11 @@ class Scalp120tBot:
                     "reason": idx_eval["reason"],
                 }
 
-        # 과열 추격 매수 방지 가드 (오후장 BREAKING_WINDOW는 보수화 임계치 자동 적용)
+        # 1) 과열 기준 완화: VWAP 대비 기본 +5.0% 초과 시만 차단
         is_afternoon_breaking = win_reason == "BREAKING_WINDOW"
-        eff_vwap_pct = min(self.max_vwap_disp_pct, 1.8) if is_afternoon_breaking else self.max_vwap_disp_pct
+        eff_vwap_pct = self.max_vwap_disp_pct
         eff_ma60_pct = min(self.max_ma60_disp_pct, 1.5) if is_afternoon_breaking else self.max_ma60_disp_pct
         eff_5m_pct = min(self.max_5m_surge_pct, 3.5) if is_afternoon_breaking else self.max_5m_surge_pct
-        eff_sma60_disp = min(self.max_sma60_disp, 1.5) if is_afternoon_breaking else self.max_sma60_disp
-        eff_tema_spread = min(self.max_tema_spread, 1.2) if is_afternoon_breaking else self.max_tema_spread
         is_lunch = dtime(11, 30, 0) <= now.time() < dtime(13, 30, 0)
         eff_min_rvp = (
             max(self.min_rvp_60s, 115.0 if is_lunch else 120.0)
@@ -2451,27 +2616,40 @@ class Scalp120tBot:
                 "reason": f"OVERHEAT_BLOCK: {overheat_reason}",
             }
 
-        # 필터 1: 2분봉/일봉 급등관문선 상단 위치
+        # 2) 필터 1: 테마급등관문선 상단 + 관문선 대비 +1.5% 이내(과도한 추격 방지)
         gate_ok, gate_msg = self.check_macro_theme_gate_above(price, df_2m=df_2m, df_daily=df_daily)
         if not gate_ok:
             self._log_filter_reject(cc, name, "필터1 미달", gate_msg, now_ts=ts)
             return {"should_buy": False, "code": cc, "reason": f"[필터1 미달] {gate_msg}"}
 
-        # 필터 2: 120틱 단순 10-60 골든크로스 (SMA10 > SMA60)
-        sma_gc_ok, sma_gc_msg, entry_gc_key = self.evaluate_120t_sma10_60_gc(df_120t, current_price=price)
-        if not sma_gc_ok:
-            self._log_filter_reject(cc, name, "필터2 미달", sma_gc_msg, now_ts=ts)
-            return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {sma_gc_msg}"}
+        gate_price, gate_line_src = self.extract_entry_gate_line(
+            price,
+            df_120t=df_120t,
+            df_2m=df_2m,
+            df_daily=df_daily,
+        )
+        if gate_price > 0 and price > gate_price * 1.015:
+            chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {gate_price * 1.015:,.0f})"
+            self._log_filter_reject(cc, name, "필터1 추격차단", chase_msg, now_ts=ts)
+            return {"should_buy": False, "code": cc, "reason": f"[필터1 미달] {chase_msg}"}
+
+        # 3) 필터 2(개편): 120틱 VWAP 안착 + SMA 3-5 골든크로스/돌파 첫 전환
+        f2_ok, f2_msg, entry_gc_key = self.evaluate_120t_vwap_sma3_5_entry(
+            df_120t, vwap_val=vwap_val, current_price=price
+        )
+        if not f2_ok:
+            self._log_filter_reject(cc, name, "필터2 미달", f2_msg, now_ts=ts)
+            return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {f2_msg}"}
         if entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or ""):
-            dup_msg = f"동일 단순10-60 GC 파동 기매매({entry_gc_key})"
+            dup_msg = f"동일 VWAP+SMA3-5 진입 파동 기매매({entry_gc_key})"
             self._log_filter_reject(cc, name, "필터2 중복차단", dup_msg, now_ts=ts)
             return {"should_buy": False, "code": cc, "reason": f"[필터2 중복차단] {dup_msg}"}
         if self._is_code_in_exit_or_evict_cooldown(cc, ts=ts, allow_breaking=allow_breaking):
             return {"should_buy": False, "code": cc, "reason": "청산·퇴출 재진입 쿨다운 중"}
 
-        trigger_tag = sma_gc_msg
+        trigger_tag = f2_msg
 
-        # 필터 3: order_flow RVP_60s >= 115%(오후 115~120%) AND 3초 가속도 완화 기준
+        # 4) 필터 3: 최소 수급(RVP60 + 3초가속) 유지
         f3_ok, f3_info = self.check_order_flow_and_accel(
             cc, df_1m=df_1m, now_ts=ts, min_rvp_override=eff_min_rvp
         )
@@ -2488,45 +2666,23 @@ class Scalp120tBot:
                 "reason": f"[필터3 미달] {f3_msg}",
             }
 
-        # 09:03~09:10 시초 갭(TIER_A_PRIME +2~+7%) 직후 전일 포함 SMA60 지연 이격으로 정상 대장주 차단 완화
-        eff_filter_sma60 = eff_sma60_disp
-        if (
-            pick
-            and str(pick.get("gap_class") or "") == "TIER_A_PRIME"
-            and now.time() <= dtime(9, 10, 0)
-            and self._count_today_120t_bars(df_120t, now.strftime("%Y%m%d")) < 65
-        ):
-            if vwap_val <= 0 or ((price - vwap_val) / vwap_val * 100.0) <= 2.0:
-                eff_filter_sma60 = 999.0
-
-        # 기존 매수 조건 충족 후 최종 120틱 진입 필터 검사
-        ok_120t, filter_msg = check_120t_entry_filter(
-            df_120t,
-            max_sma60_disp=eff_filter_sma60,
-            max_tema_spread=eff_tema_spread,
-            require_tema60_rising=self.require_tema60_rising,
-            min_tema_spread=self.min_tema_spread,
-            current_price=price,
-            min_bars=self.min_120t_bars,
-            require_tema_align=self.require_tema_align,
-        )
-        if not ok_120t:
-            self._log_120t_entry_block(cc, name, filter_msg, now_ts=ts)
-            return {
-                "should_buy": False,
-                "code": cc,
-                "market": mkt,
-                "filter_msg": filter_msg,
-                "reason": f"120T_OVERHEAT_BLOCK: {filter_msg}",
-            }
-
-        gate_line_at_entry, gate_line_src = self.extract_entry_gate_line(
+        # 5) 현실적 손익비 체크: 1차 목표(기준선)까지 최소 +0.4% 미만이면 패스
+        base_line, base_src, whale_line, whale_src = self.extract_entry_target_lines(
             price,
             df_120t=df_120t,
             df_2m=df_2m,
             df_daily=df_daily,
+            df_1m=df_1m,
         )
-        entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_line_at_entry)
+        if base_line > 0 and base_line < price * 1.004:
+            rr_msg = f"목표가 여력 부족(기준선:{base_line:,.0f} < {price * 1.004:,.0f})"
+            self._log_filter_reject(cc, name, "필터5 목표여력부족", rr_msg, now_ts=ts)
+            return {"should_buy": False, "code": cc, "reason": rr_msg}
+
+        entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_price)
+        target_note = (
+            f"1차기준:{base_line:,.0f}원" if base_line > 0 else "기준선미형성"
+        ) + (f"/2차세력:{whale_line:,.0f}원" if whale_line > 0 else "")
 
         return {
             "should_buy": True,
@@ -2538,14 +2694,22 @@ class Scalp120tBot:
             "tick_pct": round(tick_pct, 4),
             "trigger": trigger_tag,
             "gate_msg": gate_msg,
-            "gate_line_at_entry": gate_line_at_entry,
+            "gate_price": gate_price,
+            "gate_line_at_entry": gate_price,
             "gate_line_source": gate_line_src,
+            "base_line": base_line,
+            "base_line_source": base_src,
+            "whale_line": whale_line,
+            "whale_line_source": whale_src,
             "entry_stop_price": entry_stop_price,
             "entry_gc_key": entry_gc_key,
             "rvp_60s": f3_info.get("rvp_60s"),
             "accel_3s": f3_info.get("accel_3s"),
-            "filter_msg": filter_msg,
-            "reason": f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / 3초가속={f3_info.get('accel_3s')} | {filter_msg} | 손절선:{entry_stop_price:,.0f}원",
+            "filter_msg": trigger_tag,
+            "reason": (
+                f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / "
+                f"3초가속={f3_info.get('accel_3s')} | {target_note} | 손절선:{entry_stop_price:,.0f}원"
+            ),
         }
 
     # -----------------------------------------------------------------------
@@ -2574,7 +2738,7 @@ class Scalp120tBot:
             if bars:
                 cached_120t = pd.DataFrame(bars)
 
-        raw_gate = signal.get("gate_line_at_entry")
+        raw_gate = signal.get("gate_price") if signal.get("gate_price") is not None else signal.get("gate_line_at_entry")
         gate_src = str(signal.get("gate_line_source") or ("signal" if raw_gate is not None else ""))
         if raw_gate is not None:
             gate_line_at_entry = float(raw_gate or 0.0)
@@ -2584,6 +2748,21 @@ class Scalp120tBot:
                 df_120t=cached_120t,
                 df_2m=cached_2m,
                 df_daily=cached_daily,
+            )
+
+        cached_1m = self._m1_cache.get(cc, (0.0, None))[1]
+        if signal.get("base_line") is not None or signal.get("whale_line") is not None:
+            base_line = float(signal.get("base_line") or 0.0)
+            base_src = str(signal.get("base_line_source") or "signal")
+            whale_line = float(signal.get("whale_line") or 0.0)
+            whale_src = str(signal.get("whale_line_source") or "signal")
+        else:
+            base_line, base_src, whale_line, whale_src = self.extract_entry_target_lines(
+                price,
+                df_120t=cached_120t,
+                df_2m=cached_2m,
+                df_daily=cached_daily,
+                df_1m=cached_1m,
             )
 
         raw_stop = signal.get("entry_stop_price")
@@ -2626,8 +2805,13 @@ class Scalp120tBot:
             "entry_at": now.isoformat(timespec="seconds"),
             "max_price": price,
             "max_profit_pct": 0.0,
+            "gate_price": round(float(gate_line_at_entry), 2) if gate_line_at_entry > 0 else 0.0,
             "gate_line_at_entry": round(float(gate_line_at_entry), 2) if gate_line_at_entry > 0 else 0.0,
             "gate_line_source": gate_src,
+            "base_line": round(float(base_line), 2) if base_line > 0 else 0.0,
+            "base_line_source": base_src,
+            "whale_line": round(float(whale_line), 2) if whale_line > 0 else 0.0,
+            "whale_line_source": whale_src,
             "entry_stop_price": round(float(entry_stop_price), 2) if entry_stop_price > 0 else 0.0,
             "entry_gc_key": str(signal.get("entry_gc_key") or ""),
             "sma10_60_armed": init_s10_60_armed,
@@ -3073,11 +3257,10 @@ class Scalp120tBot:
         """
         보유 중인 1슬롯 단타 포지션 청산 규칙 평가 및 주문 집행:
           1) 15:15:00 이후 오버나잇 방지 전량 강제 시장가 청산
-          2) 매수 체결 시점 고정 손절라인: entry_stop_price = max(gate_line_at_entry, entry_price * 0.98)
-          3) check_exit_signal 기반 전량 청산:
-             - cur_px < entry_stop_price -> 관문선 칼손절 즉시 매도
-             - max_profit_pct < 0.5 -> 관문선 위 휩쏘 매도 금지
-             - max_profit_pct >= 0.5 & 120틱 단순 10-60 DC -> 추세 전량 익절
+          2) 하단 손절: 1차 익절(half_sold) 전엔 관문선 -0.2% 버퍼(-2% 상한), 후엔 본전(+0.1%) 보호
+          3) 상단 1차 익절: 기준선(base_line) 도달 시 50% 분할 매도 (half_sold=True)
+          4) 상단 2차 익절: 세력선(whale_line) 도달 시 잔여 물량 전량 매도
+          5) 목표선(기준선/세력선) 미형성 포지션에 한해 수익(+0.5%) 이후 단순10-60 DC fallback
         """
         pos = self.state.get("position")
         if not pos:
@@ -3108,12 +3291,15 @@ class Scalp120tBot:
         pos["max_price"] = max_px
         pos["max_profit_pct"] = round(max_profit_pct, 4)
 
+        gate_at_entry = float(pos.get("gate_price") or pos.get("gate_line_at_entry") or 0.0)
         entry_stop_price = float(pos.get("entry_stop_price") or 0.0)
         if entry_stop_price <= 0:
-            gate_at_entry = float(pos.get("gate_line_at_entry") or 0.0)
             entry_stop_price = compute_entry_stop_price(entry_px, gate_line_at_entry=gate_at_entry)
             if entry_stop_price > 0:
                 pos["entry_stop_price"] = round(entry_stop_price, 2)
+        base_line = float(pos.get("base_line") or 0.0)
+        whale_line = float(pos.get("whale_line") or 0.0)
+        half_sold = bool(pos.get("half_sold", False))
 
         # --live PENDING 주문이 이미 진행 중이면 중복 매도 없이 체결/잔고 확인 우선 수행
         if (not self.dry_run) and isinstance(pos.get("pending_sell"), dict) and pos["pending_sell"].get("order_no"):
@@ -3134,9 +3320,16 @@ class Scalp120tBot:
             exit_type = "FORCE_EOD_1515"
             sell_reason = f"🕒 [15:15 오버나잇 금지 강제청산] 잔여 전량 시장가 청산 ({ret_pct:+.2f}%)"
         else:
-            # 2) 최우선 손절 이탈 시 즉시 평가, 관문선 위면 수익 +0.5% 이후 단순 10-60 DC 확인
+            # 2) 하단 손절(관문선 -0.2% 버퍼 / 1차익절 후 +0.1% 본전보호) -> 기준선 50% -> 세력선 전량 (무목표 시 DC fallback)
+            eff_stop_line = round(entry_px * 1.001, 2) if half_sold else entry_stop_price
             is_sma_dc = False
-            if (entry_stop_price <= 0 or cur_px >= entry_stop_price) and (max_profit_pct >= 0.5 or df_120t is not None):
+            if (
+                base_line <= 0
+                and whale_line <= 0
+                and (not half_sold)
+                and (eff_stop_line <= 0 or cur_px >= eff_stop_line)
+                and (max_profit_pct >= 0.5 or df_120t is not None)
+            ):
                 is_sma_dc = self._check_sma10_60_dc(cc, cur_px, pos, df_120t=df_120t)
 
             should_exit, exit_msg = check_exit_signal(
@@ -3145,13 +3338,29 @@ class Scalp120tBot:
                 entry_stop_price=entry_stop_price,
                 max_profit_pct=max_profit_pct,
                 is_sma_dc=is_sma_dc,
+                base_line=base_line,
+                whale_line=whale_line,
+                half_sold=half_sold,
             )
             if should_exit:
-                sell_qty = avail_qty
-                if entry_stop_price > 0 and cur_px < entry_stop_price:
-                    exit_type = "STOP_LOSS_GATE"
-                    sell_reason = f"🚨 {exit_msg}"
+                if eff_stop_line > 0 and cur_px < eff_stop_line:
+                    sell_qty = avail_qty
+                    is_partial = False
+                    exit_type = "STOP_LOSS_BREAKEVEN" if half_sold else "STOP_LOSS_GATE"
+                    sell_reason = f"{'🛡️' if half_sold else '🚨'} {exit_msg}"
+                elif (not half_sold) and base_line > 0 and cur_px >= base_line:
+                    sell_qty = max(1, avail_qty // 2)
+                    is_partial = bool(sell_qty < avail_qty)
+                    exit_type = "TAKE_PROFIT_GIJUN_HALF"
+                    sell_reason = f"🎯 {exit_msg}"
+                elif whale_line > 0 and cur_px >= whale_line:
+                    sell_qty = avail_qty
+                    is_partial = False
+                    exit_type = "TAKE_PROFIT_SERYEK_ALL"
+                    sell_reason = f"🚀 {exit_msg}"
                 else:
+                    sell_qty = avail_qty
+                    is_partial = False
                     exit_type = "TAKE_PROFIT_SMA10_60_DC"
                     sell_reason = f"🎯 {exit_msg}"
 
@@ -3466,7 +3675,7 @@ def main() -> None:
         action="store_true",
         help="시장 지수 프록시(122630/233740) 진입 차단 필터 비활성화 (기본값 False: 필터 활성화)",
     )
-    parser.add_argument("--max-vwap-disp-pct", type=float, default=3.5, help="VWAP 대비 최대 허용 이격(%%, 기본 3.5)")
+    parser.add_argument("--max-vwap-disp-pct", type=float, default=5.0, help="VWAP 대비 최대 허용 이격(%%, 기본 5.0)")
     parser.add_argument("--max-ma60-disp-pct", type=float, default=3.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 3.0)")
     parser.add_argument("--max-5m-surge-pct", type=float, default=5.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 5.0)")
     parser.add_argument("--max-sma60-disp", type=float, default=3.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 3.0)")
