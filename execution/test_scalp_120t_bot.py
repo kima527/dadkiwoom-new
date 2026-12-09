@@ -583,6 +583,7 @@ class TestScalp120tBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
             bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
 
@@ -882,6 +883,7 @@ class TestScalp120tBot(unittest.TestCase):
             df_1m = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1min")
 
             bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
 
@@ -1110,6 +1112,7 @@ class TestScalp120tBot(unittest.TestCase):
             api.get_current_price = _c_price
 
             bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
             self.assertTrue(bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
@@ -1275,13 +1278,21 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertTrue(r_ok["should_buy"], r_ok)
 
     def test_15_check_120t_entry_filter_sma60_tema_align_rising_spread(self):
-        # 1) 봉 수 부족 (< 120봉) 차단
+        # 1) 봉 수 부족 (< 75봉 기본) 차단 & 75~119봉 완화면역 통과(엄격모드만 <120 차단)
         ok_n, msg_n = check_120t_entry_filter(None)
         self.assertFalse(ok_n)
         self.assertIn("120틱 봉 수 부족", msg_n)
-        ok_119, msg_119 = check_120t_entry_filter(pd.DataFrame({"close": [10000.0] * 119}))
-        self.assertFalse(ok_119)
-        self.assertIn("119 < 120", msg_119)
+        ok_74, msg_74 = check_120t_entry_filter(pd.DataFrame({"close": [10000.0] * 74}))
+        self.assertFalse(ok_74)
+        self.assertIn("74 < 75", msg_74)
+        ok_80, msg_80 = check_120t_entry_filter(pd.DataFrame({"close": [10000.0] * 80}))
+        self.assertTrue(ok_80, msg_80)
+        self.assertIn("TEMA생략:80봉", msg_80)
+        ok_119_strict, msg_119_strict = check_120t_entry_filter(
+            pd.DataFrame({"close": [10000.0] * 119}), require_tema_align=True
+        )
+        self.assertFalse(ok_119_strict)
+        self.assertIn("119 < 120", msg_119_strict)
 
         # 2) 단순60(주황선) +3.0% 초과 과열 차단 (+2.24%는 허용)
         df_sma60_ok = pd.DataFrame({"close": [10000.0] * 115 + [10250.0] * 4 + [10240.0]})
@@ -1292,20 +1303,23 @@ class TestScalp120tBot(unittest.TestCase):
         self.assertFalse(ok_sma)
         self.assertIn("단순60 과열", msg_sma)
 
-        # 3) TEMA 역배열 (TEMA60 <= TEMA120) 차단
+        # 3) TEMA 역배열 (TEMA60 <= TEMA120): 기본 완화 모드 허용 / 엄격(require_tema_align=True) 시 차단
         df_rev = pd.DataFrame({"close": [10500.0] * 80 + [10200.0] * 40})
-        ok_rev, msg_rev = check_120t_entry_filter(df_rev)
+        ok_rev_relax, msg_rev_relax = check_120t_entry_filter(df_rev)
+        self.assertTrue(ok_rev_relax, msg_rev_relax)
+        self.assertIn("[TEMA완화]", msg_rev_relax)
+        ok_rev, msg_rev = check_120t_entry_filter(df_rev, require_tema_align=True)
         self.assertFalse(ok_rev)
         self.assertIn("TEMA 역배열", msg_rev)
 
-        # 4) TEMA60 꺾임(t60_cur <= t60_prev) 차단 및 require_tema60_rising=False 해제 확인
+        # 4) TEMA60 꺾임(t60_cur <= t60_prev): require_tema60_rising=True 시 차단, 기본(False) 시 허용
         df_turn = pd.DataFrame({
             "close": [10000.0] * 90 + [10300.0] * 25 + [10240.0, 10200.0, 10160.0, 10120.0, 10100.0],
         })
-        ok_turn, msg_turn = check_120t_entry_filter(df_turn, require_tema60_rising=True)
+        ok_turn, msg_turn = check_120t_entry_filter(df_turn, require_tema_align=True, require_tema60_rising=True)
         self.assertFalse(ok_turn)
         self.assertIn("TEMA60 꺾임", msg_turn)
-        ok_turn_off, _ = check_120t_entry_filter(df_turn, require_tema60_rising=False)
+        ok_turn_off, _ = check_120t_entry_filter(df_turn)
         self.assertTrue(ok_turn_off)
 
         # 5) TEMA60-120 과열 이격 (+1.5% 초과) 차단
@@ -1529,8 +1543,26 @@ class TestScalp120tBot(unittest.TestCase):
                 bot._get_1m_df("042700")
                 self.assertEqual(calls, {"m2": 2, "m1": 2})
 
-            # 2) 가속도 복합 판정: accel_3s=22일 때 RVP60=130%는 실패, RVP60>=150%는 통과 / accel_3s=19는 항상 실패
+            # 2) 기본 완화 가속도(min_accel_3s=12, min_rvp_60s=115) & 엄격(min_accel_3s=30) 복합 판정 검증
             t0 = datetime(2026, 12, 8, 9, 50, 0).timestamp()
+            with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 116.0}):
+                bot.accel_engine.rankings["042000"] = 12.0
+                ok_relaxed, info_relaxed = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertTrue(ok_relaxed)
+                self.assertFalse(info_relaxed["accel_combo_used"])
+
+                bot.accel_engine.rankings["042000"] = 7.0
+                ok_low_rvp_rel, _ = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertFalse(ok_low_rvp_rel)
+
+            with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 135.0}):
+                bot.accel_engine.rankings["042000"] = 7.0
+                ok_rel_combo, info_rel_combo = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
+                self.assertTrue(ok_rel_combo)
+                self.assertTrue(info_rel_combo["accel_combo_used"])
+
+            # 엄격 모드(min_accel_3s=30)에서는 accel_3s=22일 때 RVP60=130% 실패, >=150% 통과 / accel_3s=19 실패
+            bot.min_accel_3s = 30
             with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 130.0}):
                 bot.accel_engine.rankings["042000"] = 22.0
                 ok_low_rvp, info_low = bot.check_order_flow_and_accel("042000", df_m1, now_ts=t0)
@@ -1597,35 +1629,50 @@ class TestScalp120tBot(unittest.TestCase):
             }
             for i, c in enumerate(closes_mild)
         ])
-        ok_mild, msg_mild = check_120t_entry_filter(df_mild)
+        ok_mild_rel, msg_mild_rel = check_120t_entry_filter(df_mild)
+        self.assertTrue(ok_mild_rel, msg_mild_rel)
+        self.assertIn("[TEMA완화]", msg_mild_rel)
+
+        ok_mild, msg_mild = check_120t_entry_filter(df_mild, require_tema_align=True, require_tema60_rising=True)
         self.assertTrue(ok_mild, msg_mild)
         self.assertIn("[초기상승]", msg_mild)
 
-        # 엄격 모드(min_tema_spread=0.0)에서는 여전히 차단
-        ok_strict, msg_strict = check_120t_entry_filter(df_mild, min_tema_spread=0.0)
+        # 엄격 모드(require_tema_align=True, min_tema_spread=0.0)에서는 여전히 차단
+        ok_strict, msg_strict = check_120t_entry_filter(
+            df_mild, min_tema_spread=0.0, require_tema_align=True, require_tema60_rising=True
+        )
         self.assertFalse(ok_strict)
         self.assertIn("TEMA 역배열", msg_strict)
 
-        # 2) -0.5% 이내라도 TEMA60이 상승 중이 아니면 차단
+        # 2) -0.5% 이내라도 TEMA60이 상승 중이 아니면(엄격 모드) 차단
         closes_flat = [10500.0] * 70 + [10500.0 - 4.0 * i for i in range(45)] + [10324.0, 10324.0, 10324.0, 10323.0, 10322.0]
-        ok_nr, msg_nr = check_120t_entry_filter(pd.DataFrame({"close": closes_flat}))
+        ok_nr, msg_nr = check_120t_entry_filter(
+            pd.DataFrame({"close": closes_flat}), require_tema_align=True, require_tema60_rising=True
+        )
         self.assertFalse(ok_nr)
         self.assertIn("T60미상승", msg_nr)
 
-        # 2-b) 현재가가 단순60(SMA60) 아래에 머문 채 TEMA 미세 반등만 나타난 경우 차단
+        # 2-b) 현재가가 단순60(SMA60) 아래에 머문 채 TEMA 미세 반등만 나타난 경우(엄격 모드) 차단
         df_below_sma = pd.DataFrame({"close": [10500.0] * 80 + [10200.0] * 40})
-        ok_below, msg_below = check_120t_entry_filter(df_below_sma)
+        ok_below, msg_below = check_120t_entry_filter(
+            df_below_sma, require_tema_align=True, require_tema60_rising=True
+        )
         self.assertFalse(ok_below)
         self.assertIn("SMA60하회", msg_below)
 
-        # 3) 단순60 상회 + TEMA60 상승 전환 중이어도 역배열 이격 -0.5% 초과(-1.05%)는 차단
+        # 3) 단순60 상회 + TEMA60 상승 전환 중이어도 역배열 이격 -0.5% 초과(-1.05%)는(엄격 모드) 차단
         closes_deep = [10400.0] * 40 + [11600.0] * 75 + [10300.0] * 50 + [10300.0 + 35.0 * i for i in range(1, 7)]
-        ok_deep, msg_deep = check_120t_entry_filter(pd.DataFrame({"close": closes_deep}))
+        ok_deep, msg_deep = check_120t_entry_filter(
+            pd.DataFrame({"close": closes_deep}), require_tema_align=True, require_tema60_rising=True
+        )
         self.assertFalse(ok_deep)
         self.assertIn("TEMA 역배열", msg_deep)
         self.assertIn("<-0.50%", msg_deep)
+        # 반면 완화 모드 기본에서는 deep inverse라도 SMA60 이하로 과열되지 않으면 통과
+        ok_deep_relax, _ = check_120t_entry_filter(pd.DataFrame({"close": closes_deep}))
+        self.assertTrue(ok_deep_relax)
 
-        # 4) evaluate_entry_candidate 통합 검증: SMA 10-60 GC + 경미 역배열(-0.43%)[초기상승] + 상향 과열기준(VWAP<=3.5%, WMA60<=3.0%) 통과
+        # 4) evaluate_entry_candidate 통합 검증: SMA 10-60 GC + 경미 역배열(-0.43%)[TEMA완화] + 상향 과열기준(VWAP<=3.5%, WMA60<=3.0%) 통과
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
             bot = self._new_bot(tmp, api=api, dry_run=True)
@@ -1650,7 +1697,115 @@ class TestScalp120tBot(unittest.TestCase):
                 now_dt=t_ev, now_ts=t_ev.timestamp(),
             )
             self.assertTrue(r_enter["should_buy"], r_enter)
-            self.assertIn("[초기상승]", r_enter["filter_msg"])
+            self.assertIn("[TEMA완화]", r_enter["filter_msg"])
+
+    def test_25_filter_reject_logging_60s_pullback_gc_and_vwap_buffers(self):
+        # 1) MarketIndexFilter -0.12% VWAP 버퍼: VWAP 56,939.2 대비 56,885(-0.095%) 허용, 56,800(-0.24%) 차단
+        f_idx = MarketIndexFilter(hold_sec=0.0, min_warmup_ticks=3)
+        t0_idx = datetime(2026, 12, 9, 11, 20, 0)
+        for k, px_k, v_k in [(0, 56939.2, 1000), (1, 56939.2, 1000), (2, 57020.0, 100)]:
+            tk = t0_idx + timedelta(seconds=k * 5)
+            f_idx.on_tick("122630", px_k, v_k, now_dt=tk, now_ts=tk.timestamp(), time_hhmmss=tk.strftime("%H%M%S"))
+        ev_above = f_idx.evaluate("KOSPI", now_dt=t0_idx + timedelta(seconds=10), now_ts=(t0_idx + timedelta(seconds=10)).timestamp())
+        self.assertFalse(ev_above["blocked"], ev_above)
+
+        t_dip = t0_idx + timedelta(seconds=20)
+        f_idx.on_tick("122630", 56885.0, 10, now_dt=t_dip, now_ts=t_dip.timestamp(), time_hhmmss=t_dip.strftime("%H%M%S"))
+        ev_buf = f_idx.evaluate("KOSPI", now_dt=t_dip, now_ts=t_dip.timestamp())
+        self.assertFalse(ev_buf["blocked"], ev_buf)
+
+        t_low = t0_idx + timedelta(seconds=30)
+        f_idx.on_tick("122630", 56800.0, 10, now_dt=t_low, now_ts=t_low.timestamp(), time_hhmmss=t_low.strftime("%H%M%S"))
+        ev_low = f_idx.evaluate("KOSPI", now_dt=t_low, now_ts=t_low.timestamp())
+        self.assertTrue(ev_low["blocked"])
+        self.assertIn("VWAP 하단", ev_low["reason"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI()
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+
+            # 2) [필터1/2/3 미달] 60초 간격 Throttled logger.info 로깅 + 80봉 눌림목 GC 점심(12:15) 진입 검증
+            df_80 = _make_120t_sma10_60_gc_df(entry_price=10500.0).tail(80).reset_index(drop=True)
+            fin_px = float(df_80["close"].iloc[-1])
+            df_daily = _make_gate_above_df(n=40, gate_base=fin_px * 0.94, final_price=fin_px, freq="1D")
+            df_2m_bad = _make_gate_above_df(n=40, gate_base=fin_px * 1.10, final_price=fin_px, freq="2min")
+            df_daily_bad = _make_gate_above_df(n=40, gate_base=fin_px * 1.10, final_price=fin_px, freq="1D")
+            df_2m_ok = _make_gate_above_df(n=40, gate_base=fin_px * 0.95, final_price=fin_px, freq="2min")
+            times_1m = pd.date_range("2026-12-09 09:00:00", periods=40, freq="1min")
+            df_1m_ok = pd.DataFrame({
+                "open": [fin_px * 0.99] * 40,
+                "high": [fin_px * 1.002] * 40,
+                "low": [fin_px * 0.985] * 40,
+                "close": [fin_px * 0.99] * 39 + [fin_px],
+                "volume": [5000] * 40,
+            }, index=times_1m)
+
+            self.assertTrue(bot.on_condition_insert("004310", "Traiding1", price_hint=fin_px, name_hint="현대약품"))
+            with bot._cond_lock:
+                bot.condition_picks["004310"]["catalyst_tier"] = "BREAKING_CATALYST"
+            t_ev = datetime(2026, 12, 9, 12, 15, 0)
+
+            with self.assertLogs(logger="Scalp120tBot", level="INFO") as cm_f1:
+                for sec in (0, 30, 61):
+                    ti = t_ev + timedelta(seconds=sec)
+                    r1 = bot.evaluate_entry_candidate(
+                        "004310", "현대약품", fin_px, df_80, df_2m_bad, df_daily_bad, df_1m_ok,
+                        now_dt=ti, now_ts=ti.timestamp(),
+                    )
+                    self.assertIn("[필터1 미달]", r1["reason"])
+            f1_logs = [ln for ln in cm_f1.output if "[현대약품(004310)] 필터1 미달" in ln]
+            self.assertEqual(len(f1_logs), 2, f"60초 스로틀 위반: {f1_logs}")
+
+            # 필터2 미달 1회, 필터3 미달(점심 115% 기준) 1회 로깅 확인 후 점심 RVP60=116%, accel=12 통과 확인
+            df_80_flat = pd.DataFrame({"close": [fin_px] * 80})
+            with self.assertLogs(logger="Scalp120tBot", level="INFO") as cm_f23:
+                r2 = bot.evaluate_entry_candidate(
+                    "004310", "현대약품", fin_px, df_80_flat, df_2m_ok, df_daily, df_1m_ok,
+                    now_dt=t_ev, now_ts=t_ev.timestamp(),
+                )
+                self.assertIn("[필터2 미달]", r2["reason"])
+                with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 110.0}):
+                    bot.accel_engine.rankings["004310"] = 12.0
+                    r3 = bot.evaluate_entry_candidate(
+                        "004310", "현대약품", fin_px, df_80, df_2m_ok, df_daily, df_1m_ok,
+                        now_dt=t_ev, now_ts=t_ev.timestamp(),
+                    )
+                    self.assertIn("[필터3 미달]", r3["reason"])
+            self.assertTrue(any("필터2 미달:" in ln for ln in cm_f23.output))
+            self.assertTrue(any("필터3 미달:" in ln for ln in cm_f23.output))
+
+            with patch.object(bot.strength_engine, "evaluate_entry_strength", return_value={"rvp_valid": True, "rvp_60s": 116.0}):
+                bot.accel_engine.rankings["004310"] = 12.0
+                r_ok = bot.evaluate_entry_candidate(
+                    "004310", "현대약품", fin_px, df_80, df_2m_ok, df_daily, df_1m_ok,
+                    now_dt=t_ev, now_ts=t_ev.timestamp(),
+                )
+                self.assertTrue(r_ok["should_buy"], r_ok)
+                self.assertIn("TEMA생략:80봉", r_ok["filter_msg"])
+
+            # 3) _evict_stale_candidates BELOW_VWAP: 캐시 1분봉 VWAP(10,000) 기준 -0.5% 여유 -> 9,965 생존, 9,940 퇴출
+            from collections import deque
+
+            bot.on_condition_insert("005010", "Traiding1", price_hint=10000.0, name_hint="생존종목")
+            t_evict = datetime(2026, 12, 9, 11, 30, 0)
+            df_m1_vw = pd.DataFrame({
+                "close": [10000.0] * 10,
+                "volume": [10000] * 10,
+            }, index=pd.date_range("2026-12-09 09:00:00", periods=10, freq="1min"))
+            bot._m1_cache["005010"] = (t_evict.timestamp(), df_m1_vw)
+            bot._live_prices["005010"] = 9965.0  # -0.35% (> -0.5%)
+            bot._bar_120t_ts["005010"] = deque([t_evict.timestamp() - 10.0])
+            bot._stock_vwap_state["005010"] = {"date": "20261209", "cum_pv": 10050.0 * 100, "cum_vol": 100, "ticks": 5}
+            with bot._cond_lock:
+                bot.condition_picks["005010"]["first_seen"] = t_evict.timestamp() - 200.0
+                bot.condition_picks["005010"]["evict_after"] = t_evict.timestamp() + 900.0
+            ev_surv = bot._evict_stale_candidates(now_dt=t_evict, now_ts=t_evict.timestamp())
+            self.assertEqual(ev_surv, [])
+
+            bot._live_prices["005010"] = 9940.0  # -0.60% (< 9,950)
+            ev_drop = bot._evict_stale_candidates(now_dt=t_evict, now_ts=t_evict.timestamp())
+            self.assertEqual(ev_drop, ["005010"])
+            self.assertIn("BELOW_VWAP(9,940<9,950, VWAP:10,000)", bot.condition_picks["005010"]["evict_reason"])
 
 
 if __name__ == "__main__":
