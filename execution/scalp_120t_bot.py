@@ -258,25 +258,25 @@ def is_overheated_entry(
     vwap: float,
     ma60_120t: float,
     recent_5m_low: float,
-    max_vwap_disp_pct: float = 5.0,   # VWAP 대비 최대 허용 이격 (+5.0%)
-    max_ma60_disp_pct: float = 3.0,   # 120틱 60이평(WMA60) 대비 최대 허용 이격 (+3.0%)
-    max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (+5.0%)
+    max_vwap_disp_pct: float = 5.0,   # VWAP 대비 최대 허용 이격 (+5.0%, <=0 비활성)
+    max_ma60_disp_pct: float = 3.0,   # 120틱 60이평(WMA60) 대비 최대 허용 이격 (<=0 비활성)
+    max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (<=0 비활성)
 ) -> Tuple[bool, str]:
-    """1파 수직 급등 꼭지(과열) 진입 여부 판별."""
+    """1파 수직 급등 꼭지(과열) 진입 여부 판별 (임계값 <= 0인 항목은 비활성)."""
     if current_price <= 0:
         return False, "정상 구간"
 
-    if vwap > 0:
+    if max_vwap_disp_pct > 0 and vwap > 0:
         vwap_disp = (current_price - vwap) / vwap * 100.0
         if vwap_disp > max_vwap_disp_pct:
             return True, f"VWAP 과열 이격(+{vwap_disp:.2f}% > +{max_vwap_disp_pct}%)"
 
-    if ma60_120t > 0:
+    if max_ma60_disp_pct > 0 and ma60_120t > 0:
         ma60_disp = (current_price - ma60_120t) / ma60_120t * 100.0
         if ma60_disp > max_ma60_disp_pct:
             return True, f"120틱 60이평 과열 이격(+{ma60_disp:.2f}% > +{max_ma60_disp_pct}%)"
 
-    if recent_5m_low > 0:
+    if max_5m_surge_pct > 0 and recent_5m_low > 0:
         surge_5m = (current_price - recent_5m_low) / recent_5m_low * 100.0
         if surge_5m > max_5m_surge_pct:
             return True, f"단기 5분 수직급등 피로(+{surge_5m:.2f}% > +{max_5m_surge_pct}%)"
@@ -396,6 +396,8 @@ def check_exit_signal(
     base_line: float = 0.0,
     whale_line: float = 0.0,
     half_sold: bool = False,
+    small_trail_trigger_pct: float = 0.5,
+    small_trail_floor_pct: float = 0.15,
     **kwargs: Any,
 ) -> Tuple[bool, str]:
     """
@@ -403,7 +405,8 @@ def check_exit_signal(
       1) 하단 손절: 1차 익절(half_sold) 전엔 관문선 -0.2% 버퍼(entry_stop_price), 후엔 본전(+0.1%) 보호
       2) 상단 1차 익절: 기준선(base_line) 도달 시 50% 분할 매도
       3) 상단 2차 익절: 세력선(whale_line) 도달 시 잔여 전량 매도
-      4) 기준선/세력선 모두 미형성 포지션에 한해 max_profit_pct >= 0.5 & 단순10-60 DC 추세 익절 fallback
+      4) 소익 트레일링: 1차 분할익절 전 +0.5% 터치 후 +0.15% 이하 반락 시 전량 소익 청산
+      5) 기준선/세력선 모두 미형성 포지션에 한해 max_profit_pct >= 0.5 & 단순10-60 DC 추세 익절 fallback
     """
     profit_pct = ((cur_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
     dc_active = bool(kwargs["is_tema_dc"]) if "is_tema_dc" in kwargs else bool(is_sma_dc)
@@ -423,7 +426,18 @@ def check_exit_signal(
     if whale_line > 0 and cur_price >= whale_line:
         return True, f"세력선 전량 익절({whale_line:,.0f}, {profit_pct:+.2f}%)"
 
-    # 4) 목표선(기준선/세력선) 미형성 시 기존 추세 이탈 fallback
+    # 4) 소익 트레일링: +0.5% 터치 후 +0.15% 반락 시 소익 청산 (1차 분할익절 전)
+    if (
+        (not half_sold)
+        and small_trail_trigger_pct > 0
+        and max_profit_pct >= (float(small_trail_trigger_pct) - 1e-9)
+        and profit_pct <= (float(small_trail_floor_pct) + 1e-9)
+    ):
+        return True, (
+            f"소익 트레일링 익절(최고+{max_profit_pct:.2f}%→{profit_pct:+.2f}% <= +{float(small_trail_floor_pct):.2f}%)"
+        )
+
+    # 5) 목표선(기준선/세력선) 미형성 시 기존 추세 이탈 fallback
     if base_line <= 0 and whale_line <= 0 and not half_sold:
         if max_profit_pct < 0.5:
             return False, "관문선 지지 중(매도 금지)"
@@ -449,6 +463,7 @@ class MarketIndexFilter:
         enable_vwap_rebound_override: bool = True,
         rebound_from_low_pct: float = 0.8,
         rebound_3m_pct: float = 0.20,
+        enable_vwap_block: bool = False,
     ) -> None:
         self.min_warmup_ticks = max(1, int(min_warmup_ticks))
         self.drop_3m_threshold_pct = -abs(float(drop_3m_threshold_pct))
@@ -458,6 +473,7 @@ class MarketIndexFilter:
         self.enable_vwap_rebound_override = bool(enable_vwap_rebound_override)
         self.rebound_from_low_pct = max(0.0, float(rebound_from_low_pct))
         self.rebound_3m_pct = float(rebound_3m_pct)
+        self.enable_vwap_block = bool(enable_vwap_block)
         self._lock = threading.RLock()
         self._states: Dict[str, Dict[str, Any]] = {}
         self._above_since: Dict[str, Optional[float]] = {}
@@ -658,18 +674,19 @@ class MarketIndexFilter:
             )
 
         reasons: List[str] = []
-        if (not vwap_ok) and (not v_rebound_ok):
+        if self.enable_vwap_block and (not vwap_ok) and (not v_rebound_ok):
             reasons.append(vwap_msg)
         if change_3m_pct <= self.drop_3m_threshold_pct:
             reasons.append(f"3분 {self.drop_3m_threshold_pct:+.1f}% 급락({change_3m_pct:+.2f}%)")
         if three_consec_bear:
             reasons.append("1분봉 3연속 음봉")
 
-        eff_vwap_status = (
-            f"{vwap_msg} [V반등 예외: 저점+{rebound_from_low_pct:.2f}%, 3분{change_3m_pct:+.2f}%]"
-            if ((not vwap_ok) and v_rebound_ok)
-            else vwap_msg
-        )
+        if not self.enable_vwap_block:
+            eff_vwap_status = f"{vwap_msg} [VWAP차단해제]"
+        elif (not vwap_ok) and v_rebound_ok:
+            eff_vwap_status = f"{vwap_msg} [V반등 예외: 저점+{rebound_from_low_pct:.2f}%, 3분{change_3m_pct:+.2f}%]"
+        else:
+            eff_vwap_status = vwap_msg
         blocked = len(reasons) > 0
         reason_str = f"MARKET_INDEX_BLOCK: {' / '.join(reasons)}" if blocked else ""
         return {
@@ -727,9 +744,14 @@ class Scalp120tBot:
         api: Optional[Any] = None,
         enable_ws: bool = True,
         enable_market_filter: bool = True,
+        enable_market_vwap_block: bool = False,
         max_vwap_disp_pct: float = 5.0,
-        max_ma60_disp_pct: float = 3.0,
-        max_5m_surge_pct: float = 5.0,
+        max_ma60_disp_pct: float = 0.0,
+        max_5m_surge_pct: float = 0.0,
+        tp_exit_cooldown_sec: float = 600.0,
+        sl_exit_cooldown_sec: float = 1800.0,
+        small_trail_trigger_pct: float = 0.5,
+        small_trail_floor_pct: float = 0.15,
         max_sma60_disp: float = 3.0,
         max_tema_spread: float = 1.5,
         min_tema_spread: float = -0.5,
@@ -778,9 +800,14 @@ class Scalp120tBot:
         self.api = api if api is not None else RealAPIAdapter()
         self.enable_ws = bool(enable_ws)
         self.enable_market_filter = bool(enable_market_filter)
+        self.enable_market_vwap_block = bool(enable_market_vwap_block)
         self.max_vwap_disp_pct = float(max_vwap_disp_pct)
         self.max_ma60_disp_pct = float(max_ma60_disp_pct)
         self.max_5m_surge_pct = float(max_5m_surge_pct)
+        self.tp_exit_cooldown_sec = max(0.0, float(tp_exit_cooldown_sec))
+        self.sl_exit_cooldown_sec = max(0.0, float(sl_exit_cooldown_sec))
+        self.small_trail_trigger_pct = max(0.0, float(small_trail_trigger_pct))
+        self.small_trail_floor_pct = float(small_trail_floor_pct)
         self.max_sma60_disp = float(max_sma60_disp)
         self.max_tema_spread = float(max_tema_spread)
         self.min_tema_spread = min(0.0, float(min_tema_spread))
@@ -806,7 +833,7 @@ class Scalp120tBot:
         self.strength_engine = ExecutionStrengthEngine()
         self.accel_engine = TickAccelerationEngine(getattr(self.api, "real_client", None), self.stock_cache)
         self.data_managers: Dict[str, RealtimeDataManager] = {}
-        self.market_index_filter = MarketIndexFilter()
+        self.market_index_filter = MarketIndexFilter(enable_vwap_block=self.enable_market_vwap_block)
 
         # 실시간 조건검색 / 외부 Tier-1 주입 후보 풀 ({code: {...}})
         self.condition_picks: Dict[str, Dict[str, Any]] = {}
@@ -1255,7 +1282,7 @@ class Scalp120tBot:
         return seeded
 
     def _is_code_in_exit_or_evict_cooldown(self, code: str, ts: float, allow_breaking: bool = False) -> bool:
-        """청산 쿨다운(손절 EOD 잠금 / 익절 30분) 및 퇴출 쿨다운 여부 확인."""
+        """청산 쿨다운(관문선 손절 EOD / 일반 손절 30분 / 익절 10분) 및 퇴출 쿨다운 여부 확인."""
         cc = normalize_code(code)
         cd_map = self.state.get("recent_exit_cooldowns")
         if isinstance(cd_map, dict):
@@ -2944,11 +2971,8 @@ class Scalp120tBot:
                     "reason": idx_eval["reason"],
                 }
 
-        # 1) 과열 기준 완화: VWAP 대비 기본 +5.0% 초과 시만 차단
+        # 1) 과열 기준 정리: VWAP 대비 기본 +5.0%만 유지 (오후장 WMA60 +1.5% / 5분저점 +3.5% 감축 제거)
         is_afternoon_breaking = win_reason == "BREAKING_WINDOW"
-        eff_vwap_pct = self.max_vwap_disp_pct
-        eff_ma60_pct = min(self.max_ma60_disp_pct, 1.5) if is_afternoon_breaking else self.max_ma60_disp_pct
-        eff_5m_pct = min(self.max_5m_surge_pct, 3.5) if is_afternoon_breaking else self.max_5m_surge_pct
         is_lunch = dtime(11, 30, 0) <= now.time() < dtime(13, 30, 0)
         eff_min_rvp = (
             max(self.min_rvp_60s, 115.0 if is_lunch else 120.0)
@@ -2964,9 +2988,9 @@ class Scalp120tBot:
             vwap=vwap_val,
             ma60_120t=ma60_val,
             recent_5m_low=low_5m_val,
-            max_vwap_disp_pct=eff_vwap_pct,
-            max_ma60_disp_pct=eff_ma60_pct,
-            max_5m_surge_pct=eff_5m_pct,
+            max_vwap_disp_pct=self.max_vwap_disp_pct,
+            max_ma60_disp_pct=self.max_ma60_disp_pct,
+            max_5m_surge_pct=self.max_5m_surge_pct,
         )
         if overheated:
             self._log_overheat_block(cc, name, price, overheat_reason, now_ts=ts)
@@ -3285,7 +3309,13 @@ class Scalp120tBot:
         cc = normalize_code(pos.get("code", ""))
         now_ts = now.timestamp()
         et_u = str(exit_type or "").upper()
-        cooldown_until: Any = "EOD" if (et_u == "STOP_LOSS_GATE" or "관문선 칼손절" in str(reason)) else round(now_ts + 1800.0, 2)
+        reason_s = str(reason or "")
+        if et_u == "STOP_LOSS_GATE" or "관문선 칼손절" in reason_s or "관문선 이탈 손절" in reason_s:
+            cooldown_until: Any = "EOD"
+        elif total_pnl_won > 0:
+            cooldown_until = round(now_ts + self.tp_exit_cooldown_sec, 2)
+        else:
+            cooldown_until = round(now_ts + self.sl_exit_cooldown_sec, 2)
 
         breaker_reason = ""
         with self._state_lock:
@@ -3652,6 +3682,9 @@ class Scalp120tBot:
         max_profit_pct = max(float(pos.get("max_profit_pct", 0.0) or 0.0), ((max_px - entry_px) / entry_px) * 100.0)
         pos["max_price"] = max_px
         pos["max_profit_pct"] = round(max_profit_pct, 4)
+        if (not bool(pos.get("half_sold", False))) and max_profit_pct >= (self.small_trail_trigger_pct - 1e-9):
+            pos["bep_armed"] = True
+            pos["bep_floor_pct"] = self.small_trail_floor_pct
 
         gate_at_entry = float(pos.get("gate_price") or pos.get("gate_line_at_entry") or 0.0)
         entry_stop_price = float(pos.get("entry_stop_price") or 0.0)
@@ -3703,6 +3736,8 @@ class Scalp120tBot:
                 base_line=base_line,
                 whale_line=whale_line,
                 half_sold=half_sold,
+                small_trail_trigger_pct=self.small_trail_trigger_pct,
+                small_trail_floor_pct=self.small_trail_floor_pct,
             )
             if should_exit:
                 if eff_stop_line > 0 and cur_px < eff_stop_line:
@@ -3720,6 +3755,11 @@ class Scalp120tBot:
                     is_partial = False
                     exit_type = "TAKE_PROFIT_SERYEK_ALL"
                     sell_reason = f"🚀 {exit_msg}"
+                elif "소익 트레일링" in exit_msg:
+                    sell_qty = avail_qty
+                    is_partial = False
+                    exit_type = "TAKE_PROFIT_SMALL_TRAIL"
+                    sell_reason = f"🔒 {exit_msg}"
                 else:
                     sell_qty = avail_qty
                     is_partial = False
@@ -4038,11 +4078,16 @@ def main() -> None:
     parser.add_argument(
         "--disable-market-filter",
         action="store_true",
-        help="시장 지수 프록시(122630/233740) 진입 차단 필터 비활성화 (기본값 False: 필터 활성화)",
+        help="시장 지수 프록시(122630/233740) 진입 차단 필터 비활성화 (기본값 False: 급락·3음봉 필터 활성화)",
+    )
+    parser.add_argument(
+        "--enable-market-vwap-block",
+        action="store_true",
+        help="시장 지수 프록시 VWAP 하단·30초 안착 대기 차단 활성화 (기본값 False: 3분급락·3연속음봉만 차단)",
     )
     parser.add_argument("--max-vwap-disp-pct", type=float, default=5.0, help="VWAP 대비 최대 허용 이격(%%, 기본 5.0)")
-    parser.add_argument("--max-ma60-disp-pct", type=float, default=3.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 3.0)")
-    parser.add_argument("--max-5m-surge-pct", type=float, default=5.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 5.0)")
+    parser.add_argument("--max-ma60-disp-pct", type=float, default=0.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 0.0 비활성)")
+    parser.add_argument("--max-5m-surge-pct", type=float, default=0.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 0.0 비활성)")
     parser.add_argument("--max-sma60-disp", type=float, default=3.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 3.0)")
     parser.add_argument("--max-tema-spread", type=float, default=1.5, help="120틱 TEMA60-TEMA120 최대 허용 이격(%%, 기본 1.5)")
     parser.add_argument("--min-tema-spread", type=float, default=-0.5, help="120틱 TEMA60 상승 전환 시 허용 역배열 하한 이격(%%, 기본 -0.5)")
@@ -4093,6 +4138,7 @@ def main() -> None:
             condition_name=args.condition_name,
             enable_ws=not args.no_ws,
             enable_market_filter=not args.disable_market_filter,
+            enable_market_vwap_block=bool(args.enable_market_vwap_block),
             max_vwap_disp_pct=args.max_vwap_disp_pct,
             max_ma60_disp_pct=args.max_ma60_disp_pct,
             max_5m_surge_pct=args.max_5m_surge_pct,

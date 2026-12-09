@@ -927,7 +927,7 @@ class TestScalp120tBot(unittest.TestCase):
             df_2m = _make_gate_above_df(n=40, gate_base=fin_px * 0.95, final_price=fin_px, freq="2min")
             df_1m = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1min")
 
-            bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_vwap_block=True)
             bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
@@ -1156,7 +1156,7 @@ class TestScalp120tBot(unittest.TestCase):
             api.get_recent_ticks_ka10003 = _c_ka10003
             api.get_current_price = _c_price
 
-            bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_vwap_block=True)
             bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
@@ -1279,7 +1279,8 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertIn("VWAP 과열 이격", r_v["reason"])
             self.assertTrue(any("OVERHEAT_BLOCK" in ln for ln in cm_v.output))
 
-            # (b) 120틱 WMA60 대비 +3.5% 이격 -> OVERHEAT_BLOCK: 120틱 60이평 과열 이격
+            # (b) 기본 봇은 WMA60(+3.5%)·5분저점(+5.5%) 중복 이격을 차단하지 않고 VWAP(+5%)+관문선(+1.5%)만 검증,
+            #     명시적으로 임계값 설정한 엄격 봇에서만 각각 차단 확인
             df_1m_ok = pd.DataFrame({
                 "open": [fin_px * 0.99] * 40,
                 "high": [fin_px * 1.002] * 40,
@@ -1292,26 +1293,45 @@ class TestScalp120tBot(unittest.TestCase):
             df_120t_lag.iloc[-1, df_120t_lag.columns.get_loc("close")] = fin_px
             t_b = t_gold + timedelta(seconds=20)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_b, n_ticks=32)
-            r_m = bot.evaluate_entry_candidate(
+            r_m_default = bot.evaluate_entry_candidate(
                 "042700", "한미반도체", fin_px, df_120t_lag, df_2m, df_daily, df_1m_ok,
                 now_dt=t_b, now_ts=t_b.timestamp(),
             )
-            self.assertFalse(r_m["should_buy"])
-            self.assertIn("OVERHEAT_BLOCK", r_m["reason"])
-            self.assertIn("120틱 60이평 과열 이격", r_m["reason"])
+            self.assertTrue(r_m_default["should_buy"], r_m_default)
 
-            # (c) 최근 5분 저점 대비 +5.5% 급등 -> OVERHEAT_BLOCK: 단기 5분 수직급등 피로
-            df_1m_5m = df_1m_ok.copy()
-            df_1m_5m.iloc[-2, df_1m_5m.columns.get_loc("low")] = round(fin_px / 1.055, 2)
-            t_c = t_gold + timedelta(seconds=40)
-            _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_c, n_ticks=32)
-            r_5m = bot.evaluate_entry_candidate(
-                "042700", "한미반도체", fin_px, df_120t, df_2m, df_daily, df_1m_5m,
-                now_dt=t_c, now_ts=t_c.timestamp(),
-            )
-            self.assertFalse(r_5m["should_buy"])
-            self.assertIn("OVERHEAT_BLOCK", r_5m["reason"])
-            self.assertIn("단기 5분 수직급등 피로", r_5m["reason"])
+            with tempfile.TemporaryDirectory() as tmp_strict:
+                bot_strict = self._new_bot(
+                    tmp_strict, api=api, dry_run=True, max_ma60_disp_pct=3.0, max_5m_surge_pct=5.0
+                )
+                bot_strict.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체")
+                _seed_strong_orderflow_and_accel(bot_strict, "042700", price=fin_px, now_dt=t_b, n_ticks=32)
+                r_m = bot_strict.evaluate_entry_candidate(
+                    "042700", "한미반도체", fin_px, df_120t_lag, df_2m, df_daily, df_1m_ok,
+                    now_dt=t_b, now_ts=t_b.timestamp(),
+                )
+                self.assertFalse(r_m["should_buy"])
+                self.assertIn("OVERHEAT_BLOCK", r_m["reason"])
+                self.assertIn("120틱 60이평 과열 이격", r_m["reason"])
+
+                # (c) 최근 5분 저점 대비 +5.5% 급등 -> 기본 봇 통과, 엄격 봇 차단
+                df_1m_5m = df_1m_ok.copy()
+                df_1m_5m.iloc[-2, df_1m_5m.columns.get_loc("low")] = round(fin_px / 1.055, 2)
+                t_c = t_gold + timedelta(seconds=40)
+                _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_c, n_ticks=32)
+                r_5m_default = bot.evaluate_entry_candidate(
+                    "042700", "한미반도체", fin_px, df_120t, df_2m, df_daily, df_1m_5m,
+                    now_dt=t_c, now_ts=t_c.timestamp(),
+                )
+                self.assertTrue(r_5m_default["should_buy"], r_5m_default)
+
+                _seed_strong_orderflow_and_accel(bot_strict, "042700", price=fin_px, now_dt=t_c, n_ticks=32)
+                r_5m = bot_strict.evaluate_entry_candidate(
+                    "042700", "한미반도체", fin_px, df_120t, df_2m, df_daily, df_1m_5m,
+                    now_dt=t_c, now_ts=t_c.timestamp(),
+                )
+                self.assertFalse(r_5m["should_buy"])
+                self.assertIn("OVERHEAT_BLOCK", r_5m["reason"])
+                self.assertIn("단기 5분 수직급등 피로", r_5m["reason"])
 
             # (d) 정상 이격 구간에서는 진입 통과
             t_d = t_gold + timedelta(seconds=60)
@@ -1609,7 +1629,7 @@ class TestScalp120tBot(unittest.TestCase):
                 self.assertFalse(ok_too_slow)
 
     def test_23_market_index_vwap_vrebound_override_and_crash_guard(self):
-        f = MarketIndexFilter()  # 기본 drop_3m=-0.9%, V반등 예외(+0.8% 저점반등 & 3분+0.20% & 양봉)
+        f = MarketIndexFilter(enable_vwap_block=True)  # 옵트인 VWAP 차단 + V반등 예외(+0.8% & 3분+0.20% & 양봉) 검증
         base_dt = datetime(2026, 12, 8, 9, 4, 0)
 
         # 계단식 하락: 09:04 VWAP 상단 대량(4050 x 1000) -> 09:05~09:07 하락 후 음봉 마감 (저점 3900)
@@ -1733,8 +1753,8 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertIn("VWAP+SMA3-5 첫돌파", r_enter["filter_msg"])
 
     def test_25_filter_reject_logging_60s_pullback_gc_and_vwap_buffers(self):
-        # 1) MarketIndexFilter -0.12% VWAP 버퍼: VWAP 56,939.2 대비 56,885(-0.095%) 허용, 56,800(-0.24%) 차단
-        f_idx = MarketIndexFilter(hold_sec=0.0, min_warmup_ticks=3)
+        # 1) MarketIndexFilter -0.12% VWAP 버퍼(옵트인): VWAP 56,939.2 대비 56,885(-0.095%) 허용, 56,800(-0.24%) 차단
+        f_idx = MarketIndexFilter(hold_sec=0.0, min_warmup_ticks=3, enable_vwap_block=True)
         t0_idx = datetime(2026, 12, 9, 11, 20, 0)
         for k, px_k, v_k in [(0, 56939.2, 1000), (1, 56939.2, 1000), (2, 57020.0, 100)]:
             tk = t0_idx + timedelta(seconds=k * 5)
@@ -2223,6 +2243,115 @@ class TestScalp120tBot(unittest.TestCase):
                     bot_bg.run_loop(interval_sec=0.05, once=False)
             self.assertIsNotNone(bot_bg.strength_thread)
             self.assertFalse(bot_bg.strength_thread.is_alive())
+
+    def test_28_vwap_unblocked_overheat_simplified_small_trail_and_10m_tp_cooldown(self):
+        # 1) 기본 MarketIndexFilter(enable_vwap_block=False): VWAP 하단·안착 대기에서는 허용하고 3분 -0.9% 급락·3연속 음봉만 차단
+        f = MarketIndexFilter(min_warmup_ticks=3)
+        t0 = datetime(2026, 12, 9, 12, 28, 0)
+        for idx, (px, vol) in enumerate([(56900.0, 1000), (56890.0, 500), (56700.0, 50), (56750.0, 50)]):
+            ti = t0 + timedelta(seconds=idx * 10)
+            f.on_tick("122630", px, vol, now_dt=ti, now_ts=ti.timestamp(), time_hhmmss=ti.strftime("%H%M%S"))
+        ev_below_vwap = f.evaluate("KOSPI", now_dt=t0 + timedelta(seconds=35), now_ts=t0.timestamp() + 35.0)
+        self.assertFalse(ev_below_vwap["vwap_confirmed"])
+        self.assertFalse(ev_below_vwap["blocked"], ev_below_vwap)
+        self.assertIn("VWAP차단해제", ev_below_vwap["vwap_status"])
+
+        # 3분 -0.9% 급락 시에는 여전히 즉시 차단
+        t_drop = t0 + timedelta(seconds=50)
+        f.on_tick("122630", 56300.0, 100, now_dt=t_drop, now_ts=t_drop.timestamp(), time_hhmmss=t_drop.strftime("%H%M%S"))
+        ev_drop = f.evaluate("KOSPI", now_dt=t_drop, now_ts=t_drop.timestamp())
+        self.assertTrue(ev_drop["blocked"])
+        self.assertIn("3분 -0.9% 급락", ev_drop["reason"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=True)
+
+            # 2) 오후장 BREAKING_WINDOW에서도 WMA60 +1.5% / 5분저점 +3.5% 감축 없이 VWAP(+5.0%) + 관문선(+1.5%)만 적용
+            df_120t = _make_120t_vwap_sma3_5_gc_df(entry_price=10500.0)
+            fin_px = float(df_120t["close"].iloc[-1])
+            df_daily = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1D")
+            df_daily["theme_gate"] = fin_px * 0.99
+            df_2m = _make_gate_above_df(n=40, gate_base=fin_px * 0.992, final_price=fin_px, freq="2min")
+            df_2m["theme_gate"] = fin_px * 0.992
+            times_1m = pd.date_range("2026-12-09 09:00:00", periods=40, freq="1min")
+            df_1m_surge = pd.DataFrame({
+                "open": [fin_px * 0.99] * 40,
+                "high": [fin_px * 1.002] * 40,
+                "low": [round(fin_px / 1.045, 2)] * 40,  # 최근 5분 저점 대비 +4.5% (> 기존 오후장 3.5%)
+                "close": [fin_px * 0.99] * 39 + [fin_px],
+                "volume": [5000] * 40,
+            }, index=times_1m)
+            df_120t_wma_high = df_120t.copy()
+            df_120t_wma_high["close"] = float(fin_px / 1.022)  # WMA60 +2.2% (> 기존 오후장 1.5%)
+            df_120t_wma_high.iloc[-1, df_120t_wma_high.columns.get_loc("close")] = fin_px
+
+            t_pm = datetime(2026, 12, 9, 13, 15, 0)
+            self.assertTrue(bot.on_condition_insert("005930", "Traiding1", price_hint=fin_px, name_hint="삼성전자"))
+            with bot._cond_lock:
+                bot.condition_picks["005930"]["catalyst_tier"] = "BREAKING_CATALYST"
+            _seed_strong_orderflow_and_accel(bot, "005930", price=fin_px, now_dt=t_pm, n_ticks=32)
+
+            r_pm_ok = bot.evaluate_entry_candidate(
+                "005930", "삼성전자", fin_px, df_120t_wma_high, df_2m, df_daily, df_1m_surge,
+                now_dt=t_pm, now_ts=t_pm.timestamp(),
+            )
+            self.assertTrue(r_pm_ok["should_buy"], r_pm_ok)
+
+            # 3) 1슬롯 유지 + 소익 트레일링(+0.5% 터치 후 +0.15% 반락 시 전량 청산) + 익절 후 쿨다운 10분(600s) 단축
+            entered = bot._enter_position(r_pm_ok, now_dt=t_pm, now_ts=t_pm.timestamp())
+            self.assertIsNotNone(entered)
+            ep = float(entered["entry_price"])
+            qty = int(entered["qty"])
+
+            # +0.55% 상승 터치 -> bep_armed=True 활성화, 아직 보유
+            px_touch = round(ep * 1.0055, 2)
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=px_touch, now_dt=t_pm + timedelta(seconds=20), now_ts=t_pm.timestamp() + 20.0
+            ))
+            self.assertTrue(bot.state["position"]["bep_armed"])
+            self.assertGreaterEqual(bot.state["position"]["max_profit_pct"], 0.5)
+
+            # +0.20% 반락까지는 보유 유지
+            px_hold = round(ep * 1.0020, 2)
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=px_hold, now_dt=t_pm + timedelta(seconds=30), now_ts=t_pm.timestamp() + 30.0
+            ))
+
+            # +0.15% 이하(실제 정수 호가 10,505원 = +0.143%) 반락 -> TAKE_PROFIT_SMALL_TRAIL 전량 소익 청산
+            px_trail_exit = float(int(ep * 1.0015))
+            t_exit = t_pm + timedelta(seconds=45)
+            r_trail = bot.evaluate_position_exit(
+                current_price=px_trail_exit, now_dt=t_exit, now_ts=t_exit.timestamp()
+            )
+            self.assertIsNotNone(r_trail)
+            self.assertEqual(r_trail["exit_type"], "TAKE_PROFIT_SMALL_TRAIL")
+            self.assertIn("소익 트레일링 익절", r_trail["reason"])
+            self.assertEqual(r_trail["qty"], qty)
+            self.assertIsNone(bot.state["position"])
+
+            # 익절 쿨다운이 30분(1800s)이 아닌 10분(600s)으로 기록되었는지 검증
+            cd = bot.state["recent_exit_cooldowns"]["005930"]
+            self.assertAlmostEqual(float(cd["until_ts"]) - t_exit.timestamp(), 600.0, delta=1.0)
+            self.assertTrue(bot._is_code_in_exit_or_evict_cooldown("005930", ts=t_exit.timestamp() + 590.0))
+            self.assertFalse(bot._is_code_in_exit_or_evict_cooldown("005930", ts=t_exit.timestamp() + 601.0))
+
+            # 반면 관문선 손절은 여전히 EOD 잠금 유지
+            bot.state["position"] = {
+                "code": "042000", "name": "카페24", "qty": 10, "orig_qty": 10,
+                "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t_exit.timestamp() + 700.0,
+                "max_price": 10000.0, "max_profit_pct": 0.0,
+                "gate_price": 9900.0, "entry_stop_price": 9880.2,
+                "base_line": 10150.0, "whale_line": 10300.0, "half_sold": False,
+                "partial_realized_won": 0.0,
+            }
+            r_sl = bot.evaluate_position_exit(
+                current_price=9870.0,
+                now_dt=t_exit + timedelta(seconds=720),
+                now_ts=t_exit.timestamp() + 720.0,
+            )
+            self.assertEqual(r_sl["exit_type"], "STOP_LOSS_GATE")
+            self.assertEqual(bot.state["recent_exit_cooldowns"]["042000"]["until_ts"], "EOD")
 
 
 if __name__ == "__main__":
