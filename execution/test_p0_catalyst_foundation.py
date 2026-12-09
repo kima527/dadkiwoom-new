@@ -317,7 +317,7 @@ class TestP0CatalystFoundation(unittest.TestCase):
             )
 
             # 3) 관문선 칼손절 시 EOD 재진입 잠금 기록 확인
-            bot._record_closed_trade_and_check_breaker(
+            bot._record_closed_trade(
                 bot.state["position"],
                 total_pnl_won=-1500.0,
                 reason="관문선 칼손절",

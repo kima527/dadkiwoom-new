@@ -22,7 +22,6 @@ scalp_120t_bot.py - 일봉 5대선 봇(daily_5lines_bot.py)과 충돌 없이 병
      3) 수익(+0.5%) 도달 전에는 관문선(손절라인) 위에서 매도 금지 (휩쏘 방어)
      4) 수익(+0.5%) 확보 이후에는 120틱 단순 10-60 데드크로스(SMA10 < SMA60) 시 추세 전량 익절
      5) 오버나잇 금지: 15:15:00 미청산 전량 시장가 강제 청산
-   - 일일 서킷 브레이커: 당일 누적 손실 <= -2.0% 또는 연속 3회 손절 시 신규 매수 중단 및 자동 종료.
 4. 내장 틱 레코더 & 안전 기본값:
    - WS 0B/0D 원시 틱 및 120틱 완성봉 -> .tmp/tick_cache/YYYYMMDD/{code}_120t.jsonl 기록.
    - 기본값 --dry-run (모의 체결·손익만 logs/scalp_120t_YYYYMMDD.jsonl 기록), --live 명시 시에만 실주문 발송.
@@ -736,8 +735,6 @@ class Scalp120tBot:
         hard_sl_pct: float = 2.0,
         time_cut_sec: float = 240.0,
         time_cut_min_pct: float = 0.5,
-        daily_loss_limit_pct: float = -2.0,
-        max_consec_losses: int = 3,
         pending_sell_timeout_sec: float = 5.0,
         entry_start_time: Any = DEFAULT_ENTRY_START,
         entry_end_time: Any = DEFAULT_ENTRY_END,
@@ -800,8 +797,6 @@ class Scalp120tBot:
         self.hard_sl_pct = abs(float(hard_sl_pct))
         self.time_cut_sec = float(time_cut_sec)
         self.time_cut_min_pct = float(time_cut_min_pct)
-        self.daily_loss_limit_pct = -abs(float(daily_loss_limit_pct))
-        self.max_consec_losses = max(1, int(max_consec_losses))
         self.pending_sell_timeout_sec = max(0.5, float(pending_sell_timeout_sec))
 
         self.entry_start_time = parse_hhmm_time(entry_start_time, DEFAULT_ENTRY_START)
@@ -912,7 +907,6 @@ class Scalp120tBot:
         self.ws_thread: Optional[threading.Thread] = None
         self.discovery_worker: Optional[Any] = None
         self.should_stop: bool = False
-        self._breaker_cancel_done: bool = False
 
         self._persisted_state_date: str = ""
         self.state = self._load_state()
@@ -932,8 +926,6 @@ class Scalp120tBot:
             "trade_count": 0,
             "win_count": 0,
             "loss_count": 0,
-            "circuit_breaker_triggered": False,
-            "circuit_breaker_reason": "",
             "last_entry_gc_key": "",
             "recent_exit_cooldowns": {},
             "trade_history": [],
@@ -951,6 +943,8 @@ class Scalp120tBot:
                     saved_date = str(loaded.get("date") or "")
                     if saved_date == today_s:
                         base.update(loaded)
+                        base.pop("circuit_breaker_triggered", None)
+                        base.pop("circuit_breaker_reason", None)
                     else:
                         base["position"] = loaded.get("position")
             except Exception as exc:
@@ -972,7 +966,6 @@ class Scalp120tBot:
                 pos = self.state.get("position")
                 self.state = self._default_state(today_s)
                 self.state["position"] = pos
-                self._breaker_cancel_done = False
                 self._save_state()
             elif persisted_date != cur_date:
                 # 전일 상태 파일이 메모리에만 당일 기본 상태로 전환된 뒤 무거래가 지속돼도
@@ -3012,9 +3005,6 @@ class Scalp120tBot:
             return True, "NORMAL_WINDOW"
         breaking_mode_enabled = bool(self.dry_run or self.allow_live_breaking)
         if is_breaking_catalyst and breaking_mode_enabled and (self.entry_end_time < now_t <= self.breaking_entry_end_time):
-            cum_pct = float(self.state.get("daily_realized_pnl_pct", 0.0) or 0.0)
-            if cum_pct <= -1.5:
-                return False, f"오후장 일손실 안전 상한 도달({cum_pct:+.2f}% <= -1.50%)"
             return True, "BREAKING_WINDOW"
         return False, f"진입 허용 시간 외({now_t.strftime('%H:%M:%S')})"
 
@@ -3210,8 +3200,6 @@ class Scalp120tBot:
         win_ok, win_reason = self.is_entry_time_allowed(now.time(), is_breaking_catalyst=allow_breaking)
         if not win_ok:
             return {"should_buy": False, "code": cc, "reason": win_reason}
-        if self.state.get("circuit_breaker_triggered"):
-            return {"should_buy": False, "code": cc, "reason": "일일 서킷 브레이커 발동 상태"}
         if self.state.get("position") is not None:
             return {"should_buy": False, "code": cc, "reason": "1슬롯 이미 보유 중"}
 
@@ -3443,7 +3431,7 @@ class Scalp120tBot:
         }
 
     # -----------------------------------------------------------------------
-    # 주문 실행 · 청산 평가 · 서킷 브레이커
+    # 주문 실행 · 청산 평가 · 매매 기록
     # -----------------------------------------------------------------------
 
     def _enter_position(self, signal: Dict[str, Any], now_dt: Optional[datetime] = None, now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -3589,60 +3577,7 @@ class Scalp120tBot:
         }, now_dt=now)
         return pos
 
-    def _cancel_unfilled_orders_on_breaker(self, reason: str = "") -> int:
-        """서킷 브레이커 종료 직전(--live) 미체결 주문을 일괄 취소합니다 (일봉 봇 격리 종목 제외)."""
-        if self.dry_run:
-            self._breaker_cancel_done = True
-            return 0
-        if self._breaker_cancel_done:
-            return 0
-
-        cancelled = 0
-        excluded_daily5 = self.load_daily5_excluded_codes()
-        own_order_nos: Set[str] = {
-            str(h.get("order_no") or "").strip()
-            for h in (self.state.get("trade_history") or [])
-            if isinstance(h, dict) and h.get("order_no")
-        }
-        pos = self.state.get("position")
-        if isinstance(pos, dict):
-            if pos.get("order_no"):
-                own_order_nos.add(str(pos.get("order_no")).strip())
-            ps = pos.get("pending_sell")
-            if isinstance(ps, dict) and ps.get("order_no"):
-                own_order_nos.add(str(ps.get("order_no")).strip())
-
-        unfilled_ok, unfilled = self._fetch_unfilled_orders()
-        if unfilled_ok and unfilled and hasattr(self.api, "cancel_order"):
-            for u in unfilled:
-                ord_no = str(u.get("order_no") or "").strip()
-                cc = normalize_code(u.get("stock_code") or u.get("code") or "")
-                u_qty = int(_abs_float(u.get("unfilled_qty", 0)))
-                if not ord_no or not cc or u_qty <= 0:
-                    continue
-                if cc in excluded_daily5 and ord_no not in own_order_nos:
-                    logger.info(f"🛡️ [서킷 브레이커 취소 제외] 일봉 봇 격리 종목 미체결({cc}, 주문:{ord_no}) 보존")
-                    continue
-                with self._api_lock:
-                    try:
-                        self.api.cancel_order(ord_no, cc, u_qty)
-                        cancelled += 1
-                        logger.warning(f"🧹 [서킷 브레이커 미체결 일괄취소] {cc} {u_qty}주 (주문:{ord_no}) | 사유:{reason}")
-                    except Exception as exc:
-                        logger.error(f"❌ [서킷 브레이커 취소 실패] {cc} (주문:{ord_no}): {exc}")
-        elif not unfilled_ok and hasattr(self.api, "cancel_all_open_orders"):
-            with self._api_lock:
-                try:
-                    self.api.cancel_all_open_orders()
-                    cancelled += 1
-                    logger.warning(f"🧹 [서킷 브레이커 미체결 일괄취소] 전체 호출 완료 | 사유:{reason}")
-                except Exception as exc:
-                    logger.error(f"❌ [서킷 브레이커 일괄취소 예외]: {exc}")
-
-        self._breaker_cancel_done = True
-        return cancelled
-
-    def _record_closed_trade_and_check_breaker(
+    def _record_closed_trade(
         self,
         pos: Dict[str, Any],
         total_pnl_won: float,
@@ -3664,7 +3599,6 @@ class Scalp120tBot:
         else:
             cooldown_until = round(now_ts + self.sl_exit_cooldown_sec, 2)
 
-        breaker_reason = ""
         with self._state_lock:
             self.state["daily_realized_pnl_won"] = round(float(self.state.get("daily_realized_pnl_won", 0.0)) + total_pnl_won, 2)
             self.state["daily_realized_pnl_pct"] = round(float(self.state.get("daily_realized_pnl_pct", 0.0)) + trade_ret_pct, 4)
@@ -3675,19 +3609,6 @@ class Scalp120tBot:
             else:
                 self.state["win_count"] = int(self.state.get("win_count", 0)) + 1
                 self.state["consecutive_losses"] = 0
-
-            cum_pct = float(self.state["daily_realized_pnl_pct"])
-            consec = int(self.state["consecutive_losses"])
-
-            if cum_pct <= self.daily_loss_limit_pct:
-                breaker_reason = f"당일 누적 손실 한도 도달 ({cum_pct:+.2f}% <= {self.daily_loss_limit_pct:+.2f}%)"
-            elif consec >= self.max_consec_losses:
-                breaker_reason = f"연속 손절 {consec}회 도달 (>= {self.max_consec_losses}회)"
-
-            if breaker_reason:
-                self.state["circuit_breaker_triggered"] = True
-                self.state["circuit_breaker_reason"] = breaker_reason
-                logger.error(f"🛑 [일일 서킷 브레이커 발동] {breaker_reason} ➔ 금일 신규 매수 영구 중단 및 종료!")
 
             if pos.get("entry_gc_key"):
                 self.state["last_entry_gc_key"] = str(pos["entry_gc_key"])
@@ -3701,10 +3622,6 @@ class Scalp120tBot:
             self.state["position"] = None
             self._save_state()
 
-        if breaker_reason:
-            self._cancel_unfilled_orders_on_breaker(reason=breaker_reason)
-            self.should_stop = True
-
     def _commit_sell_execution(
         self,
         pos: Dict[str, Any],
@@ -3716,7 +3633,7 @@ class Scalp120tBot:
         ord_no: str,
         now: datetime,
     ) -> Dict[str, Any]:
-        """체결 확정된 매도 수량을 state / 거래 로그 / 서킷 브레이커에 반영합니다."""
+        """체결 확정된 매도 수량을 state / 거래 로그에 반영합니다."""
         cc = normalize_code(pos.get("code", ""))
         entry_px = float(pos.get("entry_price", 0.0) or 0.0)
         ret_pct = ((fill_px - entry_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
@@ -3773,7 +3690,7 @@ class Scalp120tBot:
         else:
             pos["pending_sell"] = None
             total_trade_won = float(pos.get("partial_realized_won", 0.0) or 0.0) + realized_chunk_won
-            self._record_closed_trade_and_check_breaker(
+            self._record_closed_trade(
                 pos,
                 total_pnl_won=total_trade_won,
                 reason=sell_reason,
@@ -3792,7 +3709,6 @@ class Scalp120tBot:
             "realized_won": round(realized_chunk_won, 2),
             "order_no": ord_no,
             "reason": sell_reason,
-            "circuit_breaker_triggered": bool(self.state.get("circuit_breaker_triggered", False)),
         }
 
     def _summarize_filled_order(self, ord_no: str, fallback_px: float) -> Tuple[bool, int, float]:
@@ -3858,7 +3774,6 @@ class Scalp120tBot:
             "order_no": ord_no,
             "reason": sell_reason,
             "elapsed_sec": round(elapsed, 2),
-            "circuit_breaker_triggered": bool(self.state.get("circuit_breaker_triggered", False)),
         }
 
         # 1) 5초 이내 정상 체결 확인 (중복 매도 차단 유지)
@@ -4171,7 +4086,6 @@ class Scalp120tBot:
             "price": cur_px,
             "order_no": str(ord_no),
             "reason": sell_reason,
-            "circuit_breaker_triggered": bool(self.state.get("circuit_breaker_triggered", False)),
         }
 
     # -----------------------------------------------------------------------
@@ -4199,13 +4113,7 @@ class Scalp120tBot:
                 return {"status": "PENDING_EXIT", "exit": exit_res}
             return {"status": "POSITION_EXITED" if exit_res else "HOLDING", "exit": exit_res}
 
-        # 2) 서킷 브레이커 체크 (종료 직전 미체결 주문 일괄 취소 보장)
-        if self.state.get("circuit_breaker_triggered"):
-            self._cancel_unfilled_orders_on_breaker(reason=str(self.state.get("circuit_breaker_reason") or "CIRCUIT_BREAKER"))
-            self.should_stop = True
-            return {"status": "CIRCUIT_BREAKER", "reason": self.state.get("circuit_breaker_reason")}
-
-        # 3) REST 휴지기 체크, 10:00 이후 식은 비보유 후보 퇴출, 진입 가능 시간대 확인
+        # 2) REST 휴지기 체크, 10:00 이후 식은 비보유 후보 퇴출, 진입 가능 시간대 확인
         if is_rest_quiet_window(now):
             return {"status": "REST_QUIET_WINDOW"}
         self._evict_stale_candidates(now_dt=now, now_ts=ts)

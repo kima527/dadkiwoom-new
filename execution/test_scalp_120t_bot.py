@@ -511,16 +511,16 @@ class TestScalp120tBot(unittest.TestCase):
                 self.assertIn("19:59", r_eod_late["reason"])
                 self.assertIsNone(bot_eod_1959.state["position"])
 
-    def test_05_3_consec_losses_and_daily_2pct_circuit_breaker(self):
+    def test_05_no_circuit_breaker_after_3_losses_and_daily_loss(self):
         with tempfile.TemporaryDirectory() as tmp:
             t0 = datetime(2026, 12, 5, 9, 30, 0)
 
-            # 5A: 3연속 관문선 칼손절(누적 -1.5% > -2.0%) 시 서킷 브레이커 발동
+            # 5A: 3연속 관문선 손절 이후에도 서킷 브레이커가 발동하지 않고 봇이 계속 실행 상태를 유지함
             bot_3l = self._new_bot(tmp)
             for k in range(3):
                 tk = t0 + timedelta(minutes=k * 5)
                 bot_3l.state["position"] = {
-                    "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
+                    "code": f"04270{k}", "name": "A", "qty": 10, "orig_qty": 10,
                     "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": tk.timestamp(),
                     "max_price": 10000.0, "max_profit_pct": 0.0, "entry_stop_price": 9960.0,
                     "half_sold": False, "bep_armed": False, "partial_realized_won": 0.0,
@@ -533,18 +533,18 @@ class TestScalp120tBot(unittest.TestCase):
                 self.assertEqual(res["exit_type"], "STOP_LOSS_GATE")
 
             self.assertEqual(bot_3l.state["consecutive_losses"], 3)
-            self.assertTrue(bot_3l.state["circuit_breaker_triggered"])
-            self.assertTrue(bot_3l.should_stop)
+            self.assertNotIn("circuit_breaker_triggered", bot_3l.state)
+            self.assertFalse(bot_3l.should_stop)
             cyc = bot_3l.run_cycle(now_dt=t0 + timedelta(minutes=20))
-            self.assertEqual(cyc["status"], "CIRCUIT_BREAKER")
+            self.assertNotEqual(cyc["status"], "CIRCUIT_BREAKER")
 
-            # 5B: 당일 누적 손실 -2.0% 도달 (-2.0% 상한 이탈) 시 서킷 브레이커 발동 (독립 상태 파일)
+            # 5B: 당일 누적 손실 -2.0% 이하 도달(-3.0%) 시에도 서킷 브레이커 미발동 · 계속 매매 가능
             with tempfile.TemporaryDirectory() as tmp2:
                 bot_2p = self._new_bot(tmp2)
-                for k in range(2):
+                for k in range(3):
                     tk = t0 + timedelta(minutes=k * 5)
                     bot_2p.state["position"] = {
-                        "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
+                        "code": f"05000{k}", "name": "B", "qty": 10, "orig_qty": 10,
                         "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": tk.timestamp(),
                         "max_price": 10000.0, "max_profit_pct": 0.0, "entry_stop_price": 9920.0,
                         "half_sold": False, "bep_armed": False, "partial_realized_won": 0.0,
@@ -554,9 +554,9 @@ class TestScalp120tBot(unittest.TestCase):
                         now_dt=tk + timedelta(seconds=30),
                         now_ts=tk.timestamp() + 30.0,
                     )
-                self.assertEqual(bot_2p.state["daily_realized_pnl_pct"], -2.0)
-                self.assertTrue(bot_2p.state["circuit_breaker_triggered"])
-                self.assertTrue(bot_2p.should_stop)
+                self.assertEqual(bot_2p.state["daily_realized_pnl_pct"], -3.0)
+                self.assertNotIn("circuit_breaker_triggered", bot_2p.state)
+                self.assertFalse(bot_2p.should_stop)
 
     def test_06_tick_recorder_0B_0D_120t_bar_and_trade_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,7 +690,7 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(len(synced_codes), 15)
             self.assertEqual(ws.focus_ob_calls[-1], ("042700", "KRX"))
 
-    def test_09_live_pending_sell_timeout_requery_and_breaker_cancel_open_orders(self):
+    def test_09_live_pending_sell_timeout_requery_and_no_breaker_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
             api.holdings = {"042700": {"qty": 10, "current_price": 9790.0}}
@@ -741,10 +741,7 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(bot.state["position"]["exit_state"], "OPEN")
             self.assertEqual(len(api.cancel_calls), 1)
 
-            # 4) 재주문 후 체결내역 없이 5초 타임아웃 도달 + 잔고 재조회로 0주 확인 -> 청산 확정 + 서킷 브레이커 미체결 취소 검증
-            with open(os.path.join(tmp, "daily_5lines_state.json"), "w", encoding="utf-8") as fp:
-                json.dump({"bucket_a": {"positions": [{"code": "005930", "qty": 1}]}, "bucket_b": {"positions": []}}, fp)
-
+            # 4) 재주문 후 체결내역 없이 5초 타임아웃 도달 + 잔고 재조회로 0주 확인 -> 청산 확정 후에도 서킷 브레이커 종료 없이 계속 가동
             bot.state["consecutive_losses"] = 2
             bot._save_state()
             api.filled_orders = []  # 체결내역 응답 없이 잔고 delta로만 확인되는 케이스 검증
@@ -752,24 +749,16 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(cyc_resend["status"], "PENDING_EXIT")
             self.assertEqual(len(api.sell_calls), 2)
 
-            # 브로커 측에서는 실제로 체결되어 잔고가 0주가 됐으나, 일봉봇(005930) + 타 미체결(123456)이 남아있는 상황
             api.holdings["042700"]["qty"] = 0
-            api.unfilled_orders = [
-                {"order_no": "DAILY5_ORD_99", "stock_code": "005930", "side": "매수", "unfilled_qty": 2},
-                {"order_no": "SCALP_EXTRA_77", "stock_code": "123456", "side": "매수", "unfilled_qty": 5},
-            ]
-            # 타임아웃 시점(16.5 + 5.2 = 21.7s)에 잔고 강제 재조회로 0주 확인 + 3연속 손절 서킷 브레이커 발동
+            # 타임아웃 시점(16.5 + 5.2 = 21.7s)에 잔고 강제 재조회로 0주 확인 + 3연속 손절에도 서킷 브레이커 미발동
             holdings_calls_before_to = api.holdings_calls
             cyc_confirm = bot.run_cycle(now_dt=t0 + timedelta(seconds=21.7), now_ts=t0.timestamp() + 21.7)
             self.assertGreater(api.holdings_calls, holdings_calls_before_to)
             self.assertEqual(cyc_confirm["status"], "POSITION_EXITED")
             self.assertIsNone(bot.state["position"])
-            self.assertTrue(bot.state["circuit_breaker_triggered"])
-            self.assertTrue(bot.should_stop)
-            # 서킷 브레이커 should_stop=True 직전 미체결 취소: 123456은 취소, daily_5lines(005930)는 보존
-            canceled_pairs = [(c[0], c[1], c[2]) for c in api.cancel_calls]
-            self.assertIn(("SCALP_EXTRA_77", "123456", 5), canceled_pairs)
-            self.assertNotIn("005930", [c[1] for c in api.cancel_calls])
+            self.assertEqual(bot.state["consecutive_losses"], 3)
+            self.assertNotIn("circuit_breaker_triggered", bot.state)
+            self.assertFalse(bot.should_stop)
 
     def test_10_entry_gate_stop_and_check_exit_signal_unit(self):
         # 1) compute_entry_stop_price: max(관문선 * 0.998, -2.0%) 및 진입가 이상 비지지선 폴백 검증
@@ -1542,14 +1531,14 @@ class TestScalp120tBot(unittest.TestCase):
             gc_key = cyc_enter["position"]["entry_gc_key"]
             self.assertTrue(gc_key.startswith("VWAP_SMA3_5|"))
 
-            # 관문선 버퍼 이탈 손절(10350 < 10375, 서킷 브레이커 미발동 범위) 후 같은 파동 재진입 차단 확인
+            # 관문선 버퍼 이탈 손절(10350 < 10375) 후 같은 파동 재진입 차단 확인
             bot.evaluate_position_exit(
                 current_price=10350.0,
                 now_dt=t_gold + timedelta(seconds=10),
                 now_ts=t_gold.timestamp() + 10.0,
             )
             self.assertIsNone(bot.state["position"])
-            self.assertFalse(bot.state["circuit_breaker_triggered"])
+            self.assertFalse(bot.should_stop)
             self.assertEqual(bot.state["last_entry_gc_key"], gc_key)
 
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_gold + timedelta(seconds=20), n_ticks=32)
