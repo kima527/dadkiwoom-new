@@ -778,15 +778,24 @@ class TestScalp120tBot(unittest.TestCase):
         self.assertEqual(compute_entry_stop_price(10000.0, 0.0), 9800.0)
         self.assertEqual(compute_entry_stop_price(10000.0, 10050.0), 9800.0)
 
-        # 2) extract_entry_gate_line: 120t/2m/daily 중 진입가 미만의 최고 테마급등관문선 선택
+        # 2) extract_entry_gate_line: 120t/2m/daily 중 price * 1.002(-0.2% 허용) 이하의 최고 테마급등관문선 선택
         df_120t_g = pd.DataFrame([{"close": 10000.0, "theme_gate": 9920.0}])
         df_2m_g = pd.DataFrame([{"close": 10000.0, "theme_gate": 9700.0}])
-        df_daily_over = pd.DataFrame([{"close": 10000.0, "theme_gate": 10020.0}])
+        df_daily_over = pd.DataFrame([{"close": 10000.0, "theme_gate": 10050.0}])
         gl_best, gl_src = Scalp120tBot.extract_entry_gate_line(
             10000.0, df_120t=df_120t_g, df_2m=df_2m_g, df_daily=df_daily_over
         )
         self.assertEqual(gl_best, 9920.0)
         self.assertEqual(gl_src, "120t:theme_gate")
+
+        # -0.2%~0% 구간(10,015 <= 10,000 * 1.002) 2분봉 관문선이 있으면 일봉(9,000)으로 떨어지지 않고 2분봉 선택
+        df_2m_near = pd.DataFrame([{"close": 10000.0, "theme_gate": 10015.0}])
+        df_daily_far = pd.DataFrame([{"close": 10000.0, "theme_gate": 9000.0}])
+        gl_near, gl_near_src = Scalp120tBot.extract_entry_gate_line(
+            10000.0, df_2m=df_2m_near, df_daily=df_daily_far
+        )
+        self.assertEqual(gl_near, 10015.0)
+        self.assertEqual(gl_near_src, "2m:theme_gate")
 
         gl_none, _ = Scalp120tBot.extract_entry_gate_line(10000.0, df_daily=df_daily_over)
         self.assertEqual(gl_none, 0.0)
@@ -1926,6 +1935,35 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertFalse(r_chase["should_buy"])
             self.assertIn("관문선 추격 상한 초과", r_chase["reason"])
+
+            # 1-b) -0.12% 허용 구간(2분봉 계산 관문선 ~10,012 <= 10,000*1.002)에서 일봉(5,800) 폴백 추격오차단 없이 통과 검증
+            from execution.indicators import calculate_theme_gate_line as _calc_tgl
+
+            df_daily_deep = _make_gate_above_df(n=40, gate_base=5800.0, final_price=entry_px, freq="1D")
+            closes_2m_seed = [10050.0] * 15 + [9920.0] * 10 + [10015.0] * 15
+            df_2m_seed = pd.DataFrame({
+                "open": [c * 0.999 for c in closes_2m_seed],
+                "high": [c * 1.002 for c in closes_2m_seed],
+                "low": [c * 0.998 for c in closes_2m_seed],
+                "close": closes_2m_seed,
+                "volume": [10000] * len(closes_2m_seed),
+            }, index=pd.date_range("2026-12-09 09:00:00", periods=len(closes_2m_seed), freq="2min"))
+            seed_gv = float(_calc_tgl(df_2m_seed, p1=5, p2=20)["theme_gate"].iloc[-1])
+            scale_k = 10012.0 / seed_gv
+            df_2m_edge = df_2m_seed.copy()
+            for col in ("open", "high", "low", "close"):
+                df_2m_edge[col] = df_2m_edge[col] * scale_k
+            edge_gv = float(_calc_tgl(df_2m_edge, p1=5, p2=20)["theme_gate"].iloc[-1])
+            self.assertGreater(edge_gv, entry_px)
+            self.assertLessEqual(edge_gv, entry_px * 1.002)
+            _seed_strong_orderflow_and_accel(bot, "005020", price=entry_px, now_dt=t_ev, n_ticks=20)
+            r_edge_ok = bot.evaluate_entry_candidate(
+                "005020", "목표테스트", entry_px, df_120t_v, df_2m_edge, df_daily_deep, df_1m,
+                now_dt=t_ev, now_ts=t_ev.timestamp(),
+            )
+            self.assertTrue(r_edge_ok["should_buy"], r_edge_ok)
+            self.assertEqual(r_edge_ok["gate_line_source"], "2m:theme_gate")
+            self.assertAlmostEqual(r_edge_ok["gate_price"], edge_gv, delta=0.05)
 
             # 2) 필터5 손익비 체크: 기준선(10,030)이 +0.4%(10,040) 미만이면 차단
             df_2m_tight = _make_gate_above_df(n=40, gate_base=9950.0, final_price=entry_px, freq="2min")

@@ -2367,11 +2367,13 @@ class Scalp120tBot:
         df_daily: Optional[pd.DataFrame] = None,
     ) -> Tuple[float, str]:
         """
-        매수 체결 시점의 지지 테마급등관문선(theme_gate < entry_price) 중 가장 높은 값을 반환합니다.
+        매수 체결 시점의 지지 테마급등관문선(theme_gate <= entry_price * 1.002) 중 가장 높은 값을 반환합니다.
+        check_macro_theme_gate_above(-0.2% 허용)와 기준을 일치시켜 -0.2%~0% 구간에서 일봉 관문선으로 떨어지는 추격 오차단을 방지합니다.
         """
         ep = float(entry_price or 0.0)
         if not np.isfinite(ep) or ep <= 0:
             return 0.0, ""
+        max_gate = ep * 1.002
         candidates: List[Tuple[float, str]] = []
 
         for tf_label, raw_df in (("120t", df_120t), ("2m", df_2m), ("daily", df_daily)):
@@ -2384,7 +2386,7 @@ class Scalp120tBot:
                     s = pd.to_numeric(df_c[col], errors="coerce").dropna()
                     if not s.empty:
                         v = float(s.iloc[-1])
-                        if np.isfinite(v) and 0 < v < ep:
+                        if np.isfinite(v) and 0 < v <= max_gate:
                             found_val = v
                             break
             if found_val is None and "close" in df_c.columns and len(df_c) >= 21:
@@ -2393,7 +2395,7 @@ class Scalp120tBot:
                     s = pd.to_numeric(ind_g["theme_gate"], errors="coerce").dropna()
                     if not s.empty:
                         v = float(s.iloc[-1])
-                        if np.isfinite(v) and 0 < v < ep:
+                        if np.isfinite(v) and 0 < v <= max_gate:
                             found_val = v
             if found_val is not None:
                 candidates.append((found_val, f"{tf_label}:theme_gate"))
