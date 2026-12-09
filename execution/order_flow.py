@@ -327,6 +327,14 @@ class _StockFlowState:
     last_is_buy: bool = True
     ask1: float = 0.0
     bid1: float = 0.0
+    ask1_vol: float = 0.0
+    bid1_vol: float = 0.0
+    total_ask_vol: float = 0.0
+    total_bid_vol: float = 0.0
+    prev_ask1_price: float = 0.0
+    prev_ask1_vol: float = 0.0
+    ob_pressure_ema: float = 0.0
+    ask_depletion_ema: float = 0.0
     quote_ts: float = 0.0
     last_accum_vol: int = 0
     last_tick_time: str = ""
@@ -359,6 +367,14 @@ class _StockFlowState:
         self.last_is_buy = True
         self.ask1 = 0.0
         self.bid1 = 0.0
+        self.ask1_vol = 0.0
+        self.bid1_vol = 0.0
+        self.total_ask_vol = 0.0
+        self.total_bid_vol = 0.0
+        self.prev_ask1_price = 0.0
+        self.prev_ask1_vol = 0.0
+        self.ob_pressure_ema = 0.0
+        self.ask_depletion_ema = 0.0
         self.quote_ts = 0.0
         self.last_accum_vol = 0
         self.last_tick_time = ""
@@ -400,7 +416,18 @@ class ExecutionStrengthEngine:
                 self._states[cc] = st
             return st
 
-    def on_orderbook(self, code: str, ask1: float, bid1: float, now_ts: Optional[float] = None) -> None:
+    def on_orderbook(
+        self,
+        code: str,
+        ask1: float,
+        bid1: float,
+        now_ts: Optional[float] = None,
+        ask1_vol: float = 0.0,
+        bid1_vol: float = 0.0,
+        total_ask_vol: float = 0.0,
+        total_bid_vol: float = 0.0,
+        is_nxt: Optional[bool] = None,
+    ) -> None:
         cc = clean_code(code)
         if not cc:
             return
@@ -408,14 +435,62 @@ class ExecutionStrengthEngine:
         # 08:50~08:59:59 동시호가 교차/허수 호가는 Lee-Ready 참조 캐시에서 배제
         if ask1 > 0 and bid1 > 0 and ask1 < bid1:
             return
+        a_vol = max(0.0, float(ask1_vol or 0.0))
+        b_vol = max(0.0, float(bid1_vol or 0.0))
+        ta_vol = max(0.0, float(total_ask_vol or 0.0))
+        tb_vol = max(0.0, float(total_bid_vol or 0.0))
         with self._lock:
             st = self.get_state(cc)
+            if is_nxt is not None:
+                sess_key, sess_open_ts, _, _ = get_session_info(ts, is_nxt=bool(is_nxt))
+                if st.session_key and st.session_key != sess_key:
+                    st.reset_for_session(sess_key, sess_open_ts)
+                elif not st.session_key:
+                    st.session_key = sess_key
+                    st.session_open_ts = sess_open_ts
+            prev_q_ts = float(st.quote_ts or 0.0)
+            dt_q = max(0.0, ts - prev_q_ts) if prev_q_ts > 0.0 else 0.0
+            dec_q = math.exp(-math.log(2.0) * dt_q / 15.0) if dt_q > 0.0 else 1.0
+
             if ask1 > 0:
                 st.ask1 = float(ask1)
                 st.quote_ts = ts
             if bid1 > 0:
                 st.bid1 = float(bid1)
                 st.quote_ts = ts
+
+            if a_vol > 0.0 or b_vol > 0.0 or ta_vol > 0.0 or tb_vol > 0.0:
+                step_depl = 0.0
+                if ask1 > 0 and st.prev_ask1_price > 0:
+                    if ask1 > st.prev_ask1_price:
+                        step_depl = 1.0
+                    elif ask1 == st.prev_ask1_price and st.prev_ask1_vol > 0.0 and a_vol < st.prev_ask1_vol:
+                        step_depl = min(1.0, (st.prev_ask1_vol - a_vol) / st.prev_ask1_vol)
+                    elif ask1 < st.prev_ask1_price:
+                        st.ask_depletion_ema *= 0.5
+                st.ask_depletion_ema = min(1.0, dec_q * st.ask_depletion_ema + 0.45 * step_depl)
+
+                l1_sum = a_vol + b_vol
+                tot_sum = ta_vol + tb_vol
+                l1_imb = ((b_vol - a_vol) / l1_sum) if l1_sum > 0.0 else 0.0
+                tot_imb = ((tb_vol - ta_vol) / tot_sum) if tot_sum > 0.0 else 0.0
+                if l1_sum > 0.0 and tot_sum > 0.0:
+                    inst_imb = 0.65 * l1_imb + 0.35 * tot_imb
+                elif l1_sum > 0.0:
+                    inst_imb = l1_imb
+                else:
+                    inst_imb = tot_imb
+                st.ob_pressure_ema = max(-1.0, min(1.0, 0.5 * (dec_q * st.ob_pressure_ema) + 0.5 * inst_imb))
+
+                if a_vol > 0.0 or b_vol > 0.0:
+                    st.ask1_vol = a_vol
+                    st.bid1_vol = b_vol
+                if ta_vol > 0.0 or tb_vol > 0.0:
+                    st.total_ask_vol = ta_vol
+                    st.total_bid_vol = tb_vol
+                if ask1 > 0:
+                    st.prev_ask1_price = float(ask1)
+                    st.prev_ask1_vol = a_vol
 
     def on_1m_bar_closed(self, code: str, bar_trade_amt: float, is_auction_bar: bool = False, now_ts: Optional[float] = None) -> None:
         """Record a completed clean 1-minute traded value into the active session baseline."""
@@ -545,8 +620,11 @@ class ExecutionStrengthEngine:
 
         with self._lock:
             st = self.get_state(cc)
-            if st.session_key != sess_key:
+            if st.session_key and st.session_key != sess_key:
                 st.reset_for_session(sess_key, sess_open_ts)
+            elif not st.session_key:
+                st.session_key = sess_key
+                st.session_open_ts = sess_open_ts
 
             # 동일 세션 내 grp_no='3'/'5' 중복 구독 등으로 동일 (accum_volume, time) 틱이 중복 유입되면 이중 합산 방지
             if (
@@ -685,8 +763,11 @@ class ExecutionStrengthEngine:
 
         with self._lock:
             st = self.get_state(cc)
-            if st.session_key != sess_key:
+            if st.session_key and st.session_key != sess_key:
                 st.reset_for_session(sess_key, sess_open_ts)
+            elif not st.session_key:
+                st.session_key = sess_key
+                st.session_open_ts = sess_open_ts
             if st.ka10003_seeded and st.tick_count >= 5:
                 return 0
 
@@ -881,6 +962,24 @@ class ExecutionStrengthEngine:
                 net_buy_3m = clv_flow["net_buy_3m"]
                 source = "CLV_WARMUP"
 
+        ob_age_sec = None
+        ob_pressure = 0.0
+        ask_depletion = 0.0
+        ask1_vol_out = 0.0
+        bid1_vol_out = 0.0
+        total_ask_vol_out = 0.0
+        total_bid_vol_out = 0.0
+        if st is not None and st.quote_ts > 0.0:
+            ob_age_sec = max(0.0, ts - st.quote_ts)
+            if ob_age_sec <= 15.0:
+                dec_q = math.exp(-math.log(2.0) * ob_age_sec / 15.0)
+                ob_pressure = float(st.ob_pressure_ema * dec_q)
+                ask_depletion = float(st.ask_depletion_ema * dec_q)
+                ask1_vol_out = float(st.ask1_vol)
+                bid1_vol_out = float(st.bid1_vol)
+                total_ask_vol_out = float(st.total_ask_vol)
+                total_bid_vol_out = float(st.total_bid_vol)
+
         eff_win_sec = max(60.0, min(180.0, live_coverage)) if source == "LIVE_WS" else 180.0
         expected_win_turnover = v_ref * (eff_win_sec / 60.0) if v_ref > 0 else 0.0
         activity_3m = (v_3m / expected_win_turnover) if expected_win_turnover > 0 else 1.0
@@ -947,6 +1046,13 @@ class ExecutionStrengthEngine:
             "t_eff": t_eff,
             "range_5m": range_5m,
             "close_pos_5m": close_pos_5m,
+            "ask1_vol": ask1_vol_out,
+            "bid1_vol": bid1_vol_out,
+            "total_ask_vol": total_ask_vol_out,
+            "total_bid_vol": total_bid_vol_out,
+            "ob_pressure": ob_pressure,
+            "ask_depletion": ask_depletion,
+            "ob_age_sec": ob_age_sec,
             "live_ticks": tick_count,
             "live_coverage_sec": live_coverage,
             "reason": "OK" if passed else ", ".join(reasons),

@@ -754,12 +754,37 @@ class KiwoomWebSocketClient:
                             if not code or not code.isalnum() or code == "000000":
                                 continue
                             try:
-                                ask1 = abs(float(str(values.get('41', values.get('27', 0)) or 0).lstrip('+-') or 0))
-                                bid1 = abs(float(str(values.get('51', values.get('28', 0)) or 0).lstrip('+-') or 0))
+                                def _ws_abs(val) -> float:
+                                    s = str(val or 0).strip().lstrip('+-')
+                                    return abs(float(s or 0))
+
+                                ask1 = _ws_abs(values.get('41', values.get('27', 0)))
+                                bid1 = _ws_abs(values.get('51', values.get('28', 0)))
+                                ask1_vol = int(_ws_abs(values.get('61', 0)))
+                                bid1_vol = int(_ws_abs(values.get('71', 0)))
+                                total_ask_vol = int(_ws_abs(values.get('121', 0)))
+                                total_bid_vol = int(_ws_abs(values.get('125', 0)))
                                 if ask1 > 0 or bid1 > 0:
-                                    self._last_orderbook[(code, ob_exch)] = {'ask1': ask1, 'bid1': bid1, 'ts': time.time()}
+                                    self._last_orderbook[(code, ob_exch)] = {
+                                        'ask1': ask1,
+                                        'bid1': bid1,
+                                        'ask1_vol': ask1_vol,
+                                        'bid1_vol': bid1_vol,
+                                        'total_ask_vol': total_ask_vol,
+                                        'total_bid_vol': total_bid_vol,
+                                        'ts': time.time(),
+                                    }
                                     if self.on_orderbook:
-                                        ob_data = {'code': code, 'exchange': ob_exch, 'ask1': ask1, 'bid1': bid1}
+                                        ob_data = {
+                                            'code': code,
+                                            'exchange': ob_exch,
+                                            'ask1': ask1,
+                                            'bid1': bid1,
+                                            'ask1_vol': ask1_vol,
+                                            'bid1_vol': bid1_vol,
+                                            'total_ask_vol': total_ask_vol,
+                                            'total_bid_vol': total_bid_vol,
+                                        }
                                         if asyncio.iscoroutinefunction(self.on_orderbook):
                                             asyncio.create_task(self.on_orderbook(ob_data))
                                         else:

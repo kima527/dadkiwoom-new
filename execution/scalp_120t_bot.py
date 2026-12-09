@@ -66,7 +66,12 @@ from execution.indicators import (  # noqa: E402
     calculate_theme_seryek_line,
     evaluate_daily_5lines_priority,
 )
-from execution.order_flow import ExecutionStrengthEngine, compute_v_ref_1m, get_session_info  # noqa: E402
+from execution.order_flow import (  # noqa: E402
+    ExecutionStrengthEngine,
+    compute_5m_box_metrics,
+    compute_v_ref_1m,
+    get_session_info,
+)
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code  # noqa: E402
 from MovingAveragelineTraid.execution.strategy_120t_wma60 import (  # noqa: E402
     calculate_tema as calc_tema,
@@ -772,6 +777,14 @@ class Scalp120tBot:
         enable_strength_worker: bool = True,
         strength_worker_interval_sec: float = 1.0,
         top5_limit: int = 5,
+        late_session_start_time: Any = dtime(14, 0, 0),
+        late_min_rvp_60s: float = 180.0,
+        late_min_activity_3m: float = 2.0,
+        late_min_net_buy_3m_won: float = 50_000_000.0,
+        late_min_close_pos_5m: float = 0.70,
+        late_min_quality_score: float = 55.0,
+        min_v_3m_anti_spoof_won: float = 5_000_000.0,
+        block_buy_min_net_won: float = 20_000_000.0,
     ) -> None:
         if (not HAS_REAL_API or RealAPIAdapter is None) and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_API_ERR}")
@@ -827,6 +840,14 @@ class Scalp120tBot:
         self.tick_cache_dir = tick_cache_dir
         self.log_dir = log_dir
         self.wma_params = wma_params
+        self.late_session_start_time = parse_hhmm_time(late_session_start_time, dtime(14, 0, 0))
+        self.late_min_rvp_60s = float(late_min_rvp_60s)
+        self.late_min_activity_3m = float(late_min_activity_3m)
+        self.late_min_net_buy_3m_won = float(late_min_net_buy_3m_won)
+        self.late_min_close_pos_5m = float(late_min_close_pos_5m)
+        self.late_min_quality_score = float(late_min_quality_score)
+        self.min_v_3m_anti_spoof_won = max(0.0, float(min_v_3m_anti_spoof_won))
+        self.block_buy_min_net_won = max(0.0, float(block_buy_min_net_won))
 
         self._api_lock = threading.RLock()
         self._state_lock = threading.RLock()
@@ -1346,6 +1367,143 @@ class Scalp120tBot:
         with self._strength_lock:
             return [dict(item) for item in self.top5_strength_picks]
 
+    @staticmethod
+    def _is_nxt_session(now_dt: Optional[datetime] = None, tick_exchange: Optional[str] = None) -> bool:
+        exch = str(tick_exchange or "").upper().strip()
+        if exch in ("NXT", "AFTER"):
+            return True
+        dt = now_dt or datetime.now()
+        t = dt.time()
+        return (dtime(8, 0, 0) <= t < dtime(9, 0, 0)) or (t >= dtime(15, 30, 0))
+
+    def _compute_momentum_quality_metrics(
+        self,
+        code: str,
+        price: float,
+        df_1m: Optional[pd.DataFrame],
+        metrics: Optional[Dict[str, Any]],
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        단순 틱수/RVP를 넘어 '동일 거래대금 대비 가격 상승 효율 · 윗꼬리 없는 5분 박스 상단(70%+) 돌파 ·
+        전고/직전 고점 돌파 · 0D 매도벽 소진/호가 압력'을 종합 점수화(0~100점)한다.
+        """
+        norm_df = _normalize_candle_df(df_1m) if (df_1m is not None and not df_1m.empty) else pd.DataFrame()
+        cur_price = float(price or 0.0)
+        if cur_price <= 0.0 and not norm_df.empty and "close" in norm_df.columns:
+            cur_price = float(norm_df["close"].iloc[-1] or 0.0)
+
+        m = metrics or {}
+        if "close_pos_5m" in m and "range_5m" in m:
+            close_pos_5m = float(m.get("close_pos_5m", 0.5) or 0.5)
+            range_5m = float(m.get("range_5m", 0.0) or 0.0)
+        elif not norm_df.empty:
+            range_5m, close_pos_5m = compute_5m_box_metrics(norm_df)
+        else:
+            range_5m, close_pos_5m = 0.0, 0.5
+
+        net_buy_3m = float(m.get("net_buy_3m", 0.0) or 0.0)
+        activity_3m = float(m.get("activity_3m", 1.0) or 1.0)
+        ob_pressure = float(m.get("ob_pressure", 0.0) or 0.0)
+        ask_depletion = float(m.get("ask_depletion", 0.0) or 0.0)
+
+        df_q = norm_df
+        if now_dt is not None and not norm_df.empty:
+            today_df, _ = self._extract_today_df1_and_vwap(norm_df, now_dt.strftime("%Y%m%d"))
+            if not today_df.empty and len(today_df) >= 2:
+                df_q = today_df
+
+        has_candle_shape = bool(
+            not df_q.empty
+            and len(df_q) >= 2
+            and (
+                range_5m > 0.05
+                or (
+                    "high" in df_q.columns
+                    and "low" in df_q.columns
+                    and float(df_q["high"].astype(float).max()) > float(df_q["low"].astype(float).min())
+                )
+            )
+        )
+
+        # 1) 윗꼬리 없는 5분 박스 상단 돌파 점수 (0~35점)
+        if range_5m >= 0.5:
+            if close_pos_5m >= 0.70:
+                box_upper_score = 22.0 + min(13.0, ((close_pos_5m - 0.70) / 0.30) * 13.0)
+            elif close_pos_5m >= 0.55:
+                box_upper_score = 6.0 + ((close_pos_5m - 0.55) / 0.15) * 14.0
+            else:
+                box_upper_score = 0.0
+        else:
+            box_upper_score = 4.0 if close_pos_5m >= 0.70 else 0.0
+
+        # 2) 당일 전고 / 최근 15분 스윙 고점 돌파 점수 (0~25점)
+        prior_high = 0.0
+        recent_15_high = 0.0
+        is_high_breakout = False
+        is_recent_breakout = False
+        breakout_score = 0.0
+        if not df_q.empty and len(df_q) >= 2 and cur_price > 0.0:
+            hi_series = df_q["high"] if "high" in df_q.columns else df_q["close"]
+            prior_series = hi_series.iloc[:-1].astype(float)
+            if len(prior_series) > 0:
+                prior_high = float(prior_series.max())
+                recent_15_high = float(prior_series.iloc[-15:].max())
+                is_high_breakout = bool(prior_high > 0.0 and cur_price >= prior_high * 0.9985)
+                is_recent_breakout = bool(recent_15_high > 0.0 and cur_price >= recent_15_high * 0.999)
+                if is_high_breakout:
+                    breakout_score = 25.0
+                elif is_recent_breakout:
+                    breakout_score = 16.0
+                elif prior_high > 0.0:
+                    gap_pct = max(0.0, (prior_high - cur_price) / prior_high * 100.0)
+                    breakout_score = max(0.0, 14.0 * (1.0 - gap_pct / 2.5))
+
+        # 3) 동일 거래대금 대비 가격 밀어올림 효율 점수 (0~25점)
+        gain_3m_pct = 0.0
+        path_efficiency = 0.0
+        price_efficiency_score = 0.0
+        if not df_q.empty and len(df_q) >= 2 and cur_price > 0.0:
+            w_bars = df_q.iloc[-min(4, len(df_q)) :]
+            start_px = float(
+                (w_bars["open"].iloc[0] if "open" in w_bars.columns else w_bars["close"].iloc[0]) or 0.0
+            )
+            if start_px > 0.0:
+                gain_3m_pct = ((cur_price - start_px) / start_px) * 100.0
+                net_move = max(0.0, cur_price - start_px)
+                if "high" in w_bars.columns and "low" in w_bars.columns:
+                    path_span = float((w_bars["high"].astype(float) - w_bars["low"].astype(float)).abs().sum())
+                else:
+                    path_span = float(w_bars["close"].astype(float).diff().abs().fillna(0.0).sum())
+                path_efficiency = min(1.0, net_move / max(path_span, cur_price * 0.002, 1e-9))
+                act_denom = max(0.8, min(activity_3m, 4.0))
+                lift_per_flow = max(0.0, gain_3m_pct) / act_denom
+                if gain_3m_pct > 0.1 and net_buy_3m >= 0.0:
+                    price_efficiency_score = min(
+                        25.0,
+                        (path_efficiency * 15.0) + min(10.0, lift_per_flow * 12.5),
+                    )
+
+        # 4) 실시간 0D 매도벽 소진 및 호가 압력 점수 (0~15점)
+        ob_depth_score = min(15.0, min(10.0, max(0.0, ask_depletion) * 10.0) + min(5.0, max(0.0, ob_pressure) * 5.0))
+        quality_score = min(
+            100.0,
+            max(0.0, box_upper_score + breakout_score + price_efficiency_score + ob_depth_score),
+        )
+        return {
+            "quality_score": round(quality_score, 2),
+            "close_pos_5m": round(close_pos_5m, 3),
+            "range_5m": round(range_5m, 3),
+            "prior_high": round(prior_high, 2),
+            "is_high_breakout": is_high_breakout,
+            "is_recent_breakout": is_recent_breakout,
+            "gain_3m_pct": round(gain_3m_pct, 3),
+            "path_efficiency": round(path_efficiency, 3),
+            "ob_pressure": round(ob_pressure, 3),
+            "ask_depletion": round(ask_depletion, 3),
+            "has_candle_shape": has_candle_shape,
+        }
+
     def _compute_live_strength_snapshot(
         self,
         cand: Dict[str, Any],
@@ -1354,6 +1512,8 @@ class Scalp120tBot:
         prev_top5_set: Set[str],
     ) -> Dict[str, Any]:
         cc = cand["code"]
+        dt_now = datetime.fromtimestamp(now_ts)
+        is_nxt = self._is_nxt_session(dt_now)
         norm_df = _normalize_candle_df(df_1m) if (df_1m is not None and not df_1m.empty) else pd.DataFrame()
         if not norm_df.empty and cc not in self._v_ref_cache:
             self._update_v_ref_cache_from_df(cc, norm_df)
@@ -1361,6 +1521,7 @@ class Scalp120tBot:
             cc,
             df_1m=norm_df,
             v_ref_1m=self._v_ref_cache.get(cc),
+            is_nxt=is_nxt,
             now_ts=now_ts,
             enforce_min_turnover=False,
             mutate_state=False,
@@ -1371,6 +1532,10 @@ class Scalp120tBot:
         live_ticks = int(metrics.get("live_ticks", 0) or 0)
         history_sec = float(metrics.get("live_coverage_sec", 0.0) or 0.0)
         v_ref_1m = float(metrics.get("v_ref_1m", 0.0) or self._v_ref_cache.get(cc, 20_000_000.0) or 20_000_000.0)
+        net_buy_3m = float(metrics.get("net_buy_3m", 0.0) or 0.0)
+        activity_3m = float(metrics.get("activity_3m", 1.0) or 1.0)
+        ob_pressure = float(metrics.get("ob_pressure", 0.0) or 0.0)
+        ask_depletion = float(metrics.get("ask_depletion", 0.0) or 0.0)
 
         st = self.strength_engine._states.get(cc)
         if st is not None:
@@ -1394,28 +1559,34 @@ class Scalp120tBot:
         d5_score = float(cand.get("daily_5line_score", 0.0) or 0.0)
         leader_score = float(cand.get("leader_score", 0.0) or 0.0)
         last_seen = float(cand.get("last_seen", 0.0) or 0.0)
+        cur_price = float(self._live_prices.get(cc, 0.0) or cand.get("price", 0.0) or 0.0)
+        q_metrics = self._compute_momentum_quality_metrics(cc, price=cur_price, df_1m=norm_df, metrics=metrics, now_dt=dt_now)
 
         if rvp_valid:
             flow_score = rvp_60s + (20.0 if rvp_60s >= 80.0 else 0.0) + 0.15 * max(0.0, rvp_180s - 100.0)
+            if rvp_60s >= 105.0 and net_buy_3m > 0.0:
+                flow_score += min(35.0, max(0.0, activity_3m - 0.8) * 18.0)
+                flow_score += min(25.0, (net_buy_3m / max(10_000_000.0, v_ref_1m * 0.5)) * 12.0)
         elif v_60 > 0.0 or live_ticks > 0:
             warm_turnover_bonus = min(30.0, (v_60 / max(1.0, v_ref_1m)) * 30.0) if v_60 > 0 else 0.0
             flow_score = (0.65 * rvp_60s if rvp_60s > 0 else 0.0) + warm_turnover_bonus
         else:
             flow_score = 0.0
 
-        micro_bonus = max(0.0, imbalance) * 20.0
+        micro_bonus = max(0.0, imbalance) * 20.0 + (ask_depletion * 15.0) + max(0.0, ob_pressure) * 10.0
         if ob_age_sec is not None and float(ob_age_sec) <= 5.0 and ob_ratio > 1.0:
             micro_bonus += min(20.0, (ob_ratio - 1.0) * 10.0)
 
+        quality_bonus = float(q_metrics["quality_score"]) * 0.85
         accel_score = min(accel_3s, 60.0) * 1.5
         prior_score = (tier_rank * 25.0) + (d5_score * 5.0) + (leader_score * 0.5)
-        raw_score = flow_score + accel_score + micro_bonus + prior_score
+        raw_score = flow_score + accel_score + micro_bonus + quality_bonus + prior_score
         effective_score = (raw_score * 1.08 + 2.0) if (cc in prev_top5_set) else raw_score
 
         return {
             "code": cc,
             "name": str(cand.get("name") or self._name_cache.get(cc) or cc),
-            "price": float(self._live_prices.get(cc, 0.0) or cand.get("price", 0.0) or 0.0),
+            "price": cur_price,
             "raw_strength_score": round(raw_score, 2),
             "effective_score": round(effective_score, 2),
             "strength_score": round(raw_score, 2),
@@ -1427,6 +1598,14 @@ class Scalp120tBot:
             "v_60": round(v_60, 1),
             "imbalance": round(imbalance, 4),
             "ob_ratio": round(ob_ratio, 3),
+            "ob_pressure": round(ob_pressure, 3),
+            "ask_depletion": round(ask_depletion, 3),
+            "net_buy_3m": round(net_buy_3m, 1),
+            "activity_3m": round(activity_3m, 3),
+            "quality_score": q_metrics["quality_score"],
+            "close_pos_5m": q_metrics["close_pos_5m"],
+            "range_5m": q_metrics["range_5m"],
+            "is_high_breakout": q_metrics["is_high_breakout"],
             "v_ref_1m": round(v_ref_1m, 1),
             "history_sec": round(history_sec, 1),
             "catalyst_tier": str(cand.get("catalyst_tier", "BASE") or "BASE"),
@@ -1560,7 +1739,7 @@ class Scalp120tBot:
 
         if should_log:
             summary = " | ".join(
-                f"{p['rank']}.{p['name']}({p['code']} RVP:{p['rvp_60s']:.0f}%{'*' if p['rvp_valid'] else '~'} A3s:{p['accel_3s']:.0f})"
+                f"{p['rank']}.{p['name']}({p['code']} RVP:{p['rvp_60s']:.0f}%{'*' if p['rvp_valid'] else '~'} A3s:{p['accel_3s']:.0f} Q:{p.get('quality_score', 0):.0f})"
                 for p in top5_list
             )
             logger.info(f"📊 [실시간 체결강도 Top 5] (감시풀 {len(watch_pool)}종목) {summary}")
@@ -1896,7 +2075,7 @@ class Scalp120tBot:
             "time": time_hhmmss,
         }
         v_ref = float(self._v_ref_cache.get(cc, 20_000_000.0))
-        is_nxt = str(tick_data.get("exchange", "KRX")).upper() == "NXT"
+        is_nxt = self._is_nxt_session(dt, tick_exchange=tick_data.get("exchange"))
         self.strength_engine.on_tick(tick_for_engines, v_ref_1m=v_ref, now_ts=ts, is_nxt=is_nxt)
         self._run_accel_process_tick(tick_for_engines)
 
@@ -1964,6 +2143,11 @@ class Scalp120tBot:
             ask1=_abs_float(ob_data.get("ask1", 0.0)),
             bid1=_abs_float(ob_data.get("bid1", 0.0)),
             now_ts=ts,
+            ask1_vol=_abs_float(ob_data.get("ask1_vol", 0.0)),
+            bid1_vol=_abs_float(ob_data.get("bid1_vol", 0.0)),
+            total_ask_vol=_abs_float(ob_data.get("total_ask_vol", 0.0)),
+            total_bid_vol=_abs_float(ob_data.get("total_bid_vol", 0.0)),
+            is_nxt=self._is_nxt_session(dt, tick_exchange=ob_data.get("exchange")),
         )
 
     def _start_ws_daemon(self) -> None:
@@ -2062,7 +2246,11 @@ class Scalp120tBot:
         if ticks:
             ts = now_dt.timestamp() if now_dt else time.time()
             self.strength_engine.seed_from_ka10003(
-                cc, ticks, v_ref_1m=float(self._v_ref_cache.get(cc, 20_000_000.0)), now_ts=ts
+                cc,
+                ticks,
+                v_ref_1m=float(self._v_ref_cache.get(cc, 20_000_000.0)),
+                now_ts=ts,
+                is_nxt=self._is_nxt_session(now_dt),
             )
             self._ka10003_seeded.add(cc)
 
@@ -2294,15 +2482,17 @@ class Scalp120tBot:
                 # 15:30~15:40 애프터 전환 휴지기 동안 발생한 공백은 유동성 정체 시간에서 제외
                 last_bar_ts = max(last_bar_ts, after_open_ts)
 
+            is_nxt_evict = self._is_nxt_session(now)
             metrics = self.strength_engine.evaluate_entry_strength(
                 cc,
                 df_1m=None,
                 v_ref_1m=self._v_ref_cache.get(cc),
+                is_nxt=is_nxt_evict,
                 now_ts=ts,
                 enforce_min_turnover=False,
                 mutate_state=False,
             )
-            _, _, _, rho_t = get_session_info(ts)
+            _, _, _, rho_t = get_session_info(ts, is_nxt=is_nxt_evict)
             v_3m = float(metrics.get("v_3m", 0.0) or 0.0)
             act_3m = float(metrics.get("activity_3m", 0.0) or 0.0)
             rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
@@ -2700,12 +2890,15 @@ class Scalp120tBot:
         df_1m: Optional[pd.DataFrame],
         now_ts: Optional[float] = None,
         min_rvp_override: Optional[float] = None,
+        is_nxt: Optional[bool] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """
-        필터 3: ExecutionStrengthEngine rvp_60s >= min_rvp AND TickAccelerationEngine 3초 가속도 기준 충족.
+        필터 3: ExecutionStrengthEngine rvp_60s >= min_rvp, 최소 실거래대금(1주 분할 스푸핑 차단),
+        AND (3초 가속도 충족 OR 큰손 블록 순매수 예외).
         """
         cc = normalize_code(code)
         ts = float(now_ts if now_ts is not None else time.time())
+        nxt_flag = bool(is_nxt) if is_nxt is not None else self._is_nxt_session(datetime.fromtimestamp(ts))
         norm_df_1m = _normalize_candle_df(df_1m)
         if norm_df_1m is not None and not norm_df_1m.empty:
             self._update_v_ref_cache_from_df(cc, norm_df_1m)
@@ -2713,16 +2906,39 @@ class Scalp120tBot:
             cc,
             df_1m=norm_df_1m,
             v_ref_1m=self._v_ref_cache.get(cc),
+            is_nxt=nxt_flag,
             now_ts=ts,
             enforce_min_turnover=False,
             mutate_state=False,
         )
         rvp_60s = float(metrics.get("rvp_60s", 0.0) or 0.0)
+        rvp_180s = float(metrics.get("rvp_180s", rvp_60s) or rvp_60s)
         rvp_valid = bool(metrics.get("rvp_valid", False))
+        has_flow_detail = ("v_3m" in metrics) and ("net_buy_3m" in metrics)
+        v_3m = float(metrics.get("v_3m", 0.0) or 0.0)
+        net_buy_3m = float(metrics.get("net_buy_3m", 0.0) or 0.0)
+        close_pos_5m = float(metrics.get("close_pos_5m", 0.5) or 0.5)
+        range_5m = float(metrics.get("range_5m", 0.0) or 0.0)
         accel_3s = self._prune_and_get_accel_3s(cc)
         req_rvp = float(min_rvp_override if min_rvp_override is not None else self.min_rvp_60s)
 
+        _, _, _, sess_rho = get_session_info(ts, is_nxt=nxt_flag)
+        sess_s = 0.2 if nxt_flag else max(0.2, min(1.0, float(sess_rho)))
+        v_3m_floor = self.min_v_3m_anti_spoof_won * sess_s
+
+        spoof_blocked = False
+        net_sell_blocked = False
+        fail_reasons: List[str] = []
+        if has_flow_detail:
+            if self.min_v_3m_anti_spoof_won > 0.0 and v_3m < v_3m_floor:
+                spoof_blocked = True
+                fail_reasons.append(f"3분거래대금미달({v_3m/1e6:.1f}M<{v_3m_floor/1e6:.1f}M)")
+            if net_buy_3m <= 0.0:
+                net_sell_blocked = True
+                fail_reasons.append(f"3분순매수음전({net_buy_3m/1e6:+.1f}M)")
+
         accel_combo_used = False
+        block_buy_used = False
         accel_ok = accel_3s >= float(self.min_accel_3s)
         if not accel_ok:
             if self.min_accel_3s >= MIN_TICK_COUNT_3S:
@@ -2736,7 +2952,35 @@ class Scalp120tBot:
                     accel_ok = True
                     accel_combo_used = True
 
-        passed = bool(rvp_valid and rvp_60s >= req_rvp and accel_ok)
+        if not accel_ok and has_flow_detail and self.block_buy_min_net_won > 0.0:
+            block_net_req = self.block_buy_min_net_won * sess_s
+            box_shape_ok = (range_5m <= 0.05) or (close_pos_5m >= 0.55)
+            if (
+                rvp_valid
+                and rvp_60s >= max(req_rvp, 140.0)
+                and rvp_60s >= (rvp_180s * 0.98)
+                and net_buy_3m >= block_net_req
+                and box_shape_ok
+            ):
+                accel_ok = True
+                block_buy_used = True
+
+        passed = bool(
+            rvp_valid
+            and rvp_60s >= req_rvp
+            and accel_ok
+            and (not spoof_blocked)
+            and (not net_sell_blocked)
+        )
+        if not passed:
+            if not rvp_valid:
+                fail_reasons.append(f"rvp_valid=False({metrics.get('reason') or '워밍업미달'})")
+            if rvp_60s < req_rvp:
+                fail_reasons.append(f"rvp60={rvp_60s:.1f}%<{req_rvp:.0f}%")
+            if not accel_ok:
+                fail_reasons.append(
+                    f"accel3s={accel_3s:.1f}<{self.min_accel_3s}(rvp60={rvp_60s:.1f}%,net3m={net_buy_3m/1e6:+.1f}M)"
+                )
         info = {
             **metrics,
             "rvp_60s": round(rvp_60s, 2),
@@ -2744,6 +2988,10 @@ class Scalp120tBot:
             "min_rvp_60s": req_rvp,
             "min_accel_3s": self.min_accel_3s,
             "accel_combo_used": accel_combo_used,
+            "block_buy_used": block_buy_used,
+            "spoof_blocked": spoof_blocked,
+            "net_sell_blocked": net_sell_blocked,
+            "fail_reason": ", ".join(fail_reasons) if not passed else "OK",
             "filter3_passed": passed,
         }
         return passed, info
@@ -3011,11 +3259,15 @@ class Scalp120tBot:
         # 1) 과열 기준 정리: VWAP 대비 기본 +5.0%만 유지 (오후장 WMA60 +1.5% / 5분저점 +3.5% 감축 제거)
         is_afternoon_breaking = win_reason == "BREAKING_WINDOW"
         is_lunch = dtime(11, 30, 0) <= now.time() < dtime(13, 30, 0)
+        nxt_flag = self._is_nxt_session(now)
+        is_late_power_window = now.time() >= self.late_session_start_time
         eff_min_rvp = (
             max(self.min_rvp_60s, 115.0 if is_lunch else 120.0)
             if is_afternoon_breaking
             else self.min_rvp_60s
         )
+        if is_late_power_window:
+            eff_min_rvp = max(eff_min_rvp, self.late_min_rvp_60s)
 
         vwap_val, ma60_val, low_5m_val = self._compute_overheat_metrics(
             cc, df_120t=df_120t, df_1m=df_1m, now_dt=now, now_ts=ts
@@ -3072,12 +3324,12 @@ class Scalp120tBot:
 
         trigger_tag = f2_msg
 
-        # 4) 필터 3: 최소 수급(RVP60 + 3초가속) 유지
+        # 4) 필터 3: 최소 수급(RVP60 + 실거래대금 + 3초가속/블록매수 예외)
         f3_ok, f3_info = self.check_order_flow_and_accel(
-            cc, df_1m=df_1m, now_ts=ts, min_rvp_override=eff_min_rvp
+            cc, df_1m=df_1m, now_ts=ts, min_rvp_override=eff_min_rvp, is_nxt=nxt_flag
         )
         if not f3_ok:
-            f3_msg = (
+            f3_msg = f3_info.get("fail_reason") or (
                 f"rvp_valid={f3_info.get('rvp_valid')}, "
                 f"rvp60={f3_info.get('rvp_60s')}%<{eff_min_rvp}%, "
                 f"accel3s={f3_info.get('accel_3s')}<{self.min_accel_3s}"
@@ -3088,6 +3340,51 @@ class Scalp120tBot:
                 "code": cc,
                 "reason": f"[필터3 미달] {f3_msg}",
             }
+
+        # 4.5) 모멘텀 품질 점수화 & 14:00 이후 슈퍼파워 게이트(압도적 수급+윗꼬리 없는 돌파만 허용)
+        q_metrics = self._compute_momentum_quality_metrics(
+            cc, price=price, df_1m=df_1m, metrics=f3_info, now_dt=now
+        )
+        if is_late_power_window:
+            _, _, _, sess_rho = get_session_info(ts, is_nxt=nxt_flag)
+            sess_s = 0.2 if nxt_flag else max(0.2, min(1.0, float(sess_rho)))
+            req_net_won = self.late_min_net_buy_3m_won * sess_s
+            act_3m = float(f3_info.get("activity_3m", 0.0) or 0.0)
+            net_3m = float(f3_info.get("net_buy_3m", 0.0) or 0.0)
+            rvp_60 = float(f3_info.get("rvp_60s", 0.0) or 0.0)
+            rvp_180 = float(f3_info.get("rvp_180s", 0.0) or 0.0)
+            cpos_5m = float(q_metrics.get("close_pos_5m", 0.0) or 0.0)
+            rng_5m = float(q_metrics.get("range_5m", 0.0) or 0.0)
+            q_score = float(q_metrics.get("quality_score", 0.0) or 0.0)
+            brk_ok = bool(q_metrics.get("is_high_breakout", False))
+            shape_ok = bool(q_metrics.get("has_candle_shape", False))
+
+            late_fails: List[str] = []
+            if rvp_180 < 130.0 or rvp_60 < rvp_180 * 0.98:
+                late_fails.append(f"RVP180추세({rvp_60:.0f}%/{rvp_180:.0f}%)")
+            if act_3m < self.late_min_activity_3m:
+                late_fails.append(f"거래강도배율({act_3m:.2f}x<{self.late_min_activity_3m:.1f}x)")
+            if net_3m < req_net_won:
+                late_fails.append(f"3분순매수({net_3m/1e6:+.1f}M<{req_net_won/1e6:.1f}M)")
+            if not shape_ok or rng_5m < 0.7 or cpos_5m < self.late_min_close_pos_5m:
+                late_fails.append(
+                    f"5분박스상단(폭{rng_5m:.2f}%/위치{cpos_5m:.2f}<{self.late_min_close_pos_5m:.2f})"
+                )
+            if not brk_ok:
+                late_fails.append(f"전고돌파미달(현재:{price:,.0f}<전고:{q_metrics.get('prior_high', 0):,.0f})")
+            if q_score < self.late_min_quality_score:
+                late_fails.append(f"모멘텀품질({q_score:.1f}<{self.late_min_quality_score:.0f})")
+
+            if late_fails:
+                super_msg = "오후장 슈퍼파워 미달(" + ", ".join(late_fails) + ")"
+                self._log_filter_reject(cc, name, "필터4 오후장슈퍼파워", super_msg, now_ts=ts)
+                return {
+                    "should_buy": False,
+                    "code": cc,
+                    "quality_score": q_score,
+                    "close_pos_5m": cpos_5m,
+                    "reason": f"[필터4 오후장슈퍼파워] {super_msg}",
+                }
 
         # 5) 현실적 손익비 체크: 1차 목표(기준선)까지 최소 +0.4% 미만이면 패스
         base_line, base_src, whale_line, whale_src = self.extract_entry_target_lines(
@@ -3128,10 +3425,20 @@ class Scalp120tBot:
             "entry_gc_key": entry_gc_key,
             "rvp_60s": f3_info.get("rvp_60s"),
             "accel_3s": f3_info.get("accel_3s"),
+            "block_buy_used": f3_info.get("block_buy_used", False),
+            "activity_3m": f3_info.get("activity_3m"),
+            "net_buy_3m": f3_info.get("net_buy_3m"),
+            "quality_score": q_metrics.get("quality_score"),
+            "close_pos_5m": q_metrics.get("close_pos_5m"),
+            "range_5m": q_metrics.get("range_5m"),
+            "is_high_breakout": q_metrics.get("is_high_breakout"),
+            "ask_depletion": q_metrics.get("ask_depletion"),
+            "ob_pressure": q_metrics.get("ob_pressure"),
             "filter_msg": trigger_tag,
             "reason": (
                 f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / "
-                f"3초가속={f3_info.get('accel_3s')} | {target_note} | 손절선:{entry_stop_price:,.0f}원"
+                f"3초가속={f3_info.get('accel_3s')} / 품질={q_metrics.get('quality_score')} | "
+                f"{target_note} | 손절선:{entry_stop_price:,.0f}원"
             ),
         }
 

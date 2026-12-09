@@ -2481,6 +2481,267 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(seen_times[0].hour, 15)
             self.assertEqual(seen_times[1].hour, 16)
 
+    def test_30_momentum_quality_0d_depth_block_buy_and_post_1400_strict_gate(self):
+        import asyncio
+        import json as _json
+        import sys as _sys
+        if os.path.join(PROJECT_ROOT, "real trading") not in _sys.path:
+            _sys.path.insert(0, os.path.join(PROJECT_ROOT, "real trading"))
+        from websocket_client import KiwoomWebSocketClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI()
+            bot = self._new_bot(
+                tmp,
+                api=api,
+                dry_run=True,
+                enable_market_filter=False,
+                min_accel_3s=12,
+                min_rvp_60s=115.0,
+            )
+
+            # 1) WS 0D 호가잔량 깊이(ask1_vol/bid1_vol/total_ask_vol/total_bid_vol) 파싱 -> 매도벽 소진 추적
+            ws = KiwoomWebSocketClient(
+                target_condition_name="Traiding",
+                on_insert=lambda *a, **k: None,
+                on_delete=lambda *a, **k: None,
+                on_orderbook=lambda d: bot.on_orderbook(
+                    d,
+                    now_dt=datetime(2026, 12, 9, 17, 30, 5),
+                    now_ts=datetime(2026, 12, 9, 17, 30, 5).timestamp(),
+                ),
+            )
+            frames = [
+                _json.dumps({
+                    "trnm": "REAL",
+                    "data": [{
+                        "name": "주식호가잔량",
+                        "item": "0039P0_NX",
+                        "values": {
+                            "9001": "0039P0_NX", "41": "+10050", "51": "+10000",
+                            "61": "10000", "71": "3000", "121": "40000", "125": "35000",
+                        },
+                    }],
+                }),
+                _json.dumps({
+                    "trnm": "REAL",
+                    "data": [{
+                        "name": "주식호가잔량",
+                        "item": "0039P0_NX",
+                        "values": {
+                            "9001": "0039P0_NX", "41": "+10050", "51": "+10000",
+                            "61": "1000", "71": "9000", "121": "31000", "125": "65000",
+                        },
+                    }],
+                }),
+                _json.dumps({
+                    "trnm": "REAL",
+                    "data": [{
+                        "name": "주식호가잔량",
+                        "item": "0039P0_NX",
+                        "values": {
+                            "9001": "0039P0_NX", "41": "+10100", "51": "+10050",
+                            "61": "2000", "71": "8000", "121": "29000", "125": "72000",
+                        },
+                    }],
+                }),
+            ]
+
+            class _FakeWS:
+                def __init__(self, msgs):
+                    self._msgs = list(msgs)
+
+                async def recv(self):
+                    if self._msgs:
+                        return self._msgs.pop(0)
+                    ws.keep_running = False
+                    ws.connected = False
+                    return _json.dumps({"trnm": "NOOP"})
+
+            ws.connected = True
+            ws.keep_running = True
+            ws.websocket = _FakeWS(frames)
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(ws.receive_messages())
+            finally:
+                loop.close()
+
+            cached_ob = ws._last_orderbook[("0039P0", "NXT")]
+            self.assertEqual(cached_ob["ask1_vol"], 2000)
+            self.assertEqual(cached_ob["bid1_vol"], 8000)
+            self.assertEqual(cached_ob["total_ask_vol"], 29000)
+            self.assertEqual(cached_ob["total_bid_vol"], 72000)
+
+            # 2) NXT 시간대(17:30) 틱 주입 시 exchange 미기재여도 NXT 세션과 축소 c0가 정확히 적용됨을 검증
+            t_nxt = datetime(2026, 12, 9, 17, 30, 5)
+            bot.on_condition_insert("0039P0", "Traiding", price_hint=10100.0, name_hint="매드업", now_dt=t_nxt, now_ts=t_nxt.timestamp())
+            bot._v_ref_cache["0039P0"] = 5_000_000.0
+            for i in range(6):
+                t_i = t_nxt - timedelta(seconds=35 - i * 7)
+                bot.on_real_tick({
+                    "code": "0039P0",
+                    "price": 10050.0 + i * 10.0,
+                    "qty": 500,
+                    "raw_15": "+500",
+                    "accum_volume": 10000 + i * 500,
+                    "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp())
+            m_nxt = bot.strength_engine.evaluate_entry_strength(
+                "0039P0", df_1m=None, v_ref_1m=5_000_000.0, is_nxt=True, now_ts=t_nxt.timestamp(), mutate_state=False
+            )
+            self.assertIn("NXT_", bot.strength_engine.get_state("0039P0").session_key)
+            self.assertGreaterEqual(m_nxt["c0"], 1_000_000.0)
+            self.assertLess(m_nxt["c0"], 2_000_000.0)
+            self.assertGreater(m_nxt["ask_depletion"], 0.3)
+            self.assertGreater(m_nxt["ob_pressure"], 0.2)
+
+            # 3) 1주 분할 틱 스푸핑 차단 vs 큰손 블록매수 예외 통과
+            t_krx = datetime(2026, 12, 9, 9, 45, 0)
+            bot._v_ref_cache["111110"] = 5_000_000.0
+            for i in range(36):
+                t_i = t_krx - timedelta(seconds=35) if i == 0 else t_krx - timedelta(seconds=1, microseconds=i * 1000)
+                bot.on_real_tick({
+                    "code": "111110", "exchange": "KRX", "price": 10000.0, "qty": 1,
+                    "raw_15": "+1", "accum_volume": 1000 + i, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + i * 0.01)
+            f3_spoof_ok, f3_spoof_info = bot.check_order_flow_and_accel("111110", df_1m=None, now_ts=t_krx.timestamp() + 1.0, is_nxt=False)
+            self.assertFalse(f3_spoof_ok)
+            self.assertTrue(f3_spoof_info["spoof_blocked"])
+
+            bot._v_ref_cache["222220"] = 10_000_000.0
+            for i, dt_off in enumerate((35, 25, 18, 10, 1)):
+                t_i = t_krx - timedelta(seconds=dt_off)
+                bot.on_real_tick({
+                    "code": "222220", "exchange": "KRX", "price": 10000.0 + i * 20.0, "qty": 1500,
+                    "raw_15": "+1500", "accum_volume": 20000 + i * 1500, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp())
+            f3_blk_ok, f3_blk_info = bot.check_order_flow_and_accel("222220", df_1m=None, now_ts=t_krx.timestamp(), is_nxt=False)
+            self.assertTrue(f3_blk_ok, f3_blk_info)
+            self.assertTrue(f3_blk_info["block_buy_used"])
+            self.assertLess(f3_blk_info["accel_3s"], 12.0)
+
+            # 4) Top 5 순위: 깔끔한 전고돌파 + 윗꼬리 없는 상단70%+ 주도주(005930)가 허수 횡보 틱폭발주(000660)를 제치고 1위 차지
+            bot.on_condition_insert("005930", "Traiding", price_hint=10300.0, name_hint="깔끔주도주", now_dt=t_krx, now_ts=t_krx.timestamp())
+            bot.on_condition_insert("000660", "Traiding", price_hint=10010.0, name_hint="횡보틱허수주", now_dt=t_krx, now_ts=t_krx.timestamp())
+            times_1m = pd.date_range("2026-12-09 09:30:00", periods=16, freq="1min")
+            api.m1_dfs["005930"] = pd.DataFrame({
+                "open":   [10000.0]*12 + [10020.0, 10090.0, 10160.0, 10240.0],
+                "high":   [10080.0]*12 + [10100.0, 10170.0, 10250.0, 10310.0],
+                "low":    [9980.0]*12  + [10010.0, 10080.0, 10150.0, 10230.0],
+                "close":  [10050.0]*12 + [10090.0, 10160.0, 10240.0, 10305.0],
+                "volume": [1000]*12    + [2500, 2600, 2800, 3000],
+            }, index=times_1m)
+            api.m1_dfs["000660"] = pd.DataFrame({
+                "open":   [10200.0]*12 + [10010.0, 10030.0, 10020.0, 10010.0],
+                "high":   [10250.0]*12 + [10140.0, 10150.0, 10140.0, 10120.0],  # 긴 윗꼬리 + 전고(10250) 하회
+                "low":    [9960.0]*12  + [9980.0, 9980.0, 9980.0, 9980.0],
+                "close":  [10020.0]*12 + [10005.0, 10010.0, 10005.0, 10005.0],
+                "volume": [2000]*12    + [2000, 2000, 2000, 2000],
+            }, index=times_1m)
+            for idx_t in range(15):
+                t_i = t_krx - timedelta(seconds=35 if idx_t == 0 else 1)
+                bot.on_real_tick({
+                    "code": "005930", "exchange": "KRX", "price": 10305.0, "qty": 600,
+                    "raw_15": "+600", "accum_volume": 50000 + idx_t * 600, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + idx_t * 0.02)
+            for idx_t in range(28):
+                t_i = t_krx - timedelta(seconds=35 if idx_t == 0 else 1)
+                bot.on_real_tick({
+                    "code": "000660", "exchange": "KRX", "price": 10005.0, "qty": 320,
+                    "raw_15": "+320", "accum_volume": 60000 + idx_t * 320, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + idx_t * 0.02)
+
+            top5 = bot.refresh_watch_pool_strength(now_dt=t_krx + timedelta(seconds=1), now_ts=t_krx.timestamp() + 1.0, allow_rest_seed=True)
+            top5_map = {p["code"]: p for p in top5}
+            self.assertEqual(top5[0]["code"], "005930", top5)
+            self.assertGreater(top5_map["005930"]["quality_score"], 55.0)
+            self.assertLess(top5_map["000660"]["quality_score"], 30.0)
+
+            # 5) 14:00 이후 엄격 슈퍼파워 게이트: 보통 수급/윗꼬리 종목 차단 vs 압도적 수급+전고돌파+70%+상단만 허용
+            df_2m = _make_gate_above_df(n=40, gate_base=10660.0, final_price=10305.0, freq="2min")
+            df_daily = _make_gate_above_df(n=40, gate_base=10660.0, final_price=10305.0, freq="1D")
+            df_120t = pd.DataFrame({
+                "time": [f"20261209{1400 + i:02d}00" for i in range(12)],
+                "open": [10000.0]*12,
+                "high": [10320.0]*12,
+                "low": [9970.0]*12,
+                "close": [10000.0]*8 + [9990.0, 9980.0, 9990.0, 10305.0],
+                "volume": [500]*12,
+            })
+
+            t_1415 = datetime(2026, 12, 9, 14, 15, 0)
+            bot.on_condition_insert("333330", "Traiding", price_hint=10305.0, name_hint="오후보통주", now_dt=t_1415, now_ts=t_1415.timestamp())
+            bot._v_ref_cache["333330"] = 20_000_000.0
+            df_1m_1415_ok = pd.DataFrame({
+                "open":   [10000.0]*12 + [10020.0, 10090.0, 10160.0, 10240.0],
+                "high":   [10080.0]*12 + [10100.0, 10170.0, 10250.0, 10310.0],
+                "low":    [9980.0]*12  + [10010.0, 10080.0, 10150.0, 10230.0],
+                "close":  [10050.0]*12 + [10090.0, 10160.0, 10240.0, 10305.0],
+                "volume": [1000]*12    + [2000, 2200, 2500, 3000],
+            }, index=pd.date_range("2026-12-09 14:00:00", periods=16, freq="1min"))
+
+            # 5a) 14:15 보통 RVP (~143%) -> 필터3에서 180% 기준 미달로 거부
+            for i in range(15):
+                t_i = t_1415 - timedelta(seconds=35 if i == 0 else 1)
+                is_b = i < 9
+                bot.on_real_tick({
+                    "code": "333330", "exchange": "KRX", "price": 10305.0, "qty": 300,
+                    "raw_15": "+300" if is_b else "-300",
+                    "accum_volume": 30000 + i * 300, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + i * 0.02)
+            r_1415_weak = bot.evaluate_entry_candidate(
+                "333330", "오후보통주", 10305.0, df_120t, df_2m, df_daily, df_1m_1415_ok,
+                now_dt=t_1415, now_ts=t_1415.timestamp() + 0.5,
+            )
+            self.assertFalse(r_1415_weak["should_buy"], r_1415_weak)
+            self.assertIn("필터3 미달", r_1415_weak["reason"])
+
+            # 5b) 14:15 RVP >= 200% & 1억 순매수지만, 윗꼬리(close_pos_5m < 0.70)·전고 미돌파 -> 필터4 오후장슈퍼파워 거부
+            df_2m_wick = _make_gate_above_df(n=40, gate_base=10460.0, final_price=10120.0, freq="2min")
+            df_daily_wick = _make_gate_above_df(n=40, gate_base=10460.0, final_price=10120.0, freq="1D")
+            bot.on_condition_insert("444440", "Traiding", price_hint=10120.0, name_hint="오후윗꼬리주", now_dt=t_1415, now_ts=t_1415.timestamp())
+            bot._v_ref_cache["444440"] = 20_000_000.0
+            df_1m_1415_wick = pd.DataFrame({
+                "open":   [10050.0]*12 + [10050.0, 10060.0, 10070.0, 10060.0],
+                "high":   [10350.0]*12 + [10290.0, 10300.0, 10280.0, 10300.0],
+                "low":    [9980.0]*12  + [10040.0, 10040.0, 10050.0, 10040.0],
+                "close":  [10080.0]*12 + [10100.0, 10110.0, 10100.0, 10100.0],
+                "volume": [1000]*12    + [2000, 2000, 2000, 2000],
+            }, index=pd.date_range("2026-12-09 14:00:00", periods=16, freq="1min"))
+            df_120t_wick = df_120t.copy()
+            df_120t_wick["close"] = [10000.0]*8 + [9990.0, 9980.0, 9990.0, 10120.0]
+            for i in range(18):
+                t_i = t_1415 - timedelta(seconds=35 if i == 0 else 1)
+                bot.on_real_tick({
+                    "code": "444440", "exchange": "KRX", "price": 10120.0, "qty": 600,
+                    "raw_15": "+600", "accum_volume": 40000 + i * 600, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + i * 0.02)
+            r_1415_wick = bot.evaluate_entry_candidate(
+                "444440", "오후윗꼬리주", 10120.0, df_120t_wick, df_2m_wick, df_daily_wick, df_1m_1415_wick,
+                now_dt=t_1415, now_ts=t_1415.timestamp() + 0.5,
+            )
+            self.assertFalse(r_1415_wick["should_buy"], r_1415_wick)
+            self.assertIn("필터4 오후장슈퍼파워", r_1415_wick["reason"])
+
+            # 5c) 14:15 압도적 슈퍼파워(RVP>=180%, 거래배율>=2.0x, 5천만+ 순매수, 5분박스70%+, 전고돌파, 품질>=55) -> 진입 승인
+            bot.on_condition_insert("555550", "Traiding", price_hint=10305.0, name_hint="오후슈퍼리더", now_dt=t_1415, now_ts=t_1415.timestamp())
+            bot._v_ref_cache["555550"] = 20_000_000.0
+            for i in range(20):
+                t_i = t_1415 - timedelta(seconds=35 if i == 0 else 1)
+                bot.on_real_tick({
+                    "code": "555550", "exchange": "KRX", "price": 10305.0, "qty": 650,
+                    "raw_15": "+650", "accum_volume": 70000 + i * 650, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + i * 0.02)
+            r_1415_super = bot.evaluate_entry_candidate(
+                "555550", "오후슈퍼리더", 10305.0, df_120t, df_2m, df_daily, df_1m_1415_ok,
+                now_dt=t_1415, now_ts=t_1415.timestamp() + 0.5,
+            )
+            self.assertTrue(r_1415_super["should_buy"], r_1415_super)
+            self.assertGreaterEqual(r_1415_super["quality_score"], 55.0)
+            self.assertGreaterEqual(r_1415_super["close_pos_5m"], 0.70)
+            self.assertTrue(r_1415_super["is_high_breakout"])
+
 
 if __name__ == "__main__":
     unittest.main()
