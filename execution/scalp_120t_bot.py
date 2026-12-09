@@ -113,11 +113,13 @@ MARKET_INDEX_PROXIES: Dict[str, str] = {
 MARKET_INDEX_PROXY_CODES: Tuple[str, str] = ("122630", "233740")
 MARKET_INDEX_PROXY_SET: Set[str] = set(MARKET_INDEX_PROXY_CODES)
 
-DEFAULT_ENTRY_START = dtime(9, 3, 0)
-DEFAULT_ENTRY_END = dtime(10, 30, 0)
+DEFAULT_ENTRY_START = dtime(8, 0, 0)
+DEFAULT_ENTRY_END = dtime(20, 0, 0)
 DEFAULT_EVICTION_START = dtime(10, 0, 0)
-DEFAULT_BREAKING_ENTRY_END = dtime(14, 20, 0)
-FORCE_EXIT_TIME = dtime(15, 15, 0)
+DEFAULT_BREAKING_ENTRY_END = dtime(20, 0, 0)
+DEFAULT_FORCE_EXIT_TIME = dtime(19, 59, 0)
+FORCE_EXIT_TIME = DEFAULT_FORCE_EXIT_TIME
+DEFAULT_LOOP_END = dtime(20, 5, 0)
 
 REST_QUIET_MORNING = (dtime(9, 0, 0), dtime(9, 2, 0))
 REST_QUIET_AFTER = (dtime(15, 30, 0), dtime(15, 45, 0))
@@ -735,6 +737,8 @@ class Scalp120tBot:
         entry_start_time: Any = DEFAULT_ENTRY_START,
         entry_end_time: Any = DEFAULT_ENTRY_END,
         breaking_entry_end_time: Any = DEFAULT_BREAKING_ENTRY_END,
+        force_exit_time: Any = DEFAULT_FORCE_EXIT_TIME,
+        loop_end_time: Any = DEFAULT_LOOP_END,
         allow_live_breaking: bool = False,
         enable_discovery_worker: bool = False,
         eviction_start_time: Any = DEFAULT_EVICTION_START,
@@ -790,6 +794,8 @@ class Scalp120tBot:
         self.entry_start_time = parse_hhmm_time(entry_start_time, DEFAULT_ENTRY_START)
         self.entry_end_time = parse_hhmm_time(entry_end_time, DEFAULT_ENTRY_END)
         self.breaking_entry_end_time = parse_hhmm_time(breaking_entry_end_time, DEFAULT_BREAKING_ENTRY_END)
+        self.force_exit_time = parse_hhmm_time(force_exit_time, DEFAULT_FORCE_EXIT_TIME)
+        self.loop_end_time = parse_hhmm_time(loop_end_time, DEFAULT_LOOP_END)
         self.allow_live_breaking = bool(allow_live_breaking)
         self.enable_discovery_worker = bool(enable_discovery_worker)
         self.eviction_start_time = parse_hhmm_time(eviction_start_time, DEFAULT_EVICTION_START)
@@ -1165,7 +1171,17 @@ class Scalp120tBot:
                     pass
         return cc
 
-    def _is_holding_ws_subscribed(self, code: str) -> bool:
+    @staticmethod
+    def _get_ws_exchange_hint(now_dt: Optional[datetime] = None) -> str:
+        """08:00~20:00 시간대별 WS(0B/0D) 거래소 세션 힌트(NXT / KRX / AFTER) 반환."""
+        t = (now_dt or datetime.now()).time()
+        if (dtime(8, 0, 0) <= t < dtime(8, 50, 0)) or (dtime(15, 40, 0) <= t < dtime(16, 0, 0)):
+            return "NXT"
+        if dtime(16, 0, 0) <= t < dtime(20, 0, 0):
+            return "AFTER"
+        return "KRX"
+
+    def _is_holding_ws_subscribed(self, code: str, now_dt: Optional[datetime] = None) -> bool:
         """보유 종목이 현재 WS 0B/0D 구독 집합에 실제로 포함되어 있는지 확인."""
         if self.ws_client is None or not getattr(self.ws_client, "connected", True):
             return False
@@ -1173,10 +1189,14 @@ class Scalp120tBot:
         if not cc:
             return False
 
+        expected_ex = self._get_ws_exchange_hint(now_dt=now_dt)
         top10_key = getattr(self.ws_client, "_last_top10_sync_key", None)
         top10_items: Set[str] = set()
+        top10_ex = expected_ex
         if isinstance(top10_key, (tuple, list)) and len(top10_key) >= 1 and isinstance(top10_key[0], (tuple, list, set)):
             top10_items = {normalize_code(str(x)) for x in top10_key[0] if x}
+            if len(top10_key) >= 2 and top10_key[1]:
+                top10_ex = str(top10_key[1]).upper()
 
         focus_ob = getattr(self.ws_client, "_focus_ob_code", None)
         if isinstance(focus_ob, (tuple, list)) and focus_ob:
@@ -1184,7 +1204,7 @@ class Scalp120tBot:
         else:
             focus_code = normalize_code(str(focus_ob or ""))
 
-        if top10_items and cc in top10_items:
+        if top10_items and cc in top10_items and top10_ex == expected_ex:
             if not hasattr(self.ws_client, "subscribe_focus_orderbook_sync") or focus_code == cc:
                 return True
         return False
@@ -1547,7 +1567,7 @@ class Scalp120tBot:
 
         return [dict(p) for p in top5_list]
 
-    def _sync_ws_subscriptions(self) -> None:
+    def _sync_ws_subscriptions(self, now_dt: Optional[datetime] = None) -> None:
         """조건검색 + priority_picks 활성 풀 + 실시간 Top 5 + 지수 프록시(122630/233740) + 보유 포지션에 대해 WS 0B/0D 스트림 동기화."""
         if self.ws_client is None:
             return
@@ -1607,11 +1627,12 @@ class Scalp120tBot:
         if not ordered:
             return
         focus_code = held_code or (top5_codes[0] if top5_codes else (cond_codes[0] if cond_codes else ordered[0]))
+        ex_hint = self._get_ws_exchange_hint(now_dt=now_dt)
         try:
             if hasattr(self.ws_client, "sync_top10_stream_sync"):
-                self.ws_client.sync_top10_stream_sync(ordered[:15], exchange_hint="KRX")
+                self.ws_client.sync_top10_stream_sync(ordered[:15], exchange_hint=ex_hint)
             if focus_code and hasattr(self.ws_client, "subscribe_focus_orderbook_sync"):
-                self.ws_client.subscribe_focus_orderbook_sync(focus_code, exchange_hint="KRX")
+                self.ws_client.subscribe_focus_orderbook_sync(focus_code, exchange_hint=ex_hint)
         except Exception as exc:
             logger.debug(f"WS 0B/0D 구독 동기화 예외: {exc}")
 
@@ -1993,7 +2014,7 @@ class Scalp120tBot:
             try:
                 now_dt = datetime.now()
                 self.refresh_watch_pool_strength(now_dt=now_dt, now_ts=t0, allow_rest_seed=True)
-                self._sync_ws_subscriptions()
+                self._sync_ws_subscriptions(now_dt=now_dt)
             except Exception as exc:
                 logger.debug(f"실시간 Top 5 체결강도 워커 예외: {exc}")
             elapsed = time.time() - t0
@@ -2238,7 +2259,13 @@ class Scalp120tBot:
         pos = self.state.get("position")
         held_code = normalize_code(pos.get("code", "")) if isinstance(pos, dict) else ""
         is_lunch = dtime(11, 30, 0) <= t < dtime(13, 30, 0)
-        stagnation_limit_sec = 240.0 if is_lunch else 180.0
+        is_after = t >= dtime(15, 40, 0)
+        stagnation_limit_sec = 360.0 if is_after else (240.0 if is_lunch else 180.0)
+        after_open_ts = (
+            datetime.combine(now.date(), dtime(15, 40, 0)).timestamp()
+            if is_after
+            else 0.0
+        )
 
         with self._cond_lock:
             candidates: Dict[str, Dict[str, Any]] = {}
@@ -2263,6 +2290,9 @@ class Scalp120tBot:
                 bar_rate = float(info.get("last_120t_rate", 0.0) or 0.0)
             peak_rate = max(float(info.get("peak_120t_rate", 0.0) or 0.0), bar_rate)
             last_bar_ts = float(ts_q[-1]) if (ts_q and len(ts_q) > 0) else first_seen
+            if is_after and after_open_ts > 0 and last_bar_ts < after_open_ts:
+                # 15:30~15:40 애프터 전환 휴지기 동안 발생한 공백은 유동성 정체 시간에서 제외
+                last_bar_ts = max(last_bar_ts, after_open_ts)
 
             metrics = self.strength_engine.evaluate_entry_strength(
                 cc,
@@ -2718,11 +2748,16 @@ class Scalp120tBot:
 
     def is_entry_time_allowed(self, now_t: dtime, is_breaking_catalyst: bool = False) -> Tuple[bool, str]:
         """
-        시간대 게이트:
-          1) 기본 골든타임(entry_start ~ entry_end, 기본 09:03~10:30): 모든 적격 후보 허용
-          2) 10:30 < t <= 14:20 (breaking_entry_end): BREAKING_CATALYST 등급만 조건부 개방
-             (--dry-run 검증 모드에서 기본 활성화, --live는 --allow-live-breaking 명시 시에만 개방)
+        시간대 게이트 (기본 08:00~20:00 전 세션 허용, 단 개장·전환 동시호가 공백 08:50~09:00 / 15:30~15:40 및 force_exit 이후 제외):
+          1) entry_start ~ entry_end: 모든 적격 후보 허용
+          2) entry_end < t <= breaking_entry_end: BREAKING_CATALYST 등급만 조건부 개방
         """
+        if self.entry_start_time < dtime(9, 0, 0) and (dtime(8, 50, 0) <= now_t < dtime(9, 0, 0)):
+            return False, f"개장 동시호가 준비시간({now_t.strftime('%H:%M:%S')})"
+        if self.entry_end_time > dtime(15, 30, 0) and (dtime(15, 30, 0) < now_t < dtime(15, 40, 0)):
+            return False, f"애프터마켓 전환 준비시간({now_t.strftime('%H:%M:%S')})"
+        if self.entry_start_time <= self.force_exit_time <= self.entry_end_time and now_t >= self.force_exit_time:
+            return False, f"강제청산 시간 도달 이후 신규진입 제한({now_t.strftime('%H:%M:%S')})"
         if self.entry_start_time <= now_t <= self.entry_end_time:
             return True, "NORMAL_WINDOW"
         breaking_mode_enabled = bool(self.dry_run or self.allow_live_breaking)
@@ -2731,7 +2766,7 @@ class Scalp120tBot:
             if cum_pct <= -1.5:
                 return False, f"오후장 일손실 안전 상한 도달({cum_pct:+.2f}% <= -1.50%)"
             return True, "BREAKING_WINDOW"
-        return False, f"골든타임 외({now_t.strftime('%H:%M:%S')})"
+        return False, f"진입 허용 시간 외({now_t.strftime('%H:%M:%S')})"
 
     @staticmethod
     def _count_today_120t_bars(df_120t: Optional[pd.DataFrame], today_ymd: str) -> int:
@@ -3170,8 +3205,11 @@ class Scalp120tBot:
                 f"(예산:{budget:,.0f}원, 가용현금:{orderable:,.0f}원, 손절선:{entry_stop_price:,.0f}원) | {sig_reason}"
             )
         else:
+            ex_hint = self._get_ws_exchange_hint(now_dt=now)
+            buy_otype = "00" if ex_hint in ("NXT", "AFTER") else "03"
+            buy_exch = "NXT" if ex_hint == "NXT" else ("SOR" if ex_hint == "AFTER" else "KRX")
             with self._api_lock:
-                ord_no = self.api.place_buy_order(cc, qty, price=int(price), order_type="03", exchange_override="KRX")
+                ord_no = self.api.place_buy_order(cc, qty, price=int(price), order_type=buy_otype, exchange_override=buy_exch)
             if not ord_no:
                 logger.error(f"❌ [LIVE 120틱 매수 실패] {sig_name}({cc}) {qty}주")
                 return None
@@ -3709,11 +3747,11 @@ class Scalp120tBot:
         exit_type = ""
         is_partial = False
 
-        # 1) 15:15:00 이후 오버나잇 금지 강제 청산
-        if now.time() >= FORCE_EXIT_TIME:
+        # 1) 강제청산 시각 이후 오버나잇 금지 강제 청산
+        if now.time() >= self.force_exit_time:
             sell_qty = avail_qty
-            exit_type = "FORCE_EOD_1515"
-            sell_reason = f"🕒 [15:15 오버나잇 금지 강제청산] 잔여 전량 시장가 청산 ({ret_pct:+.2f}%)"
+            exit_type = "FORCE_EOD_1515" if self.force_exit_time == dtime(15, 15, 0) else "FORCE_EOD"
+            sell_reason = f"🕒 [{self.force_exit_time.strftime('%H:%M')} 오버나잇 금지 강제청산] 잔여 전량 시장가 청산 ({ret_pct:+.2f}%)"
         else:
             # 2) 하단 손절(관문선 -0.2% 버퍼 / 1차익절 후 +0.1% 본전보호) -> 기준선 50% -> 세력선 전량 (무목표 시 DC fallback)
             eff_stop_line = round(entry_px * 1.001, 2) if half_sold else entry_stop_price
@@ -3787,8 +3825,11 @@ class Scalp120tBot:
             else None
         )
 
+        ex_hint = self._get_ws_exchange_hint(now_dt=now)
+        sell_otype = "00" if ex_hint in ("NXT", "AFTER") else "03"
+        sell_exch = "NXT" if ex_hint == "NXT" else ("SOR" if ex_hint == "AFTER" else "KRX")
         with self._api_lock:
-            ord_no = self.api.place_sell_order(cc, sell_qty, price=int(cur_px), order_type="03", exchange_override="KRX")
+            ord_no = self.api.place_sell_order(cc, sell_qty, price=int(cur_px), order_type=sell_otype, exchange_override=sell_exch)
         if not ord_no:
             logger.error(f"❌ [LIVE 120틱 매도 실패] {pos.get('name')}({cc}) {sell_qty}주")
             return None
@@ -3833,12 +3874,12 @@ class Scalp120tBot:
         ts = float(now_ts if now_ts is not None else now.timestamp())
         self._ensure_today_state(now)
 
-        # 1) 보유 포지션 감시 및 청산 (WS 0B/0D 구독 누락 시 재구독 + 오버나잇 방지 15:15 포함)
+        # 1) 보유 포지션 감시 및 청산 (WS 0B/0D 구독 누락 시 재구독 + 오버나잇 방지 강제청산 포함)
         pos_now = self.state.get("position")
         if pos_now is not None:
             pc = normalize_code(pos_now.get("code", ""))
-            if self.ws_client is not None and pc and not self._is_holding_ws_subscribed(pc):
-                self._sync_ws_subscriptions()
+            if self.ws_client is not None and pc and not self._is_holding_ws_subscribed(pc, now_dt=now):
+                self._sync_ws_subscriptions(now_dt=now)
             holdings = None
             if not self.dry_run and not is_rest_quiet_window(now):
                 ok_h, fetched_h = self._fetch_verified_holdings()
@@ -3860,7 +3901,7 @@ class Scalp120tBot:
             return {"status": "REST_QUIET_WINDOW"}
         self._evict_stale_candidates(now_dt=now, now_ts=ts)
 
-        in_normal_window = self.entry_start_time <= now.time() <= self.entry_end_time
+        in_normal_window, _ = self.is_entry_time_allowed(now.time(), is_breaking_catalyst=False)
         in_breaking_window, _ = self.is_entry_time_allowed(now.time(), is_breaking_catalyst=True)
         in_breaking_only = (not in_normal_window) and in_breaking_window
 
@@ -3874,12 +3915,12 @@ class Scalp120tBot:
             ]
         elif not in_normal_window:
             self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
-            self._sync_ws_subscriptions()
+            self._sync_ws_subscriptions(now_dt=now)
             return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
         if in_breaking_only and not active_picks:
             self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
-            self._sync_ws_subscriptions()
+            self._sync_ws_subscriptions(now_dt=now)
             return {"status": "OUTSIDE_ENTRY_WINDOW"}
 
         excluded_daily5 = self.load_daily5_excluded_codes(now_dt=now)
@@ -3947,7 +3988,7 @@ class Scalp120tBot:
             eligible_picks.append({**cand, "name": nm, "live_px": live_px, "daily_5line_score": d5_score})
 
         self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
-        self._sync_ws_subscriptions()
+        self._sync_ws_subscriptions(now_dt=now)
 
         with self._strength_lock:
             top5_set = set(self._top5_codes)
@@ -4009,7 +4050,7 @@ class Scalp120tBot:
         logger.info(
             f"⚡ [120틱 단타 봇 시작] 모드:{'DRY-RUN(모의)' if self.dry_run else 'LIVE(실전)'} | "
             f"조건검색:[{self.condition_name}] | 예산상한:{self.budget_cap:,.0f}원(또는 가용현금 20%) | "
-            f"진입:{self.entry_start_time.strftime('%H:%M')}~{self.entry_end_time.strftime('%H:%M')} | 강제청산:15:15"
+            f"진입:{self.entry_start_time.strftime('%H:%M')}~{self.entry_end_time.strftime('%H:%M')} | 강제청산:{self.force_exit_time.strftime('%H:%M')} | 종료:{self.loop_end_time.strftime('%H:%M')}"
         )
         if not once and self.enable_ws:
             self._start_ws_daemon()
@@ -4034,8 +4075,8 @@ class Scalp120tBot:
                 t0 = time.time()
                 now = datetime.now()
                 self._ensure_today_state(now)
-                if now.time() >= dtime(15, 25, 0) and self.state.get("position") is None:
-                    logger.info("🏁 장 마감(15:25) & 포지션 없음 ➔ 120틱 단타 봇을 종료합니다.")
+                if now.time() >= self.loop_end_time and self.state.get("position") is None:
+                    logger.info(f"🏁 장 마감({self.loop_end_time.strftime('%H:%M')}) & 포지션 없음 ➔ 120틱 단타 봇을 종료합니다.")
                     break
                 try:
                     self.run_cycle(now_dt=now, now_ts=t0)
@@ -4065,9 +4106,11 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="모의 검증 모드(기본값, 실주문 미발송)")
     parser.add_argument("--live", action="store_true", help="실전 주문 활성화 (--dry-run 미지정 시에만 적용)")
     parser.add_argument("--condition-name", type=str, default=DEFAULT_CONDITION_NAME, help="키움 실시간 조건검색식 이름(쉼표 구분 다중 지정 가능)")
-    parser.add_argument("--entry-start", type=str, default="09:03", help="신규 진입 시작 시각(HH:MM, 기본 09:03)")
-    parser.add_argument("--entry-end", type=str, default="10:30", help="기본 풀 신규 진입 종료 시각(HH:MM, 기본 10:30)")
-    parser.add_argument("--breaking-entry-end", type=str, default="14:20", help="BREAKING_CATALYST 조건부 개방 종료 시각(HH:MM, 기본 14:20)")
+    parser.add_argument("--entry-start", type=str, default="08:00", help="신규 진입 시작 시각(HH:MM, 기본 08:00)")
+    parser.add_argument("--entry-end", type=str, default="20:00", help="신규 진입 종료 시각(HH:MM, 기본 20:00)")
+    parser.add_argument("--breaking-entry-end", type=str, default="20:00", help="BREAKING_CATALYST 조건부 개방 종료 시각(HH:MM, 기본 20:00)")
+    parser.add_argument("--force-exit", type=str, default="19:59", help="오버나잇 금지 전량 강제청산 시각(HH:MM, 기본 19:59)")
+    parser.add_argument("--loop-end", type=str, default="20:05", help="장 마감 자동 종료 시각(HH:MM, 기본 20:05)")
     parser.add_argument("--allow-live-breaking", action="store_true", help="--live에서도 10:30~14:20 BREAKING_CATALYST 진입 허용(Gate 1~3 검증 완료 후 사용)")
     parser.add_argument("--enable-discovery-worker", action="store_true", help="장중 돌발재료 탐색 워커(ka10023·ka10054·뉴스·DART) 활성화")
     parser.add_argument("--budget-cap", type=float, default=1_000_000.0, help="1슬롯 단타 최대 예산(원, 기본 1,000,000)")
@@ -4133,6 +4176,8 @@ def main() -> None:
             entry_start_time=args.entry_start,
             entry_end_time=args.entry_end,
             breaking_entry_end_time=args.breaking_entry_end,
+            force_exit_time=args.force_exit,
+            loop_end_time=args.loop_end,
             allow_live_breaking=bool(args.allow_live_breaking),
             enable_discovery_worker=bool(args.enable_discovery_worker),
             condition_name=args.condition_name,

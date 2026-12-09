@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, time as dtime, timedelta
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -304,18 +304,30 @@ class TestScalp120tBot(unittest.TestCase):
             now_gold = datetime(2026, 12, 5, 9, 35, 0)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=now_gold, n_ticks=32)
 
-            # 09:02:59 및 10:31:00 골든타임 외 진입 차단
-            early_res = bot.evaluate_entry_candidate(
-                "042700", "한미반도체", fin_px, df_120t, api.m2_dfs["042700"], api.daily_dfs["042700"], api.m1_dfs["042700"],
-                now_dt=datetime(2026, 12, 5, 9, 2, 59), now_ts=now_gold.timestamp(),
-            )
-            self.assertFalse(early_res["should_buy"])
+            # 명시적 09:03~10:30 시간대 제한 봇에서는 09:02:59 및 10:31:00 진입 차단
+            with tempfile.TemporaryDirectory() as tmp_narrow:
+                bot_narrow = self._new_bot(
+                    tmp_narrow, api=api, budget_cap=1_000_000.0,
+                    entry_start_time="09:03", entry_end_time="10:30", force_exit_time="15:15",
+                )
+                self.assertTrue(bot_narrow.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
+                _seed_strong_orderflow_and_accel(bot_narrow, "042700", price=fin_px, now_dt=now_gold, n_ticks=32)
+                early_res = bot_narrow.evaluate_entry_candidate(
+                    "042700", "한미반도체", fin_px, df_120t, api.m2_dfs["042700"], api.daily_dfs["042700"], api.m1_dfs["042700"],
+                    now_dt=datetime(2026, 12, 5, 9, 2, 59), now_ts=now_gold.timestamp(),
+                )
+                self.assertFalse(early_res["should_buy"])
 
-            late_res = bot.evaluate_entry_candidate(
-                "042700", "한미반도체", fin_px, df_120t, api.m2_dfs["042700"], api.daily_dfs["042700"], api.m1_dfs["042700"],
-                now_dt=datetime(2026, 12, 5, 10, 31, 0), now_ts=now_gold.timestamp(),
-            )
-            self.assertFalse(late_res["should_buy"])
+                late_res = bot_narrow.evaluate_entry_candidate(
+                    "042700", "한미반도체", fin_px, df_120t, api.m2_dfs["042700"], api.daily_dfs["042700"], api.m1_dfs["042700"],
+                    now_dt=datetime(2026, 12, 5, 10, 31, 0), now_ts=now_gold.timestamp(),
+                )
+                self.assertFalse(late_res["should_buy"])
+
+            # 기본 08:00~20:00 풀개방 봇은 08:15 / 13:00 / 16:30 / 19:50 전 세션 허용
+            for h_ok, m_ok in ((8, 15), (13, 0), (16, 30), (19, 50)):
+                ok_win, _ = bot.is_entry_time_allowed(dtime(h_ok, m_ok, 0))
+                self.assertTrue(ok_win, (h_ok, m_ok))
 
             # 09:35:00 골든타임 run_cycle 진입 확인 (예산: min(100만, 1000만*20%) = 100만 -> 95주)
             cyc = bot.run_cycle(now_dt=now_gold, now_ts=now_gold.timestamp())
@@ -466,18 +478,38 @@ class TestScalp120tBot(unittest.TestCase):
             ))
             self.assertIsNotNone(bot_hold.state["position"])
 
-            # 4C: 15:15 오버나잇 금지 전량 강제 청산
-            bot_eod = self._new_bot(tmp)
-            bot_eod.state["position"] = {
+            # 4C: 15:15(KRX 모드) 및 19:59(기본 08~20 확장 모드) 오버나잇 금지 강제 청산 검증
+            bot_eod_1515 = self._new_bot(tmp, force_exit_time="15:15")
+            bot_eod_1515.state["position"] = {
                 "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
                 "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t0.timestamp(),
                 "max_price": 10050.0, "max_profit_pct": 0.5, "entry_stop_price": 9800.0,
                 "half_sold": False, "bep_armed": False, "partial_realized_won": 0.0,
             }
             t_1515 = datetime(2026, 12, 5, 15, 15, 0)
-            r_eod = bot_eod.evaluate_position_exit(current_price=10030.0, now_dt=t_1515, now_ts=t_1515.timestamp())
+            r_eod = bot_eod_1515.evaluate_position_exit(current_price=10030.0, now_dt=t_1515, now_ts=t_1515.timestamp())
             self.assertEqual(r_eod["exit_type"], "FORCE_EOD_1515")
-            self.assertIsNone(bot_eod.state["position"])
+            self.assertIsNone(bot_eod_1515.state["position"])
+
+            with tempfile.TemporaryDirectory() as tmp_eod2:
+                bot_eod_1959 = self._new_bot(tmp_eod2)
+                bot_eod_1959.state["position"] = {
+                    "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
+                    "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t0.timestamp(),
+                    "max_price": 10050.0, "max_profit_pct": 0.5, "entry_stop_price": 9800.0,
+                    "half_sold": False, "bep_armed": False, "partial_realized_won": 0.0,
+                }
+                # 15:15에는 강제청산하지 않고 애프터마켓까지 유지하다 19:59에 강제청산
+                self.assertIsNone(bot_eod_1959.evaluate_position_exit(
+                    current_price=10030.0, now_dt=t_1515, now_ts=t_1515.timestamp()
+                ))
+                t_1959 = datetime(2026, 12, 5, 19, 59, 0)
+                r_eod_late = bot_eod_1959.evaluate_position_exit(
+                    current_price=10030.0, now_dt=t_1959, now_ts=t_1959.timestamp()
+                )
+                self.assertEqual(r_eod_late["exit_type"], "FORCE_EOD")
+                self.assertIn("19:59", r_eod_late["reason"])
+                self.assertIsNone(bot_eod_1959.state["position"])
 
     def test_05_3_consec_losses_and_daily_2pct_circuit_breaker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2352,6 +2384,64 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertEqual(r_sl["exit_type"], "STOP_LOSS_GATE")
             self.assertEqual(bot.state["recent_exit_cooldowns"]["042000"]["until_ts"], "EOD")
+
+    def test_29_full_session_0800_to_2000_nxt_after_and_force_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI()
+            bot = self._new_bot(tmp, api=api, dry_run=True)
+            ws = _DummyWSClient()
+            bot.ws_client = ws
+
+            # 1) 08:00~20:00 전 세션 개방 + 개장/전환 동시호가(08:50~09:00, 15:30~15:40) · 19:59+ 제외
+            for t_ok in (dtime(8, 0), dtime(8, 49), dtime(9, 0), dtime(10, 35), dtime(15, 29), dtime(15, 45), dtime(16, 30), dtime(19, 58)):
+                allowed, tag = bot.is_entry_time_allowed(t_ok)
+                self.assertTrue(allowed, (t_ok, tag))
+            for t_blk in (dtime(7, 59), dtime(8, 55), dtime(15, 35), dtime(19, 59), dtime(20, 1)):
+                allowed, tag = bot.is_entry_time_allowed(t_blk)
+                self.assertFalse(allowed, (t_blk, tag))
+
+            # 2) 시간대별 WS exchange_hint (NXT / KRX / AFTER) 자동 전환 검증
+            self.assertTrue(bot.on_condition_insert("005930", "Traiding", price_hint=70000.0, name_hint="삼성전자"))
+            for dt_s, expected_hint in (
+                (datetime(2026, 12, 9, 8, 15, 0), "NXT"),
+                (datetime(2026, 12, 9, 10, 40, 0), "KRX"),
+                (datetime(2026, 12, 9, 15, 45, 0), "NXT"),
+                (datetime(2026, 12, 9, 16, 30, 0), "AFTER"),
+            ):
+                bot._sync_ws_subscriptions(now_dt=dt_s)
+                self.assertEqual(ws.top10_sync_calls[-1][1], expected_hint)
+                self.assertEqual(ws.focus_ob_calls[-1][1], expected_hint)
+
+            # 3) 15:30~15:40 전환 공백 직후(15:45:05)에 정규장 직전 활성 후보가 일괄 STAGNANT_120T 퇴출되지 않음 검증
+            t_krx_end = datetime(2026, 12, 9, 15, 29, 0)
+            t_after_resume = datetime(2026, 12, 9, 15, 45, 5)
+            bot.condition_picks["005930"]["first_seen"] = (t_krx_end - timedelta(minutes=10)).timestamp()
+            bot._bar_120t_ts["005930"] = deque([t_krx_end.timestamp()])
+            evicted = bot._evict_stale_candidates(now_dt=t_after_resume, now_ts=t_after_resume.timestamp())
+            self.assertNotIn("005930", evicted)
+
+            # 4) run_loop이 15:25(과거 마감)에는 종료되지 않고 16:30에도 계속 돌다가 20:05(loop_end_time)에만 종료
+            seen_times = []
+            seq_dts = [
+                datetime(2026, 12, 9, 15, 26, 0),
+                datetime(2026, 12, 9, 16, 30, 0),
+                datetime(2026, 12, 9, 20, 5, 0),
+            ]
+
+            def _fake_cycle(now_dt=None, now_ts=None):
+                seen_times.append(now_dt)
+                return {"status": "SCANNING"}
+
+            bot.enable_strength_worker = False
+            with patch.object(bot, "run_cycle", side_effect=_fake_cycle):
+                with patch("execution.scalp_120t_bot.datetime") as mock_dt:
+                    mock_dt.now.side_effect = lambda: seq_dts.pop(0) if seq_dts else datetime(2026, 12, 9, 20, 5, 0)
+                    mock_dt.combine = datetime.combine
+                    with patch("execution.scalp_120t_bot.time.sleep", return_value=None):
+                        bot.run_loop(interval_sec=0.01, once=False)
+            self.assertEqual(len(seen_times), 2)
+            self.assertEqual(seen_times[0].hour, 15)
+            self.assertEqual(seen_times[1].hour, 16)
 
 
 if __name__ == "__main__":
