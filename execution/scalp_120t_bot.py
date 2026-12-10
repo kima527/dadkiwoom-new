@@ -2913,13 +2913,14 @@ class Scalp120tBot:
         current_price: Optional[float] = None,
     ) -> Tuple[bool, str, str, float]:
         """
-        필터 2(개편):
-          A = MA(C, 10, 단순);
-          M5 = MA(C, 5, 가중); M20 = MA(C, 20, 가중);
-          조건 = CrossUp(M5, M20);
-          B = ValueWhen(1, 조건, M5);
-          상향돌파(A, B) && C >= MA(C, 40, 단순) && C < MA(C, 120, 단순)
-        반환: (통과 여부, 사유, 진입 봉 dedup key, 직전 봉 최저가 prior_low)
+        필터 2(이중 신호):
+          수식1) A = MA(C, 10, 단순); M5 = MA(C, 5, 가중); M20 = MA(C, 20, 가중);
+                 B_vw = ValueWhen(1, CrossUp(M5, M20), M5);
+                 CrossUp(A, B_vw) && C >= MA(C, 40, 단순) && C < MA(C, 120, 단순)
+          수식2) A = MA(C, 10, 단순); B_20 = MA(C, 20, 단순);
+                 CrossUp(A, B_20) && C < MA(C, 120, 단순)
+        둘 중 하나 이상 충족 시 진입 허용.
+        반환: (통과 여부, 사유, 진입 봉 dedup key, 2차 80% 매수 목표가 sma10_price)
         """
         df_work = _normalize_candle_df(df_120t)
         if df_work.empty or "close" not in df_work.columns or len(df_work) < 121:
@@ -2937,51 +2938,76 @@ class Scalp120tBot:
             close_s.iloc[-1] = float(current_price)
 
         a = close_s.rolling(10).mean()
+        b20 = close_s.rolling(20).mean()
         m5 = calculate_wma(close_s, 5)
         m20 = calculate_wma(close_s, 20)
         sma40 = close_s.rolling(40).mean()
         sma120 = close_s.rolling(120).mean()
         cond = (m5.shift(1) <= m20.shift(1)) & (m5 > m20)
-        b = pd.Series(np.where(cond, m5, np.nan), index=close_s.index).ffill()
+        b_vw = pd.Series(np.where(cond, m5, np.nan), index=close_s.index).ffill()
 
         a_cur, a_prev = float(a.iloc[-1]), float(a.iloc[-2])
-        b_cur, b_prev = float(b.iloc[-1]), float(b.iloc[-2])
+        b_vw_cur, b_vw_prev = float(b_vw.iloc[-1]), float(b_vw.iloc[-2])
+        b20_cur, b20_prev = float(b20.iloc[-1]), float(b20.iloc[-2])
         c_cur = float(close_s.iloc[-1])
         s40_cur = float(sma40.iloc[-1])
         s120_cur = float(sma120.iloc[-1])
-        if any(not np.isfinite(v) or v <= 0.0 for v in (a_cur, a_prev, b_cur, b_prev, s40_cur, s120_cur)):
-            return False, "SMA10/WMA5-20 ValueWhen 기준선(B) 미형성", "", 0.0
 
-        cross_ab = (a_prev <= b_prev) and (a_cur > b_cur)
-        if not cross_ab:
+        if any(not np.isfinite(v) or v <= 0.0 for v in (a_cur, a_prev, c_cur, s120_cur)):
+            return False, "SMA10/SMA120 계산 불가", "", 0.0
+
+        has_vw = all(np.isfinite(v) and v > 0.0 for v in (b_vw_cur, b_vw_prev, s40_cur))
+        has_b20 = all(np.isfinite(v) and v > 0.0 for v in (b20_cur, b20_prev))
+        if (not has_vw) and (not has_b20):
+            return False, "SMA10/WMA5-20 ValueWhen·SMA20 기준선 미형성", "", 0.0
+
+        sig1_cross = has_vw and (a_prev <= b_vw_prev) and (a_cur > b_vw_cur)
+        sig1_ok = bool(sig1_cross and (c_cur >= s40_cur) and (c_cur < s120_cur))
+
+        sig2_cross = has_b20 and (a_prev <= b20_prev) and (a_cur > b20_cur)
+        sig2_ok = bool(sig2_cross and (c_cur < s120_cur))
+
+        if not (sig1_ok or sig2_ok):
+            if (sig1_cross or sig2_cross) and c_cur >= s120_cur:
+                return False, f"SMA120 상회 제외(C:{c_cur:,.0f}>=S120:{s120_cur:,.1f})", "", 0.0
+            if sig1_cross and (not sig2_cross) and has_vw and c_cur < s40_cur:
+                b20_txt = f"{b20_cur:,.1f}" if has_b20 else "미형성"
+                return False, (
+                    f"SMA40 하회(C:{c_cur:,.0f}<S40:{s40_cur:,.1f}, "
+                    f"SMA20미돌파 A:{a_cur:,.1f}/{b20_txt})"
+                ), "", 0.0
+            vw_txt = f"{b_vw_cur:,.1f}" if has_vw else "미형성"
+            b20_txt = f"{b20_cur:,.1f}" if has_b20 else "미형성"
             return False, (
-                f"SMA10×WMA5-20 ValueWhen 미돌파"
-                f"(A:{a_cur:,.1f}/{b_cur:,.1f}, prev:{a_prev:,.1f}/{b_prev:,.1f})"
+                f"SMA10×WMA5-20 ValueWhen·SMA20 미돌파"
+                f"(A:{a_cur:,.1f}/B_vw:{vw_txt}/B20:{b20_txt}, prev:{a_prev:,.1f})"
             ), "", 0.0
-        if c_cur < s40_cur:
-            return False, f"SMA40 하회(C:{c_cur:,.0f}<S40:{s40_cur:,.1f})", "", 0.0
-        if c_cur >= s120_cur:
-            return False, f"SMA120 상회 제외(C:{c_cur:,.0f}>=S120:{s120_cur:,.1f})", "", 0.0
 
-        raw_prev_low = 0.0
-        if "low" in df_work.columns:
-            lv = pd.to_numeric(df_work["low"].iloc[-2], errors="coerce")
-            if np.isfinite(lv) and float(lv) > 0:
-                raw_prev_low = float(lv)
-        if raw_prev_low <= 0.0:
-            raw_prev_low = float(close_s.iloc[-2])
-        prior_low = snap_price_to_krx_tick(raw_prev_low)
+        sma10_target = snap_price_to_krx_tick(a_cur)
         c_snapped = snap_price_to_krx_tick(c_cur)
-        if prior_low > 0 and c_snapped > 0:
-            prior_low = min(prior_low, c_snapped)
+        if sma10_target > 0 and c_snapped > 0:
+            sma10_target = min(sma10_target, c_snapped)
 
         t_bar = str(df_work["time"].iloc[-1]).strip() if "time" in df_work.columns else ""
-        gc_key = f"SMA10_WMA_VW|{t_bar or round(b_cur, 2)}|{round(s40_cur, 2)}"
-        msg = (
-            f"SMA10×WMA5-20(B) 돌파(A:{a_cur:,.1f}>B:{b_cur:,.1f}, "
-            f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
-        )
-        return True, msg, gc_key, prior_low
+        if sig1_ok and sig2_ok:
+            gc_key = f"SMA10_DUAL|{t_bar or round(a_cur, 2)}|{round(b20_cur, 2)}"
+            msg = (
+                f"SMA10×WMA5-20+SMA20(B) 동시돌파(A:{a_cur:,.1f}>B_vw:{b_vw_cur:,.1f}/B20:{b20_cur:,.1f}, "
+                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+            )
+        elif sig1_ok:
+            gc_key = f"SMA10_WMA_VW|{t_bar or round(b_vw_cur, 2)}|{round(s40_cur, 2)}"
+            msg = (
+                f"SMA10×WMA5-20(B) 돌파(A:{a_cur:,.1f}>B:{b_vw_cur:,.1f}, "
+                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+            )
+        else:
+            gc_key = f"SMA10_20_GC|{t_bar or round(b20_cur, 2)}|{round(s120_cur, 2)}"
+            msg = (
+                f"SMA10×SMA20(B) 돌파(A:{a_cur:,.1f}>B:{b20_cur:,.1f}, "
+                f"C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+            )
+        return True, msg, gc_key, sma10_target
 
     @classmethod
     def evaluate_120t_vwap_sma3_5_entry(
@@ -3598,7 +3624,7 @@ class Scalp120tBot:
             ref_gate_px = gate_price
         gate_diff_pct = (((price - ref_gate_px) / ref_gate_px) * 100.0) if ref_gate_px > 0 else 0.0
 
-        f2_formula_ok, f2_msg, entry_gc_key, prior_bar_low = self.evaluate_120t_sma10_wma5_20_entry(
+        f2_formula_ok, f2_msg, entry_gc_key, sma10_buy2_px = self.evaluate_120t_sma10_wma5_20_entry(
             df_120t, current_price=price
         )
         is_f2_dup = bool(
@@ -3807,7 +3833,7 @@ class Scalp120tBot:
         target_gijun = gijun_levels[0] if gijun_levels else (base_line if base_line >= price * 1.0015 else 0.0)
         target_note = (
             f"추격기준선:{target_gijun:,.0f}원({len(gijun_levels)}단)" if target_gijun > 0 else "기준선미형성"
-        ) + (f"/2차대기저가:{prior_bar_low:,.0f}원" if prior_bar_low > 0 else "")
+        ) + (f"/2차SMA10:{sma10_buy2_px:,.0f}원" if sma10_buy2_px > 0 else "")
 
         self._log_decision_summary(
             status="BUY_SIGNAL", code=cc, name=name, price=price,
@@ -3836,7 +3862,7 @@ class Scalp120tBot:
             "whale_line_source": whale_src,
             "gijun_levels": gijun_levels,
             "fallback_lines": fallback_lines,
-            "buy2_target_price": prior_bar_low,
+            "buy2_target_price": sma10_buy2_px,
             "entry_stop_price": entry_stop_price,
             "entry_gc_key": entry_gc_key,
             "rvp_60s": f3_info.get("rvp_60s"),
@@ -3935,14 +3961,18 @@ class Scalp120tBot:
         else:
             entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_line_at_entry)
 
-        # 2차(80%) 매수 목표가: 1차 매수 시점 직전 봉의 최저가(Low) 1곳
+        # 2차(80%) 매수 목표가: 1차 매수 시점 120틱 SMA10(단순 10이평) 가격
         buy2_px = snap_price_to_krx_tick(float(signal.get("buy2_target_price") or 0.0))
         if buy2_px <= 0.0 and cached_120t is not None:
             df_c120 = _normalize_candle_df(cached_120t)
-            if len(df_c120) >= 2:
-                lv = pd.to_numeric(df_c120["low"].iloc[-2], errors="coerce") if "low" in df_c120.columns else np.nan
-                raw_low = float(lv) if np.isfinite(lv) and float(lv) > 0 else float(df_c120["close"].iloc[-2] or 0.0)
-                buy2_px = snap_price_to_krx_tick(raw_low)
+            if len(df_c120) >= 10 and "close" in df_c120.columns:
+                c_s10 = pd.to_numeric(df_c120["close"], errors="coerce").dropna().astype(float)
+                if len(c_s10) >= 10:
+                    c_s10 = c_s10.copy()
+                    c_s10.iloc[-1] = float(price)
+                    raw_s10 = float(c_s10.rolling(10).mean().iloc[-1])
+                    if np.isfinite(raw_s10) and raw_s10 > 0:
+                        buy2_px = snap_price_to_krx_tick(raw_s10)
         if buy2_px > 0.0:
             buy2_px = min(buy2_px, snap_price_to_krx_tick(price) or buy2_px)
         buy2_qty = int(buy2_budget // buy2_px) if (buy2_px > 0.0 and buy2_budget > 0.0 and (entry_stop_price <= 0 or buy2_px > entry_stop_price)) else 0
@@ -3958,7 +3988,7 @@ class Scalp120tBot:
             ord_no = f"DRY_SCALP_BUY1_{cc}_{now.strftime('%H%M%S')}"
             if buy2_qty > 0 and buy2_px > 0:
                 pending_buy2 = {
-                    "order_no": f"DRY_BUY2_LOW_{cc}_{now.strftime('%H%M%S')}",
+                    "order_no": f"DRY_BUY2_SMA10_{cc}_{now.strftime('%H%M%S')}",
                     "price": buy2_px,
                     "qty": buy2_qty,
                     "filled_qty": 0,
@@ -3967,11 +3997,11 @@ class Scalp120tBot:
                 }
             logger.info(
                 f"💻 {mode_tag} [120틱 1차매수(20%)] {sig_name}({cc}) {qty}주 @ {price:,.0f}원 "
-                f"(1차:{budget:,.0f}원, 총할당:{total_alloc:,.0f}원, 2차저점대기:{buy2_qty}주@{buy2_px:,.0f}원, 손절:{entry_stop_price:,.0f}원) | {sig_reason}"
+                f"(1차:{budget:,.0f}원, 총할당:{total_alloc:,.0f}원, 2차SMA10대기:{buy2_qty}주@{buy2_px:,.0f}원, 손절:{entry_stop_price:,.0f}원) | {sig_reason}"
             )
             decision_logger.info(
                 f"[BUY_1 {mode_tag}] {sig_name}({cc}) | {qty}주 @ {price:,.0f}원 | "
-                f"2차대기:{buy2_qty}주@{buy2_px:,.0f}원 | 손절:{entry_stop_price:,.0f}원 | 사유:{sig_reason}"
+                f"2차SMA10대기:{buy2_qty}주@{buy2_px:,.0f}원 | 손절:{entry_stop_price:,.0f}원 | 사유:{sig_reason}"
             )
         else:
             ex_hint = self._get_ws_exchange_hint(now_dt=now)
@@ -4006,7 +4036,7 @@ class Scalp120tBot:
                         "exchange": buy_exch,
                     }
                     logger.info(
-                        f"📥 {mode_tag} [120틱 2차저점(80%) 지정가 대기] {sig_name}({cc}) {buy2_qty}주 @ {buy2_px:,.0f}원 | 주문:{buy2_ord_no}"
+                        f"📥 {mode_tag} [120틱 2차SMA10(80%) 지정가 대기] {sig_name}({cc}) {buy2_qty}주 @ {buy2_px:,.0f}원 | 주문:{buy2_ord_no}"
                     )
 
         entry_notional = float(qty * price)
@@ -4488,7 +4518,7 @@ class Scalp120tBot:
                 pos["bep_armed"] = False
 
             buy2_ord_no = str(pb2.get("order_no", ""))
-            reason_b2 = f"🎯 직전 봉 최저가({target_px:,.0f}원) 2차(80%) 매수 체결 (평단:{new_avg:,.0f}원)"
+            reason_b2 = f"🎯 SMA10 이평({target_px:,.0f}원) 2차(80%) 매수 체결 (평단:{new_avg:,.0f}원)"
             with self._state_lock:
                 self.state.setdefault("trade_history", []).append({
                     "time": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -4517,7 +4547,7 @@ class Scalp120tBot:
                 "reason": reason_b2,
             }, now_dt=now)
             logger.info(
-                f"{'💻 [DRY-RUN]' if self.dry_run else '🚀 [LIVE]'} [120틱 2차저점 80% 체결] "
+                f"{'💻 [DRY-RUN]' if self.dry_run else '🚀 [LIVE]'} [120틱 2차SMA10 80% 체결] "
                 f"{pos.get('name', cc)}({cc}) +{add_qty}주 @ {fill_px:,.0f}원 ➔ 누적 {new_qty}주(평단:{new_avg:,.0f}원)"
             )
             decision_logger.info(
@@ -4542,9 +4572,9 @@ class Scalp120tBot:
                 with self._api_lock:
                     try:
                         self.api.cancel_order(ord_no, cc, rem_q)
-                        logger.info(f"🧹 [2차 저점매수 대기 취소] {cc} {rem_q}주 (주문:{ord_no})")
+                        logger.info(f"🧹 [2차 SMA10매수 대기 취소] {cc} {rem_q}주 (주문:{ord_no})")
                     except Exception as exc:
-                        logger.warning(f"2차 저점매수 대기 취소 실패({ord_no}): {exc}")
+                        logger.warning(f"2차 SMA10매수 대기 취소 실패({ord_no}): {exc}")
         pos["pending_buy2"] = None
         pos["buy2_done"] = True
 
@@ -5055,7 +5085,7 @@ class Scalp120tBot:
         cap_desc = f"{self.budget_cap:,.0f}원 상한 내 " if self.budget_cap > 0 else "가용예수금 100% 기준 "
         logger.info(
             f"⚡ [120틱 단타 봇 시작] 모드:{'DRY-RUN(모의)' if self.dry_run else 'LIVE(실전)'} | "
-            f"조건검색:[{self.condition_name}] | 자금배분:{cap_desc}1차 {self.buy1_deposit_pct*100:.0f}% + 2차직전봉저가 {self.buy2_deposit_pct*100:.0f}% | "
+            f"조건검색:[{self.condition_name}] | 자금배분:{cap_desc}1차 {self.buy1_deposit_pct*100:.0f}% + 2차SMA10이평 {self.buy2_deposit_pct*100:.0f}% | "
             f"진입:{self.entry_start_time.strftime('%H:%M')}~{self.entry_end_time.strftime('%H:%M')} | 강제청산:{self.force_exit_time.strftime('%H:%M')} | 종료:{self.loop_end_time.strftime('%H:%M')}"
         )
         if not once and self.enable_ws:
@@ -5119,9 +5149,9 @@ def main() -> None:
     parser.add_argument("--loop-end", type=str, default="20:05", help="장 마감 자동 종료 시각(HH:MM, 기본 20:05)")
     parser.add_argument("--allow-live-breaking", action="store_true", help="--live에서도 10:30~14:20 BREAKING_CATALYST 진입 허용(Gate 1~3 검증 완료 후 사용)")
     parser.add_argument("--enable-discovery-worker", action="store_true", help="장중 돌발재료 탐색 워커(ka10023·ka10054·뉴스·DART) 활성화")
-    parser.add_argument("--budget-cap", type=float, default=0.0, help="총 슬롯 투자 상한(원, 0=예수금 100%% 기준 1차20%%+2차80%% 배분)")
+    parser.add_argument("--budget-cap", type=float, default=0.0, help="총 슬롯 투자 상한(원, 0=예수금 100%% 기준 1차20%%+2차SMA10(80%%) 배분)")
     parser.add_argument("--buy1-pct", type=float, default=0.20, help="1차 신호가 매수 예수금 비율(기본 0.20)")
-    parser.add_argument("--buy2-pct", type=float, default=0.80, help="2차 직전봉 최저가 매수 예수금 비율(기본 0.80)")
+    parser.add_argument("--buy2-pct", type=float, default=0.80, help="2차 SMA10 이평 가격 매수 예수금 비율(기본 0.80)")
     parser.add_argument("--max-tick-pct", type=float, default=0.255, help="최대 허용 1호가 비율(%%, 기본 0.255)")
     parser.add_argument("--min-rvp-60s", type=float, default=115.0, help="최소 RVP 60초 기준(%%, 기본 115.0)")
     parser.add_argument("--min-accel", type=int, default=12, help="최소 3초 체결 가속도(건, 기본 12)")

@@ -170,14 +170,21 @@ def _make_120t_sma10_wma_valuewhen_df(
     prior_low_mult: float = 0.992,
 ) -> pd.DataFrame:
     """
-    120틱 새 매수 수식(SMA10 × ValueWhen(CrossUp(WMA5, WMA20), WMA5) 상향돌파 & SMA40 <= C < SMA120)
-    검증용 결정론적 123봉 시계열 (직전 봉 최저가 prior_low_mult 포함).
+    120틱 매수 수식1(SMA10 × ValueWhen(CrossUp(WMA5, WMA20), WMA5) 상향돌파 & SMA40 <= C < SMA120)
+    검증용 결정론적 121봉 시계열 (SMA10 ~= 0.9907 * entry_price, WMA60 이격 ~+2.29%).
     """
     scale = float(entry_price) / 10500.0 if entry_price else 1.0
     closes = (
-        [11500.0 * scale] * 95
-        + [(9900.0 - 16.0 * i) * scale for i in range(25)]
-        + [10100.0 * scale, 10200.0 * scale, float(entry_price)]
+        [11500.0 * scale] * 66
+        + [9850.0 * scale] * 22
+        + [(9900.0 + 45.0 * i) * scale for i in range(12)]
+        + [10450.0 * scale] * 6
+        + [10380.0 * scale] * 6
+        + [
+            c * scale
+            for c in (10360.0, 10370.0, 10385.0, 10450.0, 10400.0, 10390.0, 10390.0, 10395.0)
+        ]
+        + [float(entry_price)]
     )
     t0 = datetime(2026, 12, 5, 9, 5, 0)
     rows = []
@@ -193,6 +200,33 @@ def _make_120t_sma10_wma_valuewhen_df(
             "volume": 5000,
         })
     return pd.DataFrame(rows)
+
+
+def _make_120t_sma10_20_gc_df(entry_price: float = 10500.0) -> pd.DataFrame:
+    """
+    120틱 매수 수식2(CrossUp(SMA10, SMA20) && C < SMA120, 수식1은 미충족) 전용 결정론적 123봉 시계열.
+    entry_price=10500.0 기준 SMA10 = 10410.0, SMA20 = 10404.0, C < SMA40 < SMA120.
+    """
+    scale = float(entry_price) / 10500.0 if entry_price else 1.0
+    closes = (
+        [11500.0 * scale] * 102
+        + [10420.0 * scale] * 10
+        + [10200.0 * scale]
+        + [10400.0 * scale] * 9
+        + [float(entry_price)]
+    )
+    t0 = datetime(2026, 12, 5, 9, 10, 0)
+    return pd.DataFrame([
+        {
+            "time": (t0 + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": round(c * 0.999, 2),
+            "high": round(c * 1.002, 2),
+            "low": round(c * 0.998, 2),
+            "close": round(c, 2),
+            "volume": 5000,
+        }
+        for i, c in enumerate(closes)
+    ])
 
 
 def _make_120t_vwap_sma3_5_gc_df(entry_price: float = 10500.0) -> pd.DataFrame:
@@ -367,8 +401,8 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(pos["qty"], int(200_000.0 // fin_px))
             self.assertTrue(str(pos["entry_gc_key"]).startswith("SMA10_WMA_VW|"))
             self.assertIsNotNone(pos["pending_buy2"])
-            self.assertEqual(pos["pending_buy2"]["price"], 10410.0)
-            self.assertEqual(pos["pending_buy2"]["qty"], int(800_000.0 // 10410.0))
+            self.assertEqual(pos["pending_buy2"]["price"], 10400.0)
+            self.assertEqual(pos["pending_buy2"]["qty"], int(800_000.0 // 10400.0))
             self.assertEqual(len(api.buy_calls), 0)  # 기본값 --dry-run 검증
 
             # 2) 기본 무제한(budget_cap=0.0) 모드: 총 예수금 100% 기준 1차=20%(60만), 2차=~80%(237.6만)
@@ -2745,10 +2779,10 @@ class TestScalp120tBot(unittest.TestCase):
         self.assertIn("120틱 봉 부족", msg_len)
 
         df_valid = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0, prior_low_mult=0.992)
-        ok_good, msg_good, key_good, low_good = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_valid, current_price=10500.0)
+        ok_good, msg_good, key_good, sma10_good = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_valid, current_price=10500.0)
         self.assertTrue(ok_good, msg_good)
         self.assertTrue(key_good.startswith("SMA10_WMA_VW|"))
-        self.assertEqual(low_good, 10410.0)  # 10500*0.992 = 10416 -> 호가 10원 스냅 = 10410
+        self.assertEqual(sma10_good, 10400.0)  # 10500*0.9907 -> SMA10=10402.5 -> 호가 10원 스냅 = 10400
 
         # C >= SMA120이면 거부 (C < SMA120 필수)
         ok_over120, msg_over120, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_valid, current_price=12000.0)
@@ -2943,6 +2977,63 @@ class TestScalp120tBot(unittest.TestCase):
                     if h not in prev_root_handlers:
                         h.close()
                         root_logger.removeHandler(h)
+
+    def test_33_sma10_sma20_gc_entry_and_sma10_80pct_buy2_execution(self):
+        # 1) 수식2(CrossUp(SMA10, SMA20) && C < SMA120) 단독 충족(수식1 미충족·C < SMA40 상태) 검증
+        df_s2 = _make_120t_sma10_20_gc_df(entry_price=10500.0)
+        ok_s2, msg_s2, key_s2, sma10_px = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s2, current_price=10500.0)
+        self.assertTrue(ok_s2, msg_s2)
+        self.assertIn("SMA10×SMA20(B) 돌파", msg_s2)
+        self.assertTrue(key_s2.startswith("SMA10_20_GC|"))
+        self.assertEqual(sma10_px, 10410.0)
+
+        # C >= SMA120이면 수식2도 차단됨
+        ok_hi, msg_hi, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s2, current_price=12000.0)
+        self.assertFalse(ok_hi)
+        self.assertIn("SMA120 상회 제외", msg_hi)
+
+        # 2) run_cycle 전체 통합: 수식2 진입 -> 1차 20% @ 10,500 + 2차 80% @ SMA10(10,410) 대기 및 체결
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            fin_px = 10500.0
+            api.prices["042700"] = fin_px
+            api.daily_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="1D")
+            api.m2_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="2min")
+            api.m1_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1min")
+            api.t120_dfs["042700"] = df_s2
+
+            bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체")
+            t0 = datetime(2026, 12, 10, 9, 40, 0)
+            _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t0, n_ticks=32)
+
+            cyc = bot.run_cycle(now_dt=t0, now_ts=t0.timestamp())
+            self.assertEqual(cyc["status"], "ENTERED")
+            pos = cyc["position"]
+            self.assertTrue(pos["entry_gc_key"].startswith("SMA10_20_GC|"))
+            self.assertEqual(pos["buy1_qty"], 190)                 # 2,000,000 // 10,500
+            self.assertEqual(pos["pending_buy2"]["price"], 10410.0)
+            self.assertEqual(pos["pending_buy2"]["qty"], 760)      # 7,920,000 // 10,410
+
+            # SMA10(10,410) 도달 시 2차 80% 체결 및 평단 합산
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=10410.0, now_dt=t0 + timedelta(seconds=10), now_ts=t0.timestamp() + 10.0
+            ))
+            pos_b2 = bot.state["position"]
+            self.assertTrue(pos_b2["buy2_done"])
+            self.assertEqual(pos_b2["qty"], 950)
+            self.assertAlmostEqual(pos_b2["entry_price"], (190 * 10500.0 + 760 * 10410.0) / 950.0, delta=0.1)
+
+            # 3) _enter_position에 buy2_target_price 미전달 시에도 직전봉 저가가 아닌 cached_120t SMA10 가격 사용 검증
+            with tempfile.TemporaryDirectory() as tmp2:
+                bot2 = self._new_bot(tmp2, api=_DummyAPI(orderable_cash=10_000_000.0), dry_run=True, enable_market_filter=False)
+                bot2._t120_cache["042700"] = (t0.timestamp(), df_s2)
+                pos_fb = bot2._enter_position(
+                    {"code": "042700", "name": "한미반도체", "price": 10500.0, "gate_line_at_entry": 10300.0},
+                    now_dt=t0, now_ts=t0.timestamp(),
+                )
+                self.assertEqual(pos_fb["buy2_target_price"], 10410.0)
+                self.assertEqual(pos_fb["pending_buy2"]["price"], 10410.0)
 
 
 if __name__ == "__main__":
