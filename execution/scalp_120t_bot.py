@@ -119,10 +119,12 @@ MARKET_INDEX_PROXIES: Dict[str, str] = {
 MARKET_INDEX_PROXY_CODES: Tuple[str, str] = ("122630", "233740")
 MARKET_INDEX_PROXY_SET: Set[str] = set(MARKET_INDEX_PROXY_CODES)
 
-DEFAULT_ENTRY_START = dtime(8, 0, 0)
+DEFAULT_ENTRY_START = dtime(9, 2, 0)
 DEFAULT_ENTRY_END = dtime(20, 0, 0)
 DEFAULT_EVICTION_START = dtime(10, 0, 0)
 DEFAULT_BREAKING_ENTRY_END = dtime(20, 0, 0)
+DEFAULT_OPENING_RANGE_END = dtime(9, 2, 0)
+DEFAULT_OPENING_RANGE_GUARD_END = dtime(9, 30, 0)
 DEFAULT_FORCE_EXIT_TIME = dtime(19, 59, 0)
 FORCE_EXIT_TIME = DEFAULT_FORCE_EXIT_TIME
 DEFAULT_LOOP_END = dtime(20, 5, 0)
@@ -820,6 +822,9 @@ class Scalp120tBot:
         late_min_close_pos_5m: float = 0.55,
         late_min_quality_score: float = 35.0,
         late_require_high_breakout: bool = False,
+        opening_range_end_time: Any = DEFAULT_OPENING_RANGE_END,
+        opening_range_guard_end_time: Any = DEFAULT_OPENING_RANGE_GUARD_END,
+        opening_range_max_pos: float = 0.50,
         min_v_3m_anti_spoof_won: float = 5_000_000.0,
         block_buy_min_net_won: float = 20_000_000.0,
         decision_log_throttle_sec: float = 10.0,
@@ -888,6 +893,9 @@ class Scalp120tBot:
         self.late_min_close_pos_5m = float(late_min_close_pos_5m)
         self.late_min_quality_score = float(late_min_quality_score)
         self.late_require_high_breakout = bool(late_require_high_breakout)
+        self.opening_range_end_time = parse_hhmm_time(opening_range_end_time, DEFAULT_OPENING_RANGE_END)
+        self.opening_range_guard_end_time = parse_hhmm_time(opening_range_guard_end_time, DEFAULT_OPENING_RANGE_GUARD_END)
+        self.opening_range_max_pos = float(opening_range_max_pos)
         self.min_v_3m_anti_spoof_won = max(0.0, float(min_v_3m_anti_spoof_won))
         self.block_buy_min_net_won = max(0.0, float(block_buy_min_net_won))
 
@@ -925,6 +933,8 @@ class Scalp120tBot:
         self._synthetic_accum_vol: Dict[str, int] = {}
         self._last_tick_dedup: Dict[str, Tuple[str, int, str]] = {}
         self._stock_vwap_state: Dict[str, Dict[str, Any]] = {}
+        self._opening_ranges: Dict[str, Dict[str, Any]] = {}
+        self._opening_ranges_date: str = ""
         self._ka10003_seeded: Set[str] = set()
         self._v_ref_cache: Dict[str, float] = {}
         self._last_block_log_ts: Dict[str, float] = {}
@@ -1015,6 +1025,8 @@ class Scalp120tBot:
                 pos = self.state.get("position")
                 self.state = self._default_state(today_s)
                 self.state["position"] = pos
+                self._opening_ranges.clear()
+                self._opening_ranges_date = today_s
                 self._save_state()
             elif persisted_date != cur_date:
                 # 전일 상태 파일이 메모리에만 당일 기본 상태로 전환된 뒤 무거래가 지속돼도
@@ -2121,6 +2133,15 @@ class Scalp120tBot:
         self._synthetic_accum_vol[cc] = accum_vol
 
         date_s = dt.strftime("%Y%m%d")
+        tick_t = dt.time()
+        if len(time_hhmmss) == 6 and time_hhmmss.isdigit():
+            try:
+                tick_t = dtime(int(time_hhmmss[0:2]), int(time_hhmmss[2:4]), int(time_hhmmss[4:6]))
+            except ValueError:
+                tick_t = dt.time()
+        if dtime(9, 0, 0) <= tick_t < self.opening_range_end_time:
+            self._record_opening_range_tick(cc, price=price, date_s=date_s)
+
         vw_st = self._stock_vwap_state.get(cc)
         if vw_st is None or vw_st.get("date") != date_s:
             vw_st = {"date": date_s, "cum_pv": 0.0, "cum_vol": 0, "ticks": 0}
@@ -3343,12 +3364,17 @@ class Scalp120tBot:
 
     def is_entry_time_allowed(self, now_t: dtime, is_breaking_catalyst: bool = False) -> Tuple[bool, str]:
         """
-        시간대 게이트 (기본 08:00~20:00 전 세션 허용, 단 개장·전환 동시호가 공백 08:50~09:00 / 15:30~15:40 및 force_exit 이후 제외):
+        시간대 게이트 (기본 09:02~20:00 허용: 08:00~08:50 NXT 프리마켓 및 09:00~09:02 장초 2분은 데이터 수합/고저점 탐색 전용,
+        15:30~15:40 전환 동시호가 및 force_exit 이후 제외):
           1) entry_start ~ entry_end: 모든 적격 후보 허용
           2) entry_end < t <= breaking_entry_end: BREAKING_CATALYST 등급만 조건부 개방
         """
         if self.entry_start_time < dtime(9, 0, 0) and (dtime(8, 50, 0) <= now_t < dtime(9, 0, 0)):
             return False, f"개장 동시호가 준비시간({now_t.strftime('%H:%M:%S')})"
+        if now_t < self.entry_start_time:
+            if dtime(8, 0, 0) <= now_t < dtime(9, 0, 0):
+                return False, f"NXT 프리마켓 매수 비활성(데이터 수합 전용 {now_t.strftime('%H:%M:%S')} < {self.entry_start_time.strftime('%H:%M')})"
+            return False, f"장초 고저점 탐색 대기({now_t.strftime('%H:%M:%S')} < {self.entry_start_time.strftime('%H:%M')})"
         if self.entry_end_time > dtime(15, 30, 0) and (dtime(15, 30, 0) < now_t < dtime(15, 40, 0)):
             return False, f"애프터마켓 전환 준비시간({now_t.strftime('%H:%M:%S')})"
         if self.entry_start_time <= self.force_exit_time <= self.entry_end_time and now_t >= self.force_exit_time:
@@ -3359,6 +3385,83 @@ class Scalp120tBot:
         if is_breaking_catalyst and breaking_mode_enabled and (self.entry_end_time < now_t <= self.breaking_entry_end_time):
             return True, "BREAKING_WINDOW"
         return False, f"진입 허용 시간 외({now_t.strftime('%H:%M:%S')})"
+
+    def _record_opening_range_tick(self, code: str, price: float, date_s: str) -> None:
+        """정규장 장초 1~2분간(09:00~opening_range_end_time)의 고점·저점을 기록합니다."""
+        cc = normalize_code(code)
+        if not cc or price <= 0.0:
+            return
+        if self._opening_ranges_date != date_s:
+            self._opening_ranges.clear()
+            self._opening_ranges_date = date_s
+        rec = self._opening_ranges.get(cc)
+        if rec is None or rec.get("date") != date_s:
+            self._opening_ranges[cc] = {
+                "date": date_s,
+                "open_high": float(price),
+                "open_low": float(price),
+                "open_first": float(price),
+                "ticks": 1,
+            }
+        else:
+            if price > rec["open_high"]:
+                rec["open_high"] = float(price)
+            if price < rec["open_low"]:
+                rec["open_low"] = float(price)
+            rec["ticks"] = int(rec.get("ticks", 0) or 0) + 1
+
+    def _get_opening_range(
+        self,
+        code: str,
+        df_1m: Optional[pd.DataFrame] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> Optional[Dict[str, float]]:
+        """WS 장초 틱 우선, 미수신 시 당일 1분봉 [09:00, opening_range_end_time) 고저점 폴백."""
+        cc = normalize_code(code)
+        now = now_dt or datetime.now()
+        today_ymd = now.strftime("%Y%m%d")
+        rec = self._opening_ranges.get(cc)
+        if rec and rec.get("date") == today_ymd and rec.get("open_high", 0.0) > 0 and rec.get("open_low", 0.0) > 0:
+            hi = float(rec["open_high"])
+            lo = float(rec["open_low"])
+            return {
+                "open_high": hi,
+                "open_low": lo,
+                "open_mid": (hi + lo) / 2.0,
+                "range_pct": ((hi - lo) / lo * 100.0) if lo > 0 else 0.0,
+            }
+
+        today_df1, _ = self._extract_today_df1_and_vwap(df_1m, today_ymd)
+        if today_df1.empty:
+            return None
+        try:
+            times_s = None
+            if isinstance(today_df1.index, pd.DatetimeIndex):
+                times_s = today_df1.index.time
+            elif "time" in today_df1.columns:
+                t_parsed = pd.to_datetime(today_df1["time"], errors="coerce")
+                if t_parsed.notna().any():
+                    times_s = t_parsed.dt.time
+            if times_s is None:
+                return None
+            mask = [(t is not None) and (dtime(9, 0, 0) <= t < self.opening_range_end_time) for t in times_s]
+            sub = today_df1.loc[mask]
+            if sub.empty:
+                return None
+            hi_col = "high" if "high" in sub.columns else "close"
+            lo_col = "low" if "low" in sub.columns else "close"
+            hi = float(pd.to_numeric(sub[hi_col], errors="coerce").dropna().max())
+            lo = float(pd.to_numeric(sub[lo_col], errors="coerce").dropna().min())
+            if hi > 0 and lo > 0 and hi >= lo:
+                return {
+                    "open_high": hi,
+                    "open_low": lo,
+                    "open_mid": (hi + lo) / 2.0,
+                    "range_pct": ((hi - lo) / lo * 100.0),
+                }
+        except Exception:
+            return None
+        return None
 
     @staticmethod
     def _count_today_120t_bars(df_120t: Optional[pd.DataFrame], today_ymd: str) -> int:
@@ -3798,6 +3901,39 @@ class Scalp120tBot:
             )
             return {"should_buy": False, "code": cc, "reason": reason_out}
 
+        orng = self._get_opening_range(cc, df_1m=df_1m, now_dt=now)
+        open_pos = 0.0
+        if (
+            orng is not None
+            and self.opening_range_max_pos > 0.0
+            and self.opening_range_end_time <= now.time() < self.opening_range_guard_end_time
+            and orng["range_pct"] >= 0.5
+        ):
+            span = orng["open_high"] - orng["open_low"]
+            open_pos = (price - orng["open_low"]) / span if span > 0 else 0.0
+            if open_pos > self.opening_range_max_pos and price > orng["open_low"] * 1.005:
+                or_msg = (
+                    f"장초 2분 고저범위 상단 대기(현재:{price:,.0f}, 위치:{open_pos*100:.0f}%>"
+                    f"{self.opening_range_max_pos*100:.0f}%, 저:{orng['open_low']:,.0f}/고:{orng['open_high']:,.0f})"
+                )
+                reason_out = f"[장초 저점대기] {or_msg}"
+                self._log_filter_reject(cc, name, "장초 저점대기", or_msg, now_ts=ts)
+                self._log_decision_summary(
+                    status="REJECT", code=cc, name=name, price=price,
+                    gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                    f2_detail=f2_msg, f2_ok=f2_ok,
+                    rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                    block_reason=reason_out, reject_stage="F0_OPEN_RANGE_HIGH", now_ts=ts,
+                )
+                return {
+                    "should_buy": False,
+                    "code": cc,
+                    "open_low": orng["open_low"],
+                    "open_high": orng["open_high"],
+                    "open_pos": round(open_pos, 3),
+                    "reason": reason_out,
+                }
+
         if not f3_ok:
             reason_out = f"[필터3 미달] {f3_msg}"
             self._log_filter_reject(cc, name, "필터3 미달", f3_msg, now_ts=ts)
@@ -3937,6 +4073,9 @@ class Scalp120tBot:
             "accel_3s": f3_info.get("accel_3s"),
             "block_buy_used": f3_info.get("block_buy_used", False),
             "activity_3m": f3_info.get("activity_3m"),
+            "open_low": orng["open_low"] if orng else 0.0,
+            "open_high": orng["open_high"] if orng else 0.0,
+            "open_pos": round(open_pos, 3) if orng else 0.0,
             "net_buy_3m": f3_info.get("net_buy_3m"),
             "quality_score": q_metrics.get("quality_score"),
             "close_pos_5m": q_metrics.get("close_pos_5m"),
@@ -4999,8 +5138,10 @@ class Scalp120tBot:
                 return {"status": "PENDING_EXIT", "exit": exit_res}
             return {"status": "POSITION_EXITED" if exit_res else "HOLDING", "exit": exit_res}
 
-        # 2) REST 휴지기 체크, 10:00 이후 식은 비보유 후보 퇴출, 진입 가능 시간대 확인
+        # 2) REST 휴지기 체크(09:00~09:02 등: REST 없이 WS 스트림·장초 2분 고저 수합만 유지), 10:00 이후 퇴출, 진입 시간대 확인
         if is_rest_quiet_window(now):
+            self.refresh_watch_pool_strength(now_dt=now, now_ts=ts, allow_rest_seed=False)
+            self._sync_ws_subscriptions(now_dt=now)
             return {"status": "REST_QUIET_WINDOW"}
         self._evict_stale_candidates(now_dt=now, now_ts=ts)
 
@@ -5210,8 +5351,11 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="모의 검증 모드(기본값, 실주문 미발송)")
     parser.add_argument("--live", action="store_true", help="실전 주문 활성화 (--dry-run 미지정 시에만 적용)")
     parser.add_argument("--condition-name", type=str, default=DEFAULT_CONDITION_NAME, help="키움 실시간 조건검색식 이름(쉼표 구분 다중 지정 가능)")
-    parser.add_argument("--entry-start", type=str, default="08:00", help="신규 진입 시작 시각(HH:MM, 기본 08:00)")
+    parser.add_argument("--entry-start", type=str, default="09:02", help="신규 진입 시작 시각(HH:MM, 기본 09:02: 08:00~08:50 프리마켓·09:00~09:02 장초 2분 수합 전용)")
     parser.add_argument("--entry-end", type=str, default="20:00", help="신규 진입 종료 시각(HH:MM, 기본 20:00)")
+    parser.add_argument("--opening-range-end", type=str, default="09:02", help="장초 고저점 수합 종료 시각(HH:MM, 기본 09:02)")
+    parser.add_argument("--opening-range-guard-end", type=str, default="09:30", help="장초 고저범위 하단 저점 매수 제한 종료 시각(HH:MM, 기본 09:30)")
+    parser.add_argument("--opening-range-max-pos", type=float, default=0.50, help="장초 2분 고저범위 내 허용 최대 상단 위치(0.50=하단 50%% 이내 저점만 허용, <=0 비활성)")
     parser.add_argument("--breaking-entry-end", type=str, default="20:00", help="BREAKING_CATALYST 조건부 개방 종료 시각(HH:MM, 기본 20:00)")
     parser.add_argument("--force-exit", type=str, default="19:59", help="오버나잇 금지 전량 강제청산 시각(HH:MM, 기본 19:59)")
     parser.add_argument("--loop-end", type=str, default="20:05", help="장 마감 자동 종료 시각(HH:MM, 기본 20:05)")
@@ -5285,6 +5429,9 @@ def main() -> None:
             min_accel_3s=args.min_accel,
             entry_start_time=args.entry_start,
             entry_end_time=args.entry_end,
+            opening_range_end_time=args.opening_range_end,
+            opening_range_guard_end_time=args.opening_range_guard_end,
+            opening_range_max_pos=args.opening_range_max_pos,
             breaking_entry_end_time=args.breaking_entry_end,
             force_exit_time=args.force_exit,
             loop_end_time=args.loop_end,

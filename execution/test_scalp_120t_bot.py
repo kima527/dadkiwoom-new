@@ -422,8 +422,11 @@ class TestScalp120tBot(unittest.TestCase):
                 )
                 self.assertFalse(late_res["should_buy"])
 
-            # 기본 08:00~20:00 풀개방 봇은 08:15 / 13:00 / 16:30 / 19:50 전 세션 허용
-            for h_ok, m_ok in ((8, 15), (13, 0), (16, 30), (19, 50)):
+            # 기본(09:02~20:00) 봇은 08:15/09:01 차단(데이터 수합 전용), 09:02+/13:00/16:30/19:50 허용
+            for h_blk, m_blk in ((8, 15), (9, 1)):
+                blk_win, _ = bot.is_entry_time_allowed(dtime(h_blk, m_blk, 0))
+                self.assertFalse(blk_win, (h_blk, m_blk))
+            for h_ok, m_ok in ((9, 2), (13, 0), (16, 30), (19, 50)):
                 ok_win, _ = bot.is_entry_time_allowed(dtime(h_ok, m_ok, 0))
                 self.assertTrue(ok_win, (h_ok, m_ok))
 
@@ -2512,11 +2515,11 @@ class TestScalp120tBot(unittest.TestCase):
             ws = _DummyWSClient()
             bot.ws_client = ws
 
-            # 1) 08:00~20:00 전 세션 개방 + 개장/전환 동시호가(08:50~09:00, 15:30~15:40) · 19:59+ 제외
-            for t_ok in (dtime(8, 0), dtime(8, 49), dtime(9, 0), dtime(10, 35), dtime(15, 29), dtime(15, 45), dtime(16, 30), dtime(19, 58)):
+            # 1) 기본(09:02~20:00)은 08:00~08:50(프리마켓) · 09:00~09:01(장초 2분) · 동시호가 · 19:59+ 매수 제외
+            for t_ok in (dtime(9, 2), dtime(10, 35), dtime(15, 29), dtime(15, 45), dtime(16, 30), dtime(19, 58)):
                 allowed, tag = bot.is_entry_time_allowed(t_ok)
                 self.assertTrue(allowed, (t_ok, tag))
-            for t_blk in (dtime(7, 59), dtime(8, 55), dtime(15, 35), dtime(19, 59), dtime(20, 1)):
+            for t_blk in (dtime(7, 59), dtime(8, 0), dtime(8, 49), dtime(8, 55), dtime(9, 0), dtime(9, 1), dtime(15, 35), dtime(19, 59), dtime(20, 1)):
                 allowed, tag = bot.is_entry_time_allowed(t_blk)
                 self.assertFalse(allowed, (t_blk, tag))
 
@@ -3172,6 +3175,75 @@ class TestScalp120tBot(unittest.TestCase):
             ))
             self.assertTrue(bot.state["position"]["buy2_done"])
             self.assertEqual(bot.state["position"]["qty"], pos["buy1_qty"] + int(7_920_000.0 // 9990.0))
+
+    def test_35_no_nxt_premarket_buy_and_2m_opening_range_low_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            ws = _DummyWSClient()
+            bot.ws_client = ws
+
+            # 1) 08:15 NXT 프리마켓: 매수 없이 데이터/체결강도 수합 & NXT WS 구독 동기화만 수행
+            t_pre = datetime(2026, 12, 11, 8, 15, 0)
+            bot.on_condition_insert("042700", "Traiding", price_hint=10100.0, name_hint="한미반도체", now_dt=t_pre, now_ts=t_pre.timestamp())
+            bot.on_real_tick({
+                "code": "042700", "exchange": "NXT", "price": 10100.0, "qty": 100,
+                "raw_15": "+100", "accum_volume": 100, "time": "081500",
+            }, now_dt=t_pre, now_ts=t_pre.timestamp())
+            cyc_pre = bot.run_cycle(now_dt=t_pre, now_ts=t_pre.timestamp())
+            self.assertEqual(cyc_pre["status"], "OUTSIDE_ENTRY_WINDOW")
+            self.assertIsNone(bot.state.get("position"))
+            self.assertEqual(ws.top10_sync_calls[-1][1], "NXT")
+
+            # 2) 09:00:10 ~ 09:01:40 (장초 2분간): REST 없이 KRX WS 전환 + 고점(10,500)/저점(10,000) 수합
+            t_o1 = datetime(2026, 12, 11, 9, 0, 15)
+            bot.on_real_tick({
+                "code": "042700", "exchange": "KRX", "price": 10000.0, "qty": 200,
+                "raw_15": "+200", "accum_volume": 200, "time": "090015",
+            }, now_dt=t_o1, now_ts=t_o1.timestamp())
+            t_o2 = datetime(2026, 12, 11, 9, 1, 20)
+            bot.on_real_tick({
+                "code": "042700", "exchange": "KRX", "price": 10500.0, "qty": 300,
+                "raw_15": "+300", "accum_volume": 500, "time": "090120",
+            }, now_dt=t_o2, now_ts=t_o2.timestamp())
+            cyc_open = bot.run_cycle(now_dt=t_o2, now_ts=t_o2.timestamp())
+            self.assertEqual(cyc_open["status"], "REST_QUIET_WINDOW")
+            self.assertIsNone(bot.state.get("position"))
+            self.assertEqual(ws.top10_sync_calls[-1][1], "KRX")
+            orng = bot._get_opening_range("042700", now_dt=t_o2)
+            self.assertIsNotNone(orng)
+            self.assertEqual(orng["open_low"], 10000.0)
+            self.assertEqual(orng["open_high"], 10500.0)
+
+            # 3) 09:05: 장초 2분 고저범위 상단(10,450 -> 위치 90% > 50%)에서는 추격 보류([장초 저점대기])
+            t_hi = datetime(2026, 12, 11, 9, 5, 0)
+            df_hi = _make_120t_sma10_wma_valuewhen_df(entry_price=10450.0)
+            df_daily_hi = _make_gate_above_df(n=40, gate_base=10300.0, final_price=10450.0, freq="1D")
+            df_2m_hi = _make_gate_above_df(n=40, gate_base=10300.0, final_price=10450.0, freq="2min")
+            df_1m_hi = pd.DataFrame({"close": [10100.0] * 10, "volume": [5000] * 10}, index=pd.date_range("2026-12-11 08:52:00", periods=10, freq="1min"))
+            _seed_strong_orderflow_and_accel(bot, "042700", price=10450.0, now_dt=t_hi, n_ticks=32)
+            r_hi = bot.evaluate_entry_candidate(
+                "042700", "한미반도체", 10450.0, df_hi, df_2m_hi, df_daily_hi, df_1m_hi,
+                now_dt=t_hi, now_ts=t_hi.timestamp(),
+            )
+            self.assertFalse(r_hi["should_buy"], r_hi)
+            self.assertIn("장초 저점대기", r_hi["reason"])
+            self.assertGreater(r_hi["open_pos"], 0.50)
+
+            # 4) 09:08: 저점 눌림(10,120 -> 위치 24% <= 50%) + 기본 로직(관문선+F2+F3) 충족 시 매수 승인
+            t_lo = datetime(2026, 12, 11, 9, 8, 0)
+            df_lo = _make_120t_sma10_wma_valuewhen_df(entry_price=10120.0)
+            df_daily_lo = _make_gate_above_df(n=40, gate_base=10000.0, final_price=10120.0, freq="1D")
+            df_2m_lo = _make_gate_above_df(n=40, gate_base=10000.0, final_price=10120.0, freq="2min")
+            _seed_strong_orderflow_and_accel(bot, "042700", price=10120.0, now_dt=t_lo, n_ticks=32)
+            r_lo = bot.evaluate_entry_candidate(
+                "042700", "한미반도체", 10120.0, df_lo, df_2m_lo, df_daily_lo, df_1m_hi,
+                now_dt=t_lo, now_ts=t_lo.timestamp(),
+            )
+            self.assertTrue(r_lo["should_buy"], r_lo)
+            self.assertLessEqual(r_lo["open_pos"], 0.50)
+            self.assertEqual(r_lo["open_low"], 10000.0)
+            self.assertEqual(r_lo["open_high"], 10500.0)
 
 
 if __name__ == "__main__":
