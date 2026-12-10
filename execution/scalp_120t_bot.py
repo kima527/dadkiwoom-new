@@ -2913,13 +2913,15 @@ class Scalp120tBot:
         current_price: Optional[float] = None,
     ) -> Tuple[bool, str, str, float]:
         """
-        필터 2(이중 신호):
+        필터 2(3중 OR 신호):
           수식1) A = MA(C, 10, 단순); M5 = MA(C, 5, 가중); M20 = MA(C, 20, 가중);
                  B_vw = ValueWhen(1, CrossUp(M5, M20), M5);
                  CrossUp(A, B_vw) && C >= MA(C, 40, 단순) && C < MA(C, 120, 단순)
           수식2) A = MA(C, 10, 단순); B_20 = MA(C, 20, 단순);
                  CrossUp(A, B_20) && C < MA(C, 120, 단순)
-        둘 중 하나 이상 충족 시 진입 허용.
+          수식3) SMA 40-60 데드크로스(SMA40 < SMA60) 이후 두 선이 연속 하락 추세일 때
+                 SMA60 상승 전환(SMA60[-3] > SMA60[-2] < SMA60[-1])
+        셋 중 하나 이상 충족 시 진입 허용.
         반환: (통과 여부, 사유, 진입 봉 dedup key, 2차 80% 매수 목표가 sma10_price)
         """
         df_work = _normalize_candle_df(df_120t)
@@ -2942,6 +2944,7 @@ class Scalp120tBot:
         m5 = calculate_wma(close_s, 5)
         m20 = calculate_wma(close_s, 20)
         sma40 = close_s.rolling(40).mean()
+        sma60 = close_s.rolling(60).mean()
         sma120 = close_s.rolling(120).mean()
         cond = (m5.shift(1) <= m20.shift(1)) & (m5 > m20)
         b_vw = pd.Series(np.where(cond, m5, np.nan), index=close_s.index).ffill()
@@ -2956,10 +2959,22 @@ class Scalp120tBot:
         if any(not np.isfinite(v) or v <= 0.0 for v in (a_cur, a_prev, c_cur, s120_cur)):
             return False, "SMA10/SMA120 계산 불가", "", 0.0
 
+        s40_prev = float(sma40.iloc[-2]) if len(sma40) >= 2 else float("nan")
+        s40_prev2 = float(sma40.iloc[-3]) if len(sma40) >= 3 else float("nan")
+        s40_prev3 = float(sma40.iloc[-4]) if len(sma40) >= 4 else float("nan")
+        s60_cur = float(sma60.iloc[-1]) if len(sma60) >= 1 else float("nan")
+        s60_prev = float(sma60.iloc[-2]) if len(sma60) >= 2 else float("nan")
+        s60_prev2 = float(sma60.iloc[-3]) if len(sma60) >= 3 else float("nan")
+        s60_prev3 = float(sma60.iloc[-4]) if len(sma60) >= 4 else float("nan")
+
         has_vw = all(np.isfinite(v) and v > 0.0 for v in (b_vw_cur, b_vw_prev, s40_cur))
         has_b20 = all(np.isfinite(v) and v > 0.0 for v in (b20_cur, b20_prev))
-        if (not has_vw) and (not has_b20):
-            return False, "SMA10/WMA5-20 ValueWhen·SMA20 기준선 미형성", "", 0.0
+        has_s40_60 = all(
+            np.isfinite(v) and v > 0.0
+            for v in (s40_cur, s40_prev, s40_prev2, s40_prev3, s60_cur, s60_prev, s60_prev2, s60_prev3)
+        )
+        if (not has_vw) and (not has_b20) and (not has_s40_60):
+            return False, "SMA10/WMA5-20 ValueWhen·SMA20·SMA60 기준선 미형성", "", 0.0
 
         sig1_cross = has_vw and (a_prev <= b_vw_prev) and (a_cur > b_vw_cur)
         sig1_ok = bool(sig1_cross and (c_cur >= s40_cur) and (c_cur < s120_cur))
@@ -2967,7 +2982,20 @@ class Scalp120tBot:
         sig2_cross = has_b20 and (a_prev <= b20_prev) and (a_cur > b20_cur)
         sig2_ok = bool(sig2_cross and (c_cur < s120_cur))
 
-        if not (sig1_ok or sig2_ok):
+        # 수식3: SMA 40-60 데드크로스(40 < 60) 이후 두 선 연속 하락 추세 중 SMA60 상승 전환
+        sig3_ok = bool(
+            has_s40_60
+            and (s40_cur < s60_cur)
+            and (s40_prev < s60_prev)
+            and (
+                (s40_cur <= s40_prev + 1e-9 and s40_prev < s40_prev2 - 1e-9)
+                or (s40_prev < s40_prev2 - 1e-9 and s40_prev2 < s40_prev3 - 1e-9)
+            )
+            and (s60_prev < s60_prev2 - 1e-9 and s60_prev2 < s60_prev3 - 1e-9)
+            and (s60_cur > s60_prev + 1e-9)
+        )
+
+        if not (sig1_ok or sig2_ok or sig3_ok):
             if (sig1_cross or sig2_cross) and c_cur >= s120_cur:
                 return False, f"SMA120 상회 제외(C:{c_cur:,.0f}>=S120:{s120_cur:,.1f})", "", 0.0
             if sig1_cross and (not sig2_cross) and has_vw and c_cur < s40_cur:
@@ -2978,9 +3006,10 @@ class Scalp120tBot:
                 ), "", 0.0
             vw_txt = f"{b_vw_cur:,.1f}" if has_vw else "미형성"
             b20_txt = f"{b20_cur:,.1f}" if has_b20 else "미형성"
+            s60_txt = f"{s60_prev:,.1f}->{s60_cur:,.1f}" if has_s40_60 else "미형성"
             return False, (
-                f"SMA10×WMA5-20 ValueWhen·SMA20 미돌파"
-                f"(A:{a_cur:,.1f}/B_vw:{vw_txt}/B20:{b20_txt}, prev:{a_prev:,.1f})"
+                f"SMA10×WMA5-20 ValueWhen·SMA20·S60전환 미충족"
+                f"(A:{a_cur:,.1f}/B_vw:{vw_txt}/B20:{b20_txt}, prev:{a_prev:,.1f}, S60:{s60_txt})"
             ), "", 0.0
 
         sma10_target = snap_price_to_krx_tick(a_cur)
@@ -2989,24 +3018,40 @@ class Scalp120tBot:
             sma10_target = min(sma10_target, c_snapped)
 
         t_bar = str(df_work["time"].iloc[-1]).strip() if "time" in df_work.columns else ""
-        if sig1_ok and sig2_ok:
+        if sig1_ok and sig2_ok and not sig3_ok:
             gc_key = f"SMA10_DUAL|{t_bar or round(a_cur, 2)}|{round(b20_cur, 2)}"
             msg = (
                 f"SMA10×WMA5-20+SMA20(B) 동시돌파(A:{a_cur:,.1f}>B_vw:{b_vw_cur:,.1f}/B20:{b20_cur:,.1f}, "
                 f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
             )
-        elif sig1_ok:
+        elif sig1_ok and not sig2_ok and not sig3_ok:
             gc_key = f"SMA10_WMA_VW|{t_bar or round(b_vw_cur, 2)}|{round(s40_cur, 2)}"
             msg = (
                 f"SMA10×WMA5-20(B) 돌파(A:{a_cur:,.1f}>B:{b_vw_cur:,.1f}, "
                 f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
             )
-        else:
+        elif sig2_ok and not sig1_ok and not sig3_ok:
             gc_key = f"SMA10_20_GC|{t_bar or round(b20_cur, 2)}|{round(s120_cur, 2)}"
             msg = (
                 f"SMA10×SMA20(B) 돌파(A:{a_cur:,.1f}>B:{b20_cur:,.1f}, "
                 f"C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
             )
+        elif sig3_ok and not sig1_ok and not sig2_ok:
+            gc_key = f"SMA60_TURN_DC|{t_bar or round(s60_cur, 2)}|{round(s40_cur, 2)}"
+            msg = (
+                f"SMA40-60 DC 후 60선 상승전환(S40:{s40_cur:,.1f}<S60:{s60_cur:,.1f}, "
+                f"S60:{s60_prev2:,.1f}→{s60_prev:,.1f}→{s60_cur:,.1f}, C:{c_cur:,.0f})"
+            )
+        else:
+            tags: List[str] = []
+            if sig1_ok:
+                tags.append(f"SMA10×WMA5-20(A:{a_cur:,.1f}>B:{b_vw_cur:,.1f})")
+            if sig2_ok:
+                tags.append(f"SMA10×SMA20(A:{a_cur:,.1f}>B:{b20_cur:,.1f})")
+            if sig3_ok:
+                tags.append(f"SMA60상승전환(S40:{s40_cur:,.1f}<S60:{s60_cur:,.1f})")
+            gc_key = f"SMA10_MULTI|{t_bar or round(a_cur, 2)}|{round(s60_cur, 2)}"
+            msg = " + ".join(tags) + f" | C:{c_cur:,.0f}"
         return True, msg, gc_key, sma10_target
 
     @classmethod

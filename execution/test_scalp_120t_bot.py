@@ -204,18 +204,51 @@ def _make_120t_sma10_wma_valuewhen_df(
 
 def _make_120t_sma10_20_gc_df(entry_price: float = 10500.0) -> pd.DataFrame:
     """
-    120틱 매수 수식2(CrossUp(SMA10, SMA20) && C < SMA120, 수식1은 미충족) 전용 결정론적 123봉 시계열.
-    entry_price=10500.0 기준 SMA10 = 10410.0, SMA20 = 10404.0, C < SMA40 < SMA120.
+    120틱 매수 수식2(CrossUp(SMA10, SMA20) && C < SMA120, 수식1·3은 미충족) 전용 결정론적 123봉 시계열.
+    entry_price=10500.0 기준 SMA10 = 10410.0, SMA20 = 10404.0, C < SMA40, C < SMA120(~11,154), S60 하락 유지.
     """
     scale = float(entry_price) / 10500.0 if entry_price else 1.0
     closes = (
-        [11500.0 * scale] * 102
+        [10000.0 * scale] * 50
+        + [12500.0 * scale] * 52
         + [10420.0 * scale] * 10
         + [10200.0 * scale]
         + [10400.0 * scale] * 9
         + [float(entry_price)]
     )
     t0 = datetime(2026, 12, 5, 9, 10, 0)
+    return pd.DataFrame([
+        {
+            "time": (t0 + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+            "open": round(c * 0.999, 2),
+            "high": round(c * 1.002, 2),
+            "low": round(c * 0.998, 2),
+            "close": round(c, 2),
+            "volume": 5000,
+        }
+        for i, c in enumerate(closes)
+    ])
+
+
+def _make_120t_sma40_60_dc_turn_df(
+    entry_price: float = 10050.0,
+    low_early_for_sma120: bool = False,
+) -> pd.DataFrame:
+    """
+    120틱 매수 수식3(SMA40-60 DC 이후 두 선 하락 추세 중 SMA60 상승 전환, 수식1·2는 미충족) 122봉 시계열.
+    entry_price=10050.0 기준 SMA10 = 9999.6(스냅 9,990), S40 < S60 하락 중 S60 상승 전환.
+    """
+    scale = float(entry_price) / 10050.0 if entry_price else 1.0
+    early = 9600.0 if low_early_for_sma120 else 10500.0
+    closes = (
+        [early * scale] * 55
+        + [10400.0 * scale] * 6
+        + [9700.0 * scale] * 2
+        + [10800.0 * scale] * 19
+        + [(10300.0 - 9.0 * i) * scale for i in range(39)]
+        + [float(entry_price)]
+    )
+    t0 = datetime(2026, 12, 5, 9, 20, 0)
     return pd.DataFrame([
         {
             "time": (t0 + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"),
@@ -2793,7 +2826,7 @@ class TestScalp120tBot(unittest.TestCase):
         df_sub40 = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0)
         ok_sub40, msg_sub40, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_sub40, current_price=9600.0)
         self.assertFalse(ok_sub40)
-        self.assertIn("미돌파", msg_sub40 if "미돌파" in msg_sub40 else "SMA40 하회")
+        self.assertTrue(any(k in msg_sub40 for k in ("미충족", "미돌파", "SMA40 하회")), msg_sub40)
 
         # 2) 예수금 20% 1차 매수 + 직전 봉 최저가 80% 2차 매수(--dry-run 터치 체결 평단 합산) + 다단 기준선 추격 & SMA10-60 DC 청산
         with tempfile.TemporaryDirectory() as tmp:
@@ -3034,6 +3067,62 @@ class TestScalp120tBot(unittest.TestCase):
                 )
                 self.assertEqual(pos_fb["buy2_target_price"], 10410.0)
                 self.assertEqual(pos_fb["pending_buy2"]["price"], 10410.0)
+
+    def test_34_sma40_60_dc_downtrend_sma60_turn_up_entry(self):
+        # 1) 수식3(SMA40-60 DC 이후 두 선 연속 하락 추세 중 SMA60 상승 전환) 단독 충족 검증
+        df_s3 = _make_120t_sma40_60_dc_turn_df(entry_price=10050.0, low_early_for_sma120=False)
+        ok_s3, msg_s3, key_s3, sma10_s3 = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s3, current_price=10050.0)
+        self.assertTrue(ok_s3, msg_s3)
+        self.assertIn("SMA40-60 DC 후 60선 상승전환", msg_s3)
+        self.assertTrue(key_s3.startswith("SMA60_TURN_DC|"))
+        self.assertEqual(sma10_s3, 9990.0)
+
+        # C >= SMA120 구간이라도 수식3(40-60 DC 하락 중 60선 상승 전환)은 유효 허용
+        df_s3_above120 = _make_120t_sma40_60_dc_turn_df(entry_price=10050.0, low_early_for_sma120=True)
+        ok_above120, msg_above120, key_above120, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(
+            df_s3_above120, current_price=10050.0
+        )
+        self.assertTrue(ok_above120, msg_above120)
+        self.assertTrue(key_above120.startswith("SMA60_TURN_DC|"))
+
+        # SMA60 아직 미전환(9,640 < C[-61]=9,700 계속 하락) 시 차단
+        ok_no_turn, msg_no_turn, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s3, current_price=9640.0)
+        self.assertFalse(ok_no_turn)
+        self.assertIn("미충족", msg_no_turn)
+
+        # SMA40 >= SMA60 정배열 상태에서는 수식3 미발동
+        df_bull_40_60 = pd.DataFrame({"close": [10000.0] * 65 + [9800.0] * 40 + [10200.0 - 5.0 * i for i in range(18)] + [10250.0]})
+        ok_no_dc, _, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_bull_40_60)
+        self.assertFalse(ok_no_dc)
+
+        # 2) run_cycle 통합: 수식3 진입 -> 1차 20% @ 10,050 + 2차 80% @ SMA10(9,990) 대기·체결
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            fin_px = 10050.0
+            api.prices["042700"] = fin_px
+            api.daily_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="1D")
+            api.m2_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="2min")
+            api.m1_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1min")
+            api.t120_dfs["042700"] = df_s3
+
+            bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체")
+            t0 = datetime(2026, 12, 10, 9, 40, 0)
+            _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t0, n_ticks=32)
+
+            cyc = bot.run_cycle(now_dt=t0, now_ts=t0.timestamp())
+            self.assertEqual(cyc["status"], "ENTERED")
+            pos = cyc["position"]
+            self.assertTrue(pos["entry_gc_key"].startswith("SMA60_TURN_DC|"))
+            self.assertEqual(pos["buy1_qty"], int(2_000_000.0 // fin_px))
+            self.assertEqual(pos["pending_buy2"]["price"], 9990.0)
+            self.assertEqual(pos["pending_buy2"]["qty"], int(7_920_000.0 // 9990.0))
+
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=9990.0, now_dt=t0 + timedelta(seconds=10), now_ts=t0.timestamp() + 10.0
+            ))
+            self.assertTrue(bot.state["position"]["buy2_done"])
+            self.assertEqual(bot.state["position"]["qty"], pos["buy1_qty"] + int(7_920_000.0 // 9990.0))
 
 
 if __name__ == "__main__":
