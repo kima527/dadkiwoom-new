@@ -550,6 +550,9 @@ logger = logging.getLogger("Daily5LinesBot")
 
 def configure_daily_logger() -> None:
     """일봉 5대선 봇 로거 설정."""
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")

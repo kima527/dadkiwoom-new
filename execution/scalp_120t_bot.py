@@ -131,12 +131,22 @@ REST_QUIET_MORNING = (dtime(9, 0, 0), dtime(9, 2, 0))
 REST_QUIET_AFTER = (dtime(15, 30, 0), dtime(15, 45, 0))
 
 logger = logging.getLogger("Scalp120tBot")
+decision_logger = logging.getLogger("decision")
+decision_logger.setLevel(logging.INFO)
+decision_logger.propagate = False
 
 
 def configure_scalp_logger(log_dir: str = DEFAULT_LOG_DIR) -> None:
-    """120틱 단타 봇 로거 설정."""
+    """120틱 단타 봇 로거 및 매매/필터 판정 전용 파일 핸들러 설정."""
     os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, f"scalp_120t_{datetime.now().strftime('%Y%m%d')}.log")
+    today_str = datetime.now().strftime("%Y%m%d")
+
+    # 1. httpx/requests의 반복적인 HTTP Request 로그 숨기기
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+    log_path = os.path.join(log_dir, f"scalp_120t_{today_str}.log")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")
@@ -152,6 +162,19 @@ def configure_scalp_logger(log_dir: str = DEFAULT_LOG_DIR) -> None:
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(fmt)
         root.addHandler(sh)
+
+    # 2. 매매 및 필터 판정 전용 파일 핸들러 분리
+    decision_log_path = os.path.join(log_dir, f"decision_120t_{today_str}.log")
+    if not any(
+        isinstance(h, logging.FileHandler)
+        and os.path.abspath(getattr(h, "baseFilename", "")) == os.path.abspath(decision_log_path)
+        for h in decision_logger.handlers
+    ):
+        decision_handler = logging.FileHandler(decision_log_path, encoding="utf-8")
+        decision_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s"))
+        decision_logger.addHandler(decision_handler)
+    decision_logger.setLevel(logging.INFO)
+    decision_logger.propagate = False
 
 
 def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
@@ -795,6 +818,7 @@ class Scalp120tBot:
         late_min_quality_score: float = 55.0,
         min_v_3m_anti_spoof_won: float = 5_000_000.0,
         block_buy_min_net_won: float = 20_000_000.0,
+        decision_log_throttle_sec: float = 10.0,
     ) -> None:
         if (not HAS_REAL_API or RealAPIAdapter is None) and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_API_ERR}")
@@ -901,6 +925,8 @@ class Scalp120tBot:
         self._block_log_throttle_sec: float = 15.0
         self._last_filter_reject_log: Dict[Tuple[str, str], float] = {}
         self._filter_reject_log_throttle_sec: float = 60.0
+        self.decision_log_throttle_sec: float = max(0.0, float(decision_log_throttle_sec))
+        self._last_decision_log: Dict[str, Tuple[float, Tuple[Any, ...]]] = {}
 
         # 실시간 Top 5 체결강도 상시 워커 상태 (grp_no='5' 감시 풀 전용)
         self.enable_strength_worker: bool = bool(enable_strength_worker)
@@ -2833,14 +2859,14 @@ class Scalp120tBot:
         return base_line, base_src, whale_line, whale_src
 
     @staticmethod
-    def check_macro_theme_gate_above(
+    def _inspect_macro_theme_gates(
         price: float,
         df_2m: Optional[pd.DataFrame] = None,
         df_daily: Optional[pd.DataFrame] = None,
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[bool, str, List[float]]:
         """
-        필터 1: 2분봉 또는 일봉 급등관문선(theme_gate) 상단 위치 확인.
-        유효하게 산출된 관문선이 존재하고 현재가가 관문선 이상(오차 0.2% 이내 허용)일 때 통과.
+        필터 1 공통 산출: 2분봉/일봉 급등관문선(theme_gate) 값과 상단 통과 여부를 반환합니다.
+        반환: (통과 여부, 설명 문구, 산출된 관문선 가격 목록)
         """
         checks: List[Tuple[str, float, bool]] = []
         for label, raw_df in (("2분봉", df_2m), ("일봉", df_daily)):
@@ -2857,13 +2883,28 @@ class Scalp120tBot:
             if gate_val > 0:
                 checks.append((label, gate_val, price >= gate_val * 0.998))
 
+        gate_vals = [gv for _, gv, _ in checks]
         if not checks:
-            return False, "급등관문선 미형성"
+            return False, "급등관문선 미형성", gate_vals
         failed = [f"{lbl}({gv:,.0f})" for lbl, gv, ok in checks if not ok]
         if failed:
-            return False, f"급등관문선 하단({', '.join(failed)} > 현재가 {price:,.0f})"
+            return False, f"급등관문선 하단({', '.join(failed)} > 현재가 {price:,.0f})", gate_vals
         passed_lbl = ", ".join(f"{lbl}({gv:,.0f})" for lbl, gv, _ in checks)
-        return True, f"급등관문선 상단({passed_lbl})"
+        return True, f"급등관문선 상단({passed_lbl})", gate_vals
+
+    @classmethod
+    def check_macro_theme_gate_above(
+        cls,
+        price: float,
+        df_2m: Optional[pd.DataFrame] = None,
+        df_daily: Optional[pd.DataFrame] = None,
+    ) -> Tuple[bool, str]:
+        """
+        필터 1: 2분봉 또는 일봉 급등관문선(theme_gate) 상단 위치 확인.
+        유효하게 산출된 관문선이 존재하고 현재가가 관문선 이상(오차 0.2% 이내 허용)일 때 통과.
+        """
+        ok, msg, _ = cls._inspect_macro_theme_gates(price, df_2m=df_2m, df_daily=df_daily)
+        return ok, msg
 
     @classmethod
     def evaluate_120t_sma10_wma5_20_entry(
@@ -3287,6 +3328,46 @@ class Scalp120tBot:
             logger.info(f"🚫 [{name or cc}({cc})] 120T_OVERHEAT_BLOCK: {filter_msg}")
             self._last_120t_filter_log[cc] = (now_ts, msg_tag)
 
+    def _log_decision_summary(
+        self,
+        *,
+        status: str,
+        code: str,
+        name: str,
+        price: float,
+        gate_diff_pct: float,
+        f1_ok: bool,
+        f2_detail: str,
+        f2_ok: bool,
+        rvp60: float,
+        accel3s: float,
+        net3m: float,
+        f3_ok: bool,
+        block_reason: str,
+        reject_stage: str,
+        now_ts: float,
+    ) -> None:
+        """필터 1·2·3 수치를 모두 계산한 뒤 전용 decision 로거에 통합 판정 내역을 기록합니다."""
+        cc = normalize_code(code)
+        sig_key = (status, bool(f1_ok), bool(f2_ok), bool(f3_ok), reject_stage)
+        if status != "BUY_SIGNAL":
+            prev = self._last_decision_log.get(cc)
+            if (
+                prev is not None
+                and prev[1] == sig_key
+                and now_ts >= prev[0]
+                and (now_ts - prev[0]) < self.decision_log_throttle_sec
+            ):
+                return
+        self._last_decision_log[cc] = (now_ts, sig_key)
+        decision_logger.info(
+            f"[{status}] {name or cc}({cc}) | 현재가:{price:,.0f} | "
+            f"F1_관문괴리:{gate_diff_pct:+.2f}%({f1_ok}) | "
+            f"F2_지표:{f2_detail}({f2_ok}) | "
+            f"F3_RVP:{rvp60:.1f}%/A3s:{accel3s:.1f}/순매수:{net3m:+.1f}M({f3_ok}) | "
+            f"사유:{block_reason}"
+        )
+
     def _log_filter_reject(self, code: str, name: str, tag: str, reason: str, now_ts: float) -> None:
         """[필터1/2/3] 진입 탈락 사유를 종목·단계별 60초 간격으로 기록."""
         cc = normalize_code(code)
@@ -3495,64 +3576,148 @@ class Scalp120tBot:
             max_ma60_disp_pct=self.max_ma60_disp_pct,
             max_5m_surge_pct=self.max_5m_surge_pct,
         )
-        if overheated:
-            self._log_overheat_block(cc, name, price, overheat_reason, now_ts=ts)
-            return {
-                "should_buy": False,
-                "code": cc,
-                "market": mkt,
-                "overheat_reason": overheat_reason,
-                "reason": f"OVERHEAT_BLOCK: {overheat_reason}",
-            }
 
-        # 2) 필터 1: 테마급등관문선 상단 + 관문선 대비 +1.5% 이내(과도한 추격 방지)
-        gate_ok, gate_msg = self.check_macro_theme_gate_above(price, df_2m=df_2m, df_daily=df_daily)
-        if not gate_ok:
-            self._log_filter_reject(cc, name, "필터1 미달", gate_msg, now_ts=ts)
-            return {"should_buy": False, "code": cc, "reason": f"[필터1 미달] {gate_msg}"}
-
+        # 2) 필터 1~3 지표 전체 선계산 (탈락 사유·통합 decision 로깅 시 3중 필터 수치 동시 관측)
+        gate_ok, gate_msg, macro_gate_vals = self._inspect_macro_theme_gates(
+            price, df_2m=df_2m, df_daily=df_daily
+        )
         gate_price, gate_line_src = self.extract_entry_gate_line(
             price,
             df_120t=df_120t,
             df_2m=df_2m,
             df_daily=df_daily,
         )
-        if gate_price > 0 and price > gate_price * 1.015:
-            chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {gate_price * 1.015:,.0f})"
-            self._log_filter_reject(cc, name, "필터1 추격차단", chase_msg, now_ts=ts)
-            return {"should_buy": False, "code": cc, "reason": f"[필터1 미달] {chase_msg}"}
+        f1_chase_ok = not (gate_price > 0 and price > gate_price * 1.015)
+        f1_ok = bool(gate_ok and f1_chase_ok)
+        if gate_ok and gate_price > 0:
+            ref_gate_px = gate_price
+        elif macro_gate_vals:
+            failed_above = [g for g in macro_gate_vals if g > 0 and price < g * 0.998]
+            ref_gate_px = max(failed_above) if failed_above else (gate_price if gate_price > 0 else max(macro_gate_vals))
+        else:
+            ref_gate_px = gate_price
+        gate_diff_pct = (((price - ref_gate_px) / ref_gate_px) * 100.0) if ref_gate_px > 0 else 0.0
 
-        # 3) 필터 2(개편): 120틱 SMA10 × ValueWhen(CrossUp(WMA5,WMA20), WMA5) 상향돌파 & SMA40 <= C < SMA120
-        f2_ok, f2_msg, entry_gc_key, prior_bar_low = self.evaluate_120t_sma10_wma5_20_entry(
+        f2_formula_ok, f2_msg, entry_gc_key, prior_bar_low = self.evaluate_120t_sma10_wma5_20_entry(
             df_120t, current_price=price
         )
-        if not f2_ok:
-            self._log_filter_reject(cc, name, "필터2 미달", f2_msg, now_ts=ts)
-            return {"should_buy": False, "code": cc, "reason": f"[필터2 미달] {f2_msg}"}
-        if entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or ""):
-            dup_msg = f"동일 SMA10×WMA5-20 진입 파동 기매매({entry_gc_key})"
-            self._log_filter_reject(cc, name, "필터2 중복차단", dup_msg, now_ts=ts)
-            return {"should_buy": False, "code": cc, "reason": f"[필터2 중복차단] {dup_msg}"}
-        if self._is_code_in_exit_or_evict_cooldown(cc, ts=ts, allow_breaking=allow_breaking):
-            return {"should_buy": False, "code": cc, "reason": "청산·퇴출 재진입 쿨다운 중"}
-
+        is_f2_dup = bool(
+            f2_formula_ok and entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or "")
+        )
+        is_f2_cooldown = bool(
+            f2_formula_ok
+            and (not is_f2_dup)
+            and self._is_code_in_exit_or_evict_cooldown(cc, ts=ts, allow_breaking=allow_breaking)
+        )
+        f2_ok = bool(f2_formula_ok and (not is_f2_dup) and (not is_f2_cooldown))
         trigger_tag = f2_msg
 
-        # 4) 필터 3: 최소 수급(RVP60 + 실거래대금 + 3초가속/블록매수 예외)
         f3_ok, f3_info = self.check_order_flow_and_accel(
             cc, df_1m=df_1m, now_ts=ts, min_rvp_override=eff_min_rvp, is_nxt=nxt_flag
         )
-        if not f3_ok:
-            f3_msg = f3_info.get("fail_reason") or (
-                f"rvp_valid={f3_info.get('rvp_valid')}, "
-                f"rvp60={f3_info.get('rvp_60s')}%<{eff_min_rvp}%, "
-                f"accel3s={f3_info.get('accel_3s')}<{self.min_accel_3s}"
+        rvp60 = float(f3_info.get("rvp_60s", 0.0) or 0.0)
+        accel3s = float(f3_info.get("accel_3s", 0.0) or 0.0)
+        net3m = float(f3_info.get("net_buy_3m", 0.0) or 0.0) / 1e6
+        f3_msg = f3_info.get("fail_reason") or (
+            f"rvp_valid={f3_info.get('rvp_valid')}, "
+            f"rvp60={f3_info.get('rvp_60s')}%<{eff_min_rvp}%, "
+            f"accel3s={f3_info.get('accel_3s')}<{self.min_accel_3s}"
+        )
+
+        # 단계별 차단 판정 및 decision_logger 통합 출력
+        if overheated:
+            reason_out = f"OVERHEAT_BLOCK: {overheat_reason}"
+            self._log_overheat_block(cc, name, price, overheat_reason, now_ts=ts)
+            self._log_decision_summary(
+                status="OVERHEAT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="OVERHEAT", now_ts=ts,
             )
-            self._log_filter_reject(cc, name, "필터3 미달", f3_msg, now_ts=ts)
             return {
                 "should_buy": False,
                 "code": cc,
-                "reason": f"[필터3 미달] {f3_msg}",
+                "market": mkt,
+                "overheat_reason": overheat_reason,
+                "reason": reason_out,
+            }
+
+        if not gate_ok:
+            reason_out = f"[필터1 미달] {gate_msg}"
+            self._log_filter_reject(cc, name, "필터1 미달", gate_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="F1_GATE", now_ts=ts,
+            )
+            return {"should_buy": False, "code": cc, "reason": reason_out}
+
+        if not f1_chase_ok:
+            chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {gate_price * 1.015:,.0f})"
+            reason_out = f"[필터1 미달] {chase_msg}"
+            self._log_filter_reject(cc, name, "필터1 추격차단", chase_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="F1_CHASE", now_ts=ts,
+            )
+            return {"should_buy": False, "code": cc, "reason": reason_out}
+
+        if not f2_formula_ok:
+            reason_out = f"[필터2 미달] {f2_msg}"
+            self._log_filter_reject(cc, name, "필터2 미달", f2_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="F2_FORMULA", now_ts=ts,
+            )
+            return {"should_buy": False, "code": cc, "reason": reason_out}
+
+        if is_f2_dup:
+            dup_msg = f"동일 SMA10×WMA5-20 진입 파동 기매매({entry_gc_key})"
+            reason_out = f"[필터2 중복차단] {dup_msg}"
+            self._log_filter_reject(cc, name, "필터2 중복차단", dup_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="F2_DUP", now_ts=ts,
+            )
+            return {"should_buy": False, "code": cc, "reason": reason_out}
+
+        if is_f2_cooldown:
+            reason_out = "청산·퇴출 재진입 쿨다운 중"
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="COOLDOWN", now_ts=ts,
+            )
+            return {"should_buy": False, "code": cc, "reason": reason_out}
+
+        if not f3_ok:
+            reason_out = f"[필터3 미달] {f3_msg}"
+            self._log_filter_reject(cc, name, "필터3 미달", f3_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=reason_out, reject_stage="F3_FLOW", now_ts=ts,
+            )
+            return {
+                "should_buy": False,
+                "code": cc,
+                "reason": reason_out,
             }
 
         # 4.5) 모멘텀 품질 점수화 & 14:00 이후 슈퍼파워 게이트(압도적 수급+윗꼬리 없는 돌파만 허용)
@@ -3591,13 +3756,21 @@ class Scalp120tBot:
 
             if late_fails:
                 super_msg = "오후장 슈퍼파워 미달(" + ", ".join(late_fails) + ")"
+                reason_out = f"[필터4 오후장슈퍼파워] {super_msg}"
                 self._log_filter_reject(cc, name, "필터4 오후장슈퍼파워", super_msg, now_ts=ts)
+                self._log_decision_summary(
+                    status="REJECT", code=cc, name=name, price=price,
+                    gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                    f2_detail=f2_msg, f2_ok=f2_ok,
+                    rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                    block_reason=reason_out, reject_stage="F4_LATE_POWER", now_ts=ts,
+                )
                 return {
                     "should_buy": False,
                     "code": cc,
                     "quality_score": q_score,
                     "close_pos_5m": cpos_5m,
-                    "reason": f"[필터4 오후장슈퍼파워] {super_msg}",
+                    "reason": reason_out,
                 }
 
         # 5) 현실적 손익비 체크: 상위 목표 기준선까지 최소 +0.4% 미만이면 패스
@@ -3621,6 +3794,13 @@ class Scalp120tBot:
         if base_line > 0 and base_line < price * 1.004 and not has_higher_gijun:
             rr_msg = f"목표가 여력 부족(기준선:{base_line:,.0f} < {price * 1.004:,.0f})"
             self._log_filter_reject(cc, name, "필터5 목표여력부족", rr_msg, now_ts=ts)
+            self._log_decision_summary(
+                status="REJECT", code=cc, name=name, price=price,
+                gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                f2_detail=f2_msg, f2_ok=f2_ok,
+                rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                block_reason=rr_msg, reject_stage="F5_RR", now_ts=ts,
+            )
             return {"should_buy": False, "code": cc, "reason": rr_msg}
 
         entry_stop_price = compute_entry_stop_price(price, gate_line_at_entry=gate_price)
@@ -3628,6 +3808,14 @@ class Scalp120tBot:
         target_note = (
             f"추격기준선:{target_gijun:,.0f}원({len(gijun_levels)}단)" if target_gijun > 0 else "기준선미형성"
         ) + (f"/2차대기저가:{prior_bar_low:,.0f}원" if prior_bar_low > 0 else "")
+
+        self._log_decision_summary(
+            status="BUY_SIGNAL", code=cc, name=name, price=price,
+            gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+            f2_detail=f2_msg, f2_ok=f2_ok,
+            rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+            block_reason=f"전필터통과({target_note})", reject_stage="PASS", now_ts=ts,
+        )
 
         return {
             "should_buy": True,
@@ -3781,6 +3969,10 @@ class Scalp120tBot:
                 f"💻 {mode_tag} [120틱 1차매수(20%)] {sig_name}({cc}) {qty}주 @ {price:,.0f}원 "
                 f"(1차:{budget:,.0f}원, 총할당:{total_alloc:,.0f}원, 2차저점대기:{buy2_qty}주@{buy2_px:,.0f}원, 손절:{entry_stop_price:,.0f}원) | {sig_reason}"
             )
+            decision_logger.info(
+                f"[BUY_1 {mode_tag}] {sig_name}({cc}) | {qty}주 @ {price:,.0f}원 | "
+                f"2차대기:{buy2_qty}주@{buy2_px:,.0f}원 | 손절:{entry_stop_price:,.0f}원 | 사유:{sig_reason}"
+            )
         else:
             ex_hint = self._get_ws_exchange_hint(now_dt=now)
             buy_otype = "00" if ex_hint in ("NXT", "AFTER") else "03"
@@ -3789,9 +3981,14 @@ class Scalp120tBot:
                 ord_no = self.api.place_buy_order(cc, qty, price=int(price), order_type=buy_otype, exchange_override=buy_exch)
             if not ord_no:
                 logger.error(f"❌ [LIVE 120틱 1차매수 실패] {sig_name}({cc}) {qty}주")
+                decision_logger.warning(f"[BUY_1_FAIL {mode_tag}] {sig_name}({cc}) | {qty}주 @ {price:,.0f}원")
                 return None
             logger.info(
                 f"🚀 {mode_tag} [120틱 1차매수(20%) 발송] {sig_name}({cc}) {qty}주 @ 시장가 | 주문:{ord_no} | 손절:{entry_stop_price:,.0f}원 | {sig_reason}"
+            )
+            decision_logger.info(
+                f"[BUY_1 {mode_tag}] {sig_name}({cc}) | {qty}주 @ {price:,.0f}원 | 주문:{ord_no} | "
+                f"손절:{entry_stop_price:,.0f}원 | 사유:{sig_reason}"
             )
             if buy2_qty > 0 and buy2_px > 0:
                 with self._api_lock:
@@ -3971,6 +4168,12 @@ class Scalp120tBot:
                 "order_no": ord_no,
                 "dry_run": self.dry_run,
             })
+
+        decision_logger.info(
+            f"[{'SELL_PARTIAL' if effective_partial else 'SELL'} {'[DRY-RUN]' if self.dry_run else '[LIVE]'}] "
+            f"{pos.get('name', cc)}({cc}) | {sell_qty}주 @ {fill_px:,.0f}원 "
+            f"({ret_pct:+.2f}%, {realized_chunk_won:+,.0f}원) | [{exit_type}] {sell_reason}"
+        )
 
         self._append_trade_log_jsonl({
             "time": now.isoformat(timespec="seconds"),
@@ -4316,6 +4519,10 @@ class Scalp120tBot:
             logger.info(
                 f"{'💻 [DRY-RUN]' if self.dry_run else '🚀 [LIVE]'} [120틱 2차저점 80% 체결] "
                 f"{pos.get('name', cc)}({cc}) +{add_qty}주 @ {fill_px:,.0f}원 ➔ 누적 {new_qty}주(평단:{new_avg:,.0f}원)"
+            )
+            decision_logger.info(
+                f"[BUY_2 {'[DRY-RUN]' if self.dry_run else '[LIVE]'}] {pos.get('name', cc)}({cc}) | "
+                f"+{add_qty}주 @ {fill_px:,.0f}원 ➔ 누적 {new_qty}주(평단:{new_avg:,.0f}원) | 사유:{reason_b2}"
             )
 
         if fully_done:

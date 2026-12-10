@@ -2857,6 +2857,93 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertEqual(r_gh_fail["exit_type"], "TAKE_PROFIT_GIJUN_FAIL_FALLBACK")
             self.assertIn("급등관문고가선(10,460) 이탈", r_gh_fail["reason"])
 
+    def test_32_decision_logger_unified_metrics_and_http_suppression(self):
+        import logging
+        from execution.scalp_120t_bot import configure_scalp_logger, decision_logger
+
+        # 1) configure_scalp_logger가 httpx/httpcore/urllib3 INFO 억제 및 decision_120t_{today}.log 핸들러 분리
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "logs")
+            root_logger = logging.getLogger()
+            prev_root_handlers = list(root_logger.handlers)
+            prev_dec_handlers = list(decision_logger.handlers)
+            try:
+                configure_scalp_logger(log_dir=log_dir)
+                for noisy in ("httpx", "httpcore", "urllib3"):
+                    self.assertGreaterEqual(logging.getLogger(noisy).level, logging.WARNING)
+                self.assertFalse(decision_logger.propagate)
+
+                today_str = datetime.now().strftime("%Y%m%d")
+                dec_path = os.path.join(log_dir, f"decision_120t_{today_str}.log")
+                scalp_path = os.path.join(log_dir, f"scalp_120t_{today_str}.log")
+
+                # 2) 필터1 탈락 시에도 F1/F2/F3 수치가 모두 통합 로그로 기록되고 10초 스로틀/상태변화 즉시 기록 동작
+                bot = self._new_bot(tmp, api=_DummyAPI(orderable_cash=5_000_000.0), enable_market_filter=False)
+                t0 = datetime(2026, 12, 10, 10, 55, 0)
+                price_low = 10000.0
+                df_120t = _make_120t_sma10_wma_valuewhen_df(entry_price=price_low, prior_low_mult=0.992)
+                df_2m_high = _make_gate_above_df(n=40, gate_base=11000.0, final_price=10800.0, freq="2min")
+                df_daily_high = _make_gate_above_df(n=40, gate_base=11000.0, final_price=10800.0, freq="1D")
+                df_1m = pd.DataFrame({
+                    "open": [9950.0] * 10, "high": [10020.0] * 10, "low": [9920.0] * 10,
+                    "close": [9980.0] * 10, "volume": [10000] * 10,
+                }, index=pd.date_range("2026-12-10 09:30:00", periods=10, freq="1min"))
+
+                bot.on_condition_insert("042700", "Traiding", price_hint=price_low, name_hint="한미반도체")
+                _seed_strong_orderflow_and_accel(bot, "042700", price=price_low, now_dt=t0, n_ticks=32)
+
+                r_f1_fail = bot.evaluate_entry_candidate(
+                    "042700", "한미반도체", price_low, df_120t, df_2m_high, df_daily_high, df_1m,
+                    now_dt=t0, now_ts=t0.timestamp(),
+                )
+                self.assertFalse(r_f1_fail["should_buy"])
+                self.assertIn("필터1 미달", r_f1_fail["reason"])
+
+                # 동일 상태 2초 후 재평가 -> 10초 스로틀로 중복 출력 억제
+                bot.evaluate_entry_candidate(
+                    "042700", "한미반도체", price_low, df_120t, df_2m_high, df_daily_high, df_1m,
+                    now_dt=t0 + timedelta(seconds=2), now_ts=t0.timestamp() + 2.0,
+                )
+
+                # 관문선 정상 통과 조건으로 전이(t0+3s) -> 상태 변화이므로 스로틀 무시 즉시 BUY_SIGNAL + BUY_1 기록
+                df_2m_ok = _make_gate_above_df(n=40, gate_base=price_low * 1.026, final_price=price_low, freq="2min")
+                df_daily_ok = _make_gate_above_df(n=40, gate_base=price_low * 1.026, final_price=price_low, freq="1D")
+                _seed_strong_orderflow_and_accel(bot, "042700", price=price_low, now_dt=t0 + timedelta(seconds=3), n_ticks=32)
+                sig_ok = bot.evaluate_entry_candidate(
+                    "042700", "한미반도체", price_low, df_120t, df_2m_ok, df_daily_ok, df_1m,
+                    now_dt=t0 + timedelta(seconds=3), now_ts=t0.timestamp() + 3.0,
+                )
+                self.assertTrue(sig_ok["should_buy"], sig_ok)
+                bot._enter_position(sig_ok, now_dt=t0 + timedelta(seconds=4), now_ts=t0.timestamp() + 4.0)
+
+                for h in list(decision_logger.handlers):
+                    h.flush()
+                with open(dec_path, "r", encoding="utf-8") as fp:
+                    dec_lines = [ln.strip() for ln in fp.read().splitlines() if ln.strip()]
+                with open(scalp_path, "r", encoding="utf-8") as fp:
+                    scalp_txt = fp.read()
+
+                # REJECT(F1) 1줄 + BUY_SIGNAL 1줄 + BUY_1 1줄 = 3줄 (2초 후 동일 REJECT 스로틀 확인)
+                self.assertEqual(len(dec_lines), 3, dec_lines)
+                self.assertIn("[REJECT] 한미반도체(042700) | 현재가:10,000 | F1_관문괴리:-", dec_lines[0])
+                self.assertIn("(False) | F2_지표:SMA10×WMA5-20(B) 돌파", dec_lines[0])
+                self.assertIn("(True) | F3_RVP:", dec_lines[0])
+                self.assertIn("A3s:", dec_lines[0])
+                self.assertIn("순매수:", dec_lines[0])
+                self.assertIn("[BUY_SIGNAL] 한미반도체(042700)", dec_lines[1])
+                self.assertIn("[BUY_1 [DRY-RUN]] 한미반도체(042700)", dec_lines[2])
+                # propagate=False 분리로 scalp_120t 로그에 decision 전용 줄이 중복 기록되지 않음
+                self.assertNotIn("F1_관문괴리:", scalp_txt)
+            finally:
+                for h in list(decision_logger.handlers):
+                    if h not in prev_dec_handlers:
+                        h.close()
+                        decision_logger.removeHandler(h)
+                for h in list(root_logger.handlers):
+                    if h not in prev_root_handlers:
+                        h.close()
+                        root_logger.removeHandler(h)
+
 
 if __name__ == "__main__":
     unittest.main()
