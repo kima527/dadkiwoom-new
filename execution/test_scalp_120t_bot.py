@@ -1343,14 +1343,14 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertGreater(rest_counts["t120"], t120_before)
 
     def test_14_overheated_entry_guard_vwap_ma60_5m_surge(self):
-        # 1) 순수 함수 is_overheated_entry 3가지 과열 조건 및 완화된 기본 허용(VWAP<=5.0%, WMA60<=3.0%) 검증
+        # 1) 순수 함수 is_overheated_entry 3가지 과열 조건 및 대폭 완화된 기본 허용(VWAP<=8.0%, WMA60<=3.0%) 검증
         ok_n, msg_n = is_overheated_entry(10150.0, vwap=10000.0, ma60_120t=10000.0, recent_5m_low=9900.0)
         self.assertFalse(ok_n)
         self.assertEqual(msg_n, "정상 구간")
 
-        ok_vwap_mid, _ = is_overheated_entry(10450.0, vwap=10000.0, ma60_120t=10250.0, recent_5m_low=10100.0)
+        ok_vwap_mid, _ = is_overheated_entry(10750.0, vwap=10000.0, ma60_120t=10550.0, recent_5m_low=10300.0)
         self.assertFalse(ok_vwap_mid)
-        ov_vwap, msg_vwap = is_overheated_entry(10510.0, vwap=10000.0, ma60_120t=10250.0, recent_5m_low=10100.0)
+        ov_vwap, msg_vwap = is_overheated_entry(10850.0, vwap=10000.0, ma60_120t=10600.0, recent_5m_low=10400.0)
         self.assertTrue(ov_vwap)
         self.assertIn("VWAP 과열 이격", msg_vwap)
 
@@ -1377,14 +1377,14 @@ class TestScalp120tBot(unittest.TestCase):
             t_gold = datetime(2026, 12, 5, 9, 40, 0)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_gold, n_ticks=32)
 
-            # (a) 1분봉 당일 VWAP 대비 +4.0%는 허용(<=5.0%), +5.5%는 차단(OVERHEAT_BLOCK: VWAP 과열 이격)
+            # (a) F2 수식 통과 종목은 VWAP 기본(+8.0%)+예외(+3.0%)=+11.0%까지 허용, +11.8%는 차단
             times_1m = pd.date_range("2026-12-05 09:00:00", periods=40, freq="1min")
-            vwap_4pct = round(fin_px / 1.04, 2)
+            vwap_10pct = round(fin_px / 1.10, 2)
             df_1m_vwap_ok = pd.DataFrame({
-                "open": [vwap_4pct] * 35 + [vwap_4pct * 1.01] * 5,
-                "high": [vwap_4pct * 1.005] * 35 + [fin_px] * 5,
-                "low": [vwap_4pct * 0.998] * 40,
-                "close": [vwap_4pct] * 39 + [fin_px],
+                "open": [vwap_10pct] * 35 + [vwap_10pct * 1.01] * 5,
+                "high": [vwap_10pct * 1.005] * 35 + [fin_px] * 5,
+                "low": [vwap_10pct * 0.998] * 40,
+                "close": [vwap_10pct] * 39 + [fin_px],
                 "volume": [10000] * 39 + [100],
             }, index=times_1m)
             r_v_ok = bot.evaluate_entry_candidate(
@@ -1393,12 +1393,12 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertTrue(r_v_ok["should_buy"], r_v_ok)
 
-            vwap_55pct = round(fin_px / 1.055, 2)
+            vwap_118pct = round(fin_px / 1.118, 2)
             df_1m_vwap = pd.DataFrame({
-                "open": [vwap_55pct] * 35 + [vwap_55pct * 1.01] * 5,
-                "high": [vwap_55pct * 1.005] * 35 + [fin_px] * 5,
-                "low": [vwap_55pct * 0.998] * 40,
-                "close": [vwap_55pct] * 39 + [fin_px],
+                "open": [vwap_118pct] * 35 + [vwap_118pct * 1.01] * 5,
+                "high": [vwap_118pct * 1.005] * 35 + [fin_px] * 5,
+                "low": [vwap_118pct * 0.998] * 40,
+                "close": [vwap_118pct] * 39 + [fin_px],
                 "volume": [10000] * 39 + [100],
             }, index=times_1m)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_gold, n_ticks=32)
@@ -2001,11 +2001,15 @@ class TestScalp120tBot(unittest.TestCase):
             t_ev = datetime(2026, 12, 9, 9, 35, 0)
             entry_px = 10000.0
 
-            # 1) 필터1 관문선 추격 상한(+1.5%) 차단 검증: gate_price=9,800 -> 상한 9,947 < 현재가 10,000
+            # 1) 필터1 관문선 추격 상한(+6.0%) 검증: +2.04%(gate=9,800 -> 10,000)는 통과, +7.5%(gate=9,300 -> 10,000) 차단
             df_daily_low = _make_gate_above_df(n=40, gate_base=9700.0, final_price=entry_px, freq="1D")
             df_daily_low["theme_gate"] = 9700.0
             df_2m_low = _make_gate_above_df(n=40, gate_base=9900.0, final_price=entry_px, freq="2min")
             df_2m_low["theme_gate"] = 9800.0
+            df_daily_far = df_daily_low.copy()
+            df_daily_far["theme_gate"] = 9200.0
+            df_2m_far = df_2m_low.copy()
+            df_2m_far["theme_gate"] = 9300.0
             df_120t_v = _make_120t_sma10_wma_valuewhen_df(entry_price=entry_px, prior_low_mult=0.992)
             df_1m = pd.DataFrame({
                 "close": [9900.0] * 10,
@@ -2014,9 +2018,16 @@ class TestScalp120tBot(unittest.TestCase):
             bot.on_condition_insert("005020", "Traiding1", price_hint=entry_px, name_hint="목표테스트")
             _seed_strong_orderflow_and_accel(bot, "005020", price=entry_px, now_dt=t_ev, n_ticks=20)
 
-            r_chase = bot.evaluate_entry_candidate(
+            r_within_chase = bot.evaluate_entry_candidate(
                 "005020", "목표테스트", entry_px, df_120t_v, df_2m_low, df_daily_low, df_1m,
                 now_dt=t_ev, now_ts=t_ev.timestamp(),
+            )
+            self.assertTrue(r_within_chase["should_buy"], r_within_chase)
+
+            _seed_strong_orderflow_and_accel(bot, "005020", price=entry_px, now_dt=t_ev + timedelta(seconds=2), n_ticks=20)
+            r_chase = bot.evaluate_entry_candidate(
+                "005020", "목표테스트", entry_px, df_120t_v, df_2m_far, df_daily_far, df_1m,
+                now_dt=t_ev + timedelta(seconds=2), now_ts=t_ev.timestamp() + 2.0,
             )
             self.assertFalse(r_chase["should_buy"])
             self.assertIn("관문선 추격 상한 초과", r_chase["reason"])
@@ -2805,6 +2816,31 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertGreaterEqual(r_1415_super["close_pos_5m"], 0.70)
             self.assertTrue(r_1415_super["is_high_breakout"])
 
+            # 5d) 완화된 14:15 기준(RVP>=135%, 배율>=1.15x, 1.5천만+ 순매수, 박스55%+, 전고미돌파 허용)으로 중강도 오후장 반등주도 승인
+            bot.on_condition_insert("666660", "Traiding", price_hint=10305.0, name_hint="오후중강주", now_dt=t_1415, now_ts=t_1415.timestamp())
+            bot._v_ref_cache["666660"] = 20_000_000.0
+            df_1m_1415_mid = pd.DataFrame({
+                "open":   [10450.0] * 11 + [10060.0, 10100.0, 10150.0, 10200.0, 10250.0],
+                "high":   [10550.0] * 11 + [10120.0, 10180.0, 10230.0, 10280.0, 10320.0],
+                "low":    [10050.0] * 11 + [10050.0, 10090.0, 10140.0, 10190.0, 10240.0],
+                "close":  [10200.0] * 11 + [10100.0, 10160.0, 10210.0, 10260.0, 10305.0],
+                "volume": [1000] * 11    + [1200, 1800, 2200, 2600, 3200],
+            }, index=pd.date_range("2026-12-09 14:00:00", periods=16, freq="1min"))
+            for i in range(16):
+                t_i = t_1415 - timedelta(seconds=35 if i == 0 else 1)
+                is_b = i < 13
+                bot.on_real_tick({
+                    "code": "666660", "exchange": "KRX", "price": 10305.0, "qty": 320,
+                    "raw_15": "+320" if is_b else "-320",
+                    "accum_volume": 40000 + i * 320, "time": t_i.strftime("%H%M%S"),
+                }, now_dt=t_i, now_ts=t_i.timestamp() + i * 0.02)
+            r_1415_mid = bot.evaluate_entry_candidate(
+                "666660", "오후중강주", 10305.0, df_120t, df_2m, df_daily, df_1m_1415_mid,
+                now_dt=t_1415, now_ts=t_1415.timestamp() + 0.5,
+            )
+            self.assertTrue(r_1415_mid["should_buy"], r_1415_mid)
+            self.assertFalse(r_1415_mid.get("is_high_breakout", True))
+
     def test_31_sma10_wma5_20_entry_20_80_bar_low_and_gijun_ladder_exit(self):
         # 1) 새 수식 단독 검증: A=MA(10,단순), B=ValueWhen(CrossUp(WMA5,WMA20), WMA5), CrossUp(A,B) && SMA40 <= C < SMA120
         ok_len, msg_len, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(pd.DataFrame({"close": [10000.0] * 100}))
@@ -2817,7 +2853,15 @@ class TestScalp120tBot(unittest.TestCase):
         self.assertTrue(key_good.startswith("SMA10_WMA_VW|"))
         self.assertEqual(sma10_good, 10400.0)  # 10500*0.9907 -> SMA10=10402.5 -> 호가 10원 스냅 = 10400
 
-        # C >= SMA120이면 거부 (C < SMA120 필수)
+        # SMA120 +3.0% 이내 상회 구간은 허용, +5.0% 초과는 거부
+        s120_s1 = float(df_valid["close"].rolling(120).mean().iloc[-1])
+        px_s1_above120 = round(s120_s1 * 1.02, 0)
+        ok_near120, msg_near120, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(
+            df_valid, current_price=px_s1_above120
+        )
+        self.assertTrue(ok_near120, msg_near120)
+        self.assertIn("<=S120한도", msg_near120)
+
         ok_over120, msg_over120, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_valid, current_price=12000.0)
         self.assertFalse(ok_over120)
         self.assertIn("SMA120 상회 제외", msg_over120)
@@ -3020,7 +3064,12 @@ class TestScalp120tBot(unittest.TestCase):
         self.assertTrue(key_s2.startswith("SMA10_20_GC|"))
         self.assertEqual(sma10_px, 10410.0)
 
-        # C >= SMA120이면 수식2도 차단됨
+        # SMA120 +3.0% 이내 상회는 수식2에서도 허용, +5.0% 초과만 차단됨
+        s120_s2 = float(df_s2["close"].rolling(120).mean().iloc[-1])
+        ok_s2_above, msg_s2_above, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(
+            df_s2, current_price=round(s120_s2 * 1.025, 0)
+        )
+        self.assertTrue(ok_s2_above, msg_s2_above)
         ok_hi, msg_hi, _, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s2, current_price=12000.0)
         self.assertFalse(ok_hi)
         self.assertIn("SMA120 상회 제외", msg_hi)

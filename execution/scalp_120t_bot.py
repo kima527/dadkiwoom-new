@@ -298,7 +298,7 @@ def is_overheated_entry(
     vwap: float,
     ma60_120t: float,
     recent_5m_low: float,
-    max_vwap_disp_pct: float = 5.0,   # VWAP 대비 최대 허용 이격 (+5.0%, <=0 비활성)
+    max_vwap_disp_pct: float = 8.0,   # VWAP 대비 최대 허용 이격 (+8.0%, <=0 비활성)
     max_ma60_disp_pct: float = 3.0,   # 120틱 60이평(WMA60) 대비 최대 허용 이격 (<=0 비활성)
     max_5m_surge_pct: float = 5.0,    # 최근 5분 저점 대비 최대 급등폭 (<=0 비활성)
 ) -> Tuple[bool, str]:
@@ -787,7 +787,10 @@ class Scalp120tBot:
         enable_ws: bool = True,
         enable_market_filter: bool = True,
         enable_market_vwap_block: bool = False,
-        max_vwap_disp_pct: float = 5.0,
+        max_vwap_disp_pct: float = 8.0,
+        f2_signal_vwap_bonus_pct: float = 3.0,
+        max_gate_chase_pct: float = 6.0,
+        max_f2_sma120_disp_pct: float = 5.0,
         max_ma60_disp_pct: float = 0.0,
         max_5m_surge_pct: float = 0.0,
         tp_exit_cooldown_sec: float = 600.0,
@@ -811,11 +814,12 @@ class Scalp120tBot:
         strength_worker_interval_sec: float = 1.0,
         top5_limit: int = 5,
         late_session_start_time: Any = dtime(14, 0, 0),
-        late_min_rvp_60s: float = 180.0,
-        late_min_activity_3m: float = 2.0,
-        late_min_net_buy_3m_won: float = 50_000_000.0,
-        late_min_close_pos_5m: float = 0.70,
-        late_min_quality_score: float = 55.0,
+        late_min_rvp_60s: float = 135.0,
+        late_min_activity_3m: float = 1.15,
+        late_min_net_buy_3m_won: float = 15_000_000.0,
+        late_min_close_pos_5m: float = 0.55,
+        late_min_quality_score: float = 35.0,
+        late_require_high_breakout: bool = False,
         min_v_3m_anti_spoof_won: float = 5_000_000.0,
         block_buy_min_net_won: float = 20_000_000.0,
         decision_log_throttle_sec: float = 10.0,
@@ -855,6 +859,9 @@ class Scalp120tBot:
         self.enable_market_filter = bool(enable_market_filter)
         self.enable_market_vwap_block = bool(enable_market_vwap_block)
         self.max_vwap_disp_pct = float(max_vwap_disp_pct)
+        self.f2_signal_vwap_bonus_pct = max(0.0, float(f2_signal_vwap_bonus_pct))
+        self.max_gate_chase_pct = float(max_gate_chase_pct)
+        self.max_f2_sma120_disp_pct = float(max_f2_sma120_disp_pct)
         self.max_ma60_disp_pct = float(max_ma60_disp_pct)
         self.max_5m_surge_pct = float(max_5m_surge_pct)
         self.tp_exit_cooldown_sec = max(0.0, float(tp_exit_cooldown_sec))
@@ -880,6 +887,7 @@ class Scalp120tBot:
         self.late_min_net_buy_3m_won = float(late_min_net_buy_3m_won)
         self.late_min_close_pos_5m = float(late_min_close_pos_5m)
         self.late_min_quality_score = float(late_min_quality_score)
+        self.late_require_high_breakout = bool(late_require_high_breakout)
         self.min_v_3m_anti_spoof_won = max(0.0, float(min_v_3m_anti_spoof_won))
         self.block_buy_min_net_won = max(0.0, float(block_buy_min_net_won))
 
@@ -2911,14 +2919,15 @@ class Scalp120tBot:
         cls,
         df_120t: Optional[pd.DataFrame],
         current_price: Optional[float] = None,
+        max_sma120_disp_pct: float = 5.0,
     ) -> Tuple[bool, str, str, float]:
         """
         필터 2(3중 OR 신호):
           수식1) A = MA(C, 10, 단순); M5 = MA(C, 5, 가중); M20 = MA(C, 20, 가중);
                  B_vw = ValueWhen(1, CrossUp(M5, M20), M5);
-                 CrossUp(A, B_vw) && C >= MA(C, 40, 단순) && C < MA(C, 120, 단순)
+                 CrossUp(A, B_vw) && C >= MA(C, 40, 단순) && C <= MA(C, 120, 단순)*(1+max_sma120_disp_pct%)
           수식2) A = MA(C, 10, 단순); B_20 = MA(C, 20, 단순);
-                 CrossUp(A, B_20) && C < MA(C, 120, 단순)
+                 CrossUp(A, B_20) && C <= MA(C, 120, 단순)*(1+max_sma120_disp_pct%)
           수식3) SMA 40-60 데드크로스(SMA40 < SMA60) 이후 두 선이 연속 하락 추세일 때
                  SMA60 상승 전환(SMA60[-3] > SMA60[-2] < SMA60[-1])
         셋 중 하나 이상 충족 시 진입 허용.
@@ -2976,11 +2985,15 @@ class Scalp120tBot:
         if (not has_vw) and (not has_b20) and (not has_s40_60):
             return False, "SMA10/WMA5-20 ValueWhen·SMA20·SMA60 기준선 미형성", "", 0.0
 
+        sma120_disp_pct = float(max_sma120_disp_pct or 0.0)
+        sma120_limit = s120_cur * (1.0 + sma120_disp_pct / 100.0) if sma120_disp_pct > 0.0 else s120_cur
+        sma120_ok = bool(c_cur <= sma120_limit) if sma120_disp_pct > 0.0 else bool(c_cur < s120_cur)
+
         sig1_cross = has_vw and (a_prev <= b_vw_prev) and (a_cur > b_vw_cur)
-        sig1_ok = bool(sig1_cross and (c_cur >= s40_cur) and (c_cur < s120_cur))
+        sig1_ok = bool(sig1_cross and (c_cur >= s40_cur) and sma120_ok)
 
         sig2_cross = has_b20 and (a_prev <= b20_prev) and (a_cur > b20_cur)
-        sig2_ok = bool(sig2_cross and (c_cur < s120_cur))
+        sig2_ok = bool(sig2_cross and sma120_ok)
 
         # 수식3: SMA 40-60 데드크로스(40 < 60) 이후 두 선 연속 하락 추세 중 SMA60 상승 전환
         sig3_ok = bool(
@@ -2996,8 +3009,8 @@ class Scalp120tBot:
         )
 
         if not (sig1_ok or sig2_ok or sig3_ok):
-            if (sig1_cross or sig2_cross) and c_cur >= s120_cur:
-                return False, f"SMA120 상회 제외(C:{c_cur:,.0f}>=S120:{s120_cur:,.1f})", "", 0.0
+            if (sig1_cross or sig2_cross) and (not sma120_ok):
+                return False, f"SMA120 상회 제외(C:{c_cur:,.0f}>=S120한도:{sma120_limit:,.1f})", "", 0.0
             if sig1_cross and (not sig2_cross) and has_vw and c_cur < s40_cur:
                 b20_txt = f"{b20_cur:,.1f}" if has_b20 else "미형성"
                 return False, (
@@ -3017,24 +3030,25 @@ class Scalp120tBot:
         if sma10_target > 0 and c_snapped > 0:
             sma10_target = min(sma10_target, c_snapped)
 
+        sma120_lbl = f"<S120:{s120_cur:,.0f}" if c_cur < s120_cur else f"<=S120한도:{sma120_limit:,.0f}"
         t_bar = str(df_work["time"].iloc[-1]).strip() if "time" in df_work.columns else ""
         if sig1_ok and sig2_ok and not sig3_ok:
             gc_key = f"SMA10_DUAL|{t_bar or round(a_cur, 2)}|{round(b20_cur, 2)}"
             msg = (
                 f"SMA10×WMA5-20+SMA20(B) 동시돌파(A:{a_cur:,.1f}>B_vw:{b_vw_cur:,.1f}/B20:{b20_cur:,.1f}, "
-                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}{sma120_lbl})"
             )
         elif sig1_ok and not sig2_ok and not sig3_ok:
             gc_key = f"SMA10_WMA_VW|{t_bar or round(b_vw_cur, 2)}|{round(s40_cur, 2)}"
             msg = (
                 f"SMA10×WMA5-20(B) 돌파(A:{a_cur:,.1f}>B:{b_vw_cur:,.1f}, "
-                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+                f"S40:{s40_cur:,.0f}<=C:{c_cur:,.0f}{sma120_lbl})"
             )
         elif sig2_ok and not sig1_ok and not sig3_ok:
             gc_key = f"SMA10_20_GC|{t_bar or round(b20_cur, 2)}|{round(s120_cur, 2)}"
             msg = (
                 f"SMA10×SMA20(B) 돌파(A:{a_cur:,.1f}>B:{b20_cur:,.1f}, "
-                f"C:{c_cur:,.0f}<S120:{s120_cur:,.0f})"
+                f"C:{c_cur:,.0f}{sma120_lbl})"
             )
         elif sig3_ok and not sig1_ok and not sig2_ok:
             gc_key = f"SMA60_TURN_DC|{t_bar or round(s60_cur, 2)}|{round(s40_cur, 2)}"
@@ -3638,15 +3652,6 @@ class Scalp120tBot:
         vwap_val, ma60_val, low_5m_val = self._compute_overheat_metrics(
             cc, df_120t=df_120t, df_1m=df_1m, now_dt=now, now_ts=ts
         )
-        overheated, overheat_reason = is_overheated_entry(
-            current_price=price,
-            vwap=vwap_val,
-            ma60_120t=ma60_val,
-            recent_5m_low=low_5m_val,
-            max_vwap_disp_pct=self.max_vwap_disp_pct,
-            max_ma60_disp_pct=self.max_ma60_disp_pct,
-            max_5m_surge_pct=self.max_5m_surge_pct,
-        )
 
         # 2) 필터 1~3 지표 전체 선계산 (탈락 사유·통합 decision 로깅 시 3중 필터 수치 동시 관측)
         gate_ok, gate_msg, macro_gate_vals = self._inspect_macro_theme_gates(
@@ -3658,7 +3663,8 @@ class Scalp120tBot:
             df_2m=df_2m,
             df_daily=df_daily,
         )
-        f1_chase_ok = not (gate_price > 0 and price > gate_price * 1.015)
+        gate_chase_mult = (1.0 + self.max_gate_chase_pct / 100.0) if self.max_gate_chase_pct > 0.0 else 0.0
+        f1_chase_ok = not (gate_price > 0 and gate_chase_mult > 0.0 and price > gate_price * gate_chase_mult)
         f1_ok = bool(gate_ok and f1_chase_ok)
         if gate_ok and gate_price > 0:
             ref_gate_px = gate_price
@@ -3670,7 +3676,23 @@ class Scalp120tBot:
         gate_diff_pct = (((price - ref_gate_px) / ref_gate_px) * 100.0) if ref_gate_px > 0 else 0.0
 
         f2_formula_ok, f2_msg, entry_gc_key, sma10_buy2_px = self.evaluate_120t_sma10_wma5_20_entry(
-            df_120t, current_price=price
+            df_120t,
+            current_price=price,
+            max_sma120_disp_pct=self.max_f2_sma120_disp_pct,
+        )
+        eff_vwap_disp_pct = (
+            self.max_vwap_disp_pct + self.f2_signal_vwap_bonus_pct
+            if (self.max_vwap_disp_pct > 0.0 and f2_formula_ok)
+            else self.max_vwap_disp_pct
+        )
+        overheated, overheat_reason = is_overheated_entry(
+            current_price=price,
+            vwap=vwap_val,
+            ma60_120t=ma60_val,
+            recent_5m_low=low_5m_val,
+            max_vwap_disp_pct=eff_vwap_disp_pct,
+            max_ma60_disp_pct=self.max_ma60_disp_pct,
+            max_5m_surge_pct=self.max_5m_surge_pct,
         )
         is_f2_dup = bool(
             f2_formula_ok and entry_gc_key and entry_gc_key == str(self.state.get("last_entry_gc_key") or "")
@@ -3727,7 +3749,8 @@ class Scalp120tBot:
             return {"should_buy": False, "code": cc, "reason": reason_out}
 
         if not f1_chase_ok:
-            chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {gate_price * 1.015:,.0f})"
+            chase_limit_px = gate_price * gate_chase_mult if gate_chase_mult > 0.0 else gate_price
+            chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {chase_limit_px:,.0f}, +{self.max_gate_chase_pct:g}%)"
             reason_out = f"[필터1 미달] {chase_msg}"
             self._log_filter_reject(cc, name, "필터1 추격차단", chase_msg, now_ts=ts)
             self._log_decision_summary(
@@ -3810,17 +3833,17 @@ class Scalp120tBot:
             shape_ok = bool(q_metrics.get("has_candle_shape", False))
 
             late_fails: List[str] = []
-            if rvp_180 < 130.0 or rvp_60 < rvp_180 * 0.98:
+            if rvp_180 < 105.0 or rvp_60 < rvp_180 * 0.85:
                 late_fails.append(f"RVP180추세({rvp_60:.0f}%/{rvp_180:.0f}%)")
             if act_3m < self.late_min_activity_3m:
-                late_fails.append(f"거래강도배율({act_3m:.2f}x<{self.late_min_activity_3m:.1f}x)")
+                late_fails.append(f"거래강도배율({act_3m:.2f}x<{self.late_min_activity_3m:.2f}x)")
             if net_3m < req_net_won:
                 late_fails.append(f"3분순매수({net_3m/1e6:+.1f}M<{req_net_won/1e6:.1f}M)")
-            if not shape_ok or rng_5m < 0.7 or cpos_5m < self.late_min_close_pos_5m:
+            if not shape_ok or rng_5m < 0.30 or cpos_5m < self.late_min_close_pos_5m:
                 late_fails.append(
                     f"5분박스상단(폭{rng_5m:.2f}%/위치{cpos_5m:.2f}<{self.late_min_close_pos_5m:.2f})"
                 )
-            if not brk_ok:
+            if self.late_require_high_breakout and (not brk_ok):
                 late_fails.append(f"전고돌파미달(현재:{price:,.0f}<전고:{q_metrics.get('prior_high', 0):,.0f})")
             if q_score < self.late_min_quality_score:
                 late_fails.append(f"모멘텀품질({q_score:.1f}<{self.late_min_quality_score:.0f})")
@@ -5211,7 +5234,9 @@ def main() -> None:
         action="store_true",
         help="시장 지수 프록시 VWAP 하단·30초 안착 대기 차단 활성화 (기본값 False: 3분급락·3연속음봉만 차단)",
     )
-    parser.add_argument("--max-vwap-disp-pct", type=float, default=5.0, help="VWAP 대비 최대 허용 이격(%%, 기본 5.0)")
+    parser.add_argument("--max-vwap-disp-pct", type=float, default=8.0, help="VWAP 대비 최대 허용 이격(%%, 기본 8.0, 수식2 충족 시 +3%% 예외)")
+    parser.add_argument("--max-gate-chase-pct", type=float, default=6.0, help="필터1 급등관문선 대비 추격 허용 상한(%%, 기본 6.0)")
+    parser.add_argument("--max-f2-sma120-disp-pct", type=float, default=5.0, help="필터2 수식1·2 SMA120 상회 허용 한도(%%, 기본 5.0)")
     parser.add_argument("--max-ma60-disp-pct", type=float, default=0.0, help="120틱 WMA60 대비 최대 허용 이격(%%, 기본 0.0 비활성)")
     parser.add_argument("--max-5m-surge-pct", type=float, default=0.0, help="최근 5분 저점 대비 최대 급등폭(%%, 기본 0.0 비활성)")
     parser.add_argument("--max-sma60-disp", type=float, default=3.0, help="120틱 단순60(주황) 대비 최대 허용 이격(%%, 기본 3.0)")
@@ -5270,6 +5295,8 @@ def main() -> None:
             enable_market_filter=not args.disable_market_filter,
             enable_market_vwap_block=bool(args.enable_market_vwap_block),
             max_vwap_disp_pct=args.max_vwap_disp_pct,
+            max_gate_chase_pct=args.max_gate_chase_pct,
+            max_f2_sma120_disp_pct=args.max_f2_sma120_disp_pct,
             max_ma60_disp_pct=args.max_ma60_disp_pct,
             max_5m_surge_pct=args.max_5m_surge_pct,
             max_sma60_disp=args.max_sma60_disp,
