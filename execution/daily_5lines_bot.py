@@ -635,6 +635,8 @@ def load_daily_5lines_universe(universe_path: str = DEFAULT_UNIVERSE_PATH) -> Tu
                         "code": cc,
                         "name": str(row.get("name") or cc).strip(),
                         "market": str(row.get("market") or "").strip().upper(),
+                        "inds_cd": str(row.get("inds_cd") or "").strip(),
+                        "inds_nm": str(row.get("inds_nm") or "").strip(),
                         "updated_at": str(row.get("updated_at") or updated_at),
                     })
             if items:
@@ -677,6 +679,8 @@ class Daily5LinesBot:
         enable_market_filter: bool = True,
         below_ma20_scale: float = DEFAULT_BELOW_MA20_SCALE,
         market_crash_pct: float = DEFAULT_MARKET_CRASH_PCT,
+        stage1_dir: Optional[str] = None,
+        enable_layer1_bonus: bool = True,
     ) -> None:
         if (not HAS_REAL_API) and api is None:
             raise RuntimeError(f"RealAPIAdapter 로드 실패: {_API_ERR}")
@@ -695,6 +699,8 @@ class Daily5LinesBot:
         self.enable_market_filter = bool(enable_market_filter)
         self.below_ma20_scale = max(0.0, float(below_ma20_scale))
         self.market_crash_pct = float(market_crash_pct)
+        self.stage1_dir = stage1_dir or os.path.join(PROJECT_ROOT, ".tmp")
+        self.enable_layer1_bonus = bool(enable_layer1_bonus)
 
         if universe is not None:
             self.universe = [
@@ -702,6 +708,8 @@ class Daily5LinesBot:
                     "code": normalize_code(u["code"]),
                     "name": str(u.get("name") or u["code"]),
                     "market": str(u.get("market") or "").strip().upper(),
+                    "inds_cd": str(u.get("inds_cd") or "").strip(),
+                    "inds_nm": str(u.get("inds_nm") or "").strip(),
                 }
                 for u in universe
                 if normalize_code(u.get("code", "")) and normalize_code(u.get("code", "")) not in MARKET_INDEX_PROXY_CODES
@@ -714,6 +722,14 @@ class Daily5LinesBot:
             u["code"]: str(u.get("market") or "").strip().upper()
             for u in self.universe
             if u.get("market")
+        }
+        self._sector_map: Dict[str, Dict[str, str]] = {
+            u["code"]: {
+                "inds_cd": str(u.get("inds_cd") or "").strip(),
+                "inds_nm": str(u.get("inds_nm") or "").strip(),
+            }
+            for u in self.universe
+            if u.get("inds_cd") or u.get("inds_nm")
         }
         self.market_index_filter = DailyMarketIndexFilter(
             api=self.api,
@@ -991,6 +1007,96 @@ class Daily5LinesBot:
             logger.debug(f"[{code}] 뉴스 조회 오류: {exc}")
         return []
 
+    def _load_layer1_context(self, as_of_date: str) -> Dict[str, Any]:
+        """
+        Stage 1(테마 100점 스코어링 + 업종 RS) 결과를 로드하고, 필요 시 ka20006 업종 RS를 보완 계산합니다.
+        차단(Hard Filter) 용도가 아닌 랭킹 가산점 및 AI 컨텍스트 참고용으로만 사용합니다.
+        """
+        ctx: Dict[str, Any] = {
+            "stage1_loaded": False,
+            "stage1_path": "",
+            "theme_by_code": {},
+            "sector_rs_by_code": {},
+            "passed_sectors": [],
+        }
+        if not self.enable_layer1_bonus:
+            return ctx
+
+        s1_path = os.path.join(self.stage1_dir, f"stage1_overnight_catalyst_{as_of_date}.json")
+        if os.path.exists(s1_path):
+            try:
+                with open(s1_path, "r", encoding="utf-8") as fp:
+                    s1_data = json.load(fp)
+                if isinstance(s1_data, dict):
+                    ctx["stage1_loaded"] = True
+                    ctx["stage1_path"] = s1_path
+                    for c_row in (s1_data.get("candidates") or []):
+                        if not isinstance(c_row, dict):
+                            continue
+                        cc = normalize_code(c_row.get("code", ""))
+                        if not cc:
+                            continue
+                        if c_row.get("theme_score") is not None:
+                            ctx["theme_by_code"][cc] = float(c_row.get("theme_score") or 0.0)
+                        if isinstance(c_row.get("sector_rs"), dict):
+                            ctx["sector_rs_by_code"][cc] = dict(c_row["sector_rs"])
+                    s1_summary = s1_data.get("sector_rs_summary") or {}
+                    if isinstance(s1_summary.get("passed_sectors"), list):
+                        ctx["passed_sectors"] = list(s1_summary["passed_sectors"])
+            except Exception as exc:
+                logger.debug(f"⚠️ Stage1 컨텍스트 로드 생략({s1_path}): {exc}")
+
+        real_client = getattr(self.api, "real_client", None)
+        has_missing_rs = any(
+            (u.get("inds_cd") and u["code"] not in ctx["sector_rs_by_code"])
+            for u in self.universe
+        )
+        if has_missing_rs and real_client is not None and hasattr(real_client, "get_sector_daily_chart_ka20006"):
+            try:
+                from execution.sector_rs import evaluate_universe_sector_rs
+                rs_eval = evaluate_universe_sector_rs(real_client, self.universe, base_dt=as_of_date)
+                for cc, rs_info in (rs_eval.get("by_code") or {}).items():
+                    norm_cc = normalize_code(cc)
+                    if norm_cc and norm_cc not in ctx["sector_rs_by_code"]:
+                        ctx["sector_rs_by_code"][norm_cc] = dict(rs_info)
+                if not ctx["passed_sectors"]:
+                    ctx["passed_sectors"] = list(rs_eval.get("passed_sectors") or [])
+            except Exception as exc:
+                logger.debug(f"⚠️ 업종 RS 직접 계산 생략: {exc}")
+        return ctx
+
+    def _compute_layer1_bonus(self, code: str, l1_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """업종 RS 통과(+5.0) 및 Stage1 테마 점수(최대 +5.0) 기반 비차단 랭킹 가산점을 계산합니다."""
+        cc = normalize_code(code)
+        sec_meta = self._sector_map.get(cc, {})
+        sec_rs = (l1_ctx.get("sector_rs_by_code") or {}).get(cc) or {}
+        theme_score = float((l1_ctx.get("theme_by_code") or {}).get(cc, 0.0) or 0.0)
+        rs_passed = bool(sec_rs.get("passed", False))
+        rs_swing = float(sec_rs.get("rs_swing", 0.0) or 0.0)
+        inds_cd = str(sec_rs.get("inds_cd") or sec_meta.get("inds_cd") or "").strip()
+        inds_nm = str(sec_rs.get("inds_nm") or sec_meta.get("inds_nm") or "").strip()
+
+        if not self.enable_layer1_bonus:
+            return {
+                "inds_cd": inds_cd,
+                "inds_nm": inds_nm,
+                "sector_rs_passed": rs_passed,
+                "rs_swing": round(rs_swing, 2),
+                "theme_score": round(theme_score, 2),
+                "layer1_bonus": 0.0,
+            }
+
+        sector_bonus = 5.0 if rs_passed else 0.0
+        theme_bonus = max(0.0, min(5.0, theme_score / 20.0))
+        return {
+            "inds_cd": inds_cd,
+            "inds_nm": inds_nm,
+            "sector_rs_passed": rs_passed,
+            "rs_swing": round(rs_swing, 2),
+            "theme_score": round(theme_score, 2),
+            "layer1_bonus": round(sector_bonus + theme_bonus, 2),
+        }
+
     def _evaluate_candidate_with_ai(
         self,
         cand: Dict[str, Any],
@@ -1006,6 +1112,15 @@ class Daily5LinesBot:
             if build_sector_peers_summary is not None
             else "미수집"
         )
+        l1_tags = []
+        if cand.get("inds_nm"):
+            l1_tags.append(f"업종:{cand['inds_nm']}({cand.get('inds_cd', '')})")
+        if cand.get("sector_rs_passed"):
+            l1_tags.append(f"업종RS통과(RS={float(cand.get('rs_swing', 0.0)):+.2f})")
+        if float(cand.get("theme_score", 0.0) or 0.0) > 0:
+            l1_tags.append(f"테마점수={float(cand['theme_score']):.1f}")
+        if l1_tags:
+            peers_txt = f"[{' | '.join(l1_tags)}] {peers_txt}"
 
         ai_out: Dict[str, Any] = {
             "enabled": bool(self.ai_client is not None and evaluate_single_stock is not None),
@@ -1016,6 +1131,10 @@ class Daily5LinesBot:
             "investor_flow": inv_flow,
             "recent_news": headlines,
             "sector_peers_summary": peers_txt,
+            "inds_cd": cand.get("inds_cd", ""),
+            "inds_nm": cand.get("inds_nm", ""),
+            "sector_rs_passed": bool(cand.get("sector_rs_passed", False)),
+            "layer1_theme_score": float(cand.get("theme_score", 0.0) or 0.0),
         }
         if self.ai_client is None or evaluate_single_stock is None or build_stock_market_snapshot is None:
             return ai_out
@@ -1137,6 +1256,7 @@ class Daily5LinesBot:
 
         breadth_pct = (above_sma20_cnt / valid_sma20_cnt * 100.0) if valid_sma20_cnt > 0 else 0.0
         breadth_passed = bool(breadth_pct >= self.breadth_min_pct)
+        l1_ctx = self._load_layer1_context(as_of_date)
 
         # 1) 예정 매도 산출 (Bucket A: 20일 SMA 이탈 / Bucket B: 20일 SMA 이탈 or 금요일 Top3 탈락)
         planned_sells: List[Dict[str, Any]] = []
@@ -1202,7 +1322,9 @@ class Daily5LinesBot:
                     continue
                 if not bool(r.get("sig_pullback", False)):
                     continue
-                score = float(r.get("tv_ratio", 0.0)) * 0.25 + float(r.get("mom20_pct", 0.0)) + float(r.get("day_ret_pct", 0.0))
+                base_score = float(r.get("tv_ratio", 0.0)) * 0.25 + float(r.get("mom20_pct", 0.0)) + float(r.get("day_ret_pct", 0.0))
+                l1_meta = self._compute_layer1_bonus(cc, l1_ctx)
+                score = base_score + float(l1_meta["layer1_bonus"])
                 raw_a.append({
                     "bucket": "A",
                     "strategy": "3B",
@@ -1210,10 +1332,12 @@ class Daily5LinesBot:
                     "name": self._name_map.get(cc, cc),
                     "ref_price": float(r["close"]),
                     "score": round(score, 2),
+                    "base_score": round(base_score, 2),
                     "day_ret_pct": round(float(r.get("day_ret_pct", 0.0)), 2),
                     "mom20_pct": round(float(r.get("mom20_pct", 0.0)), 2),
                     "gijun": float(r.get("gijun", 0.0) or 0.0),
                     "seryek": float(r.get("seryek", 0.0) or 0.0),
+                    **l1_meta,
                 })
             raw_a.sort(key=lambda x: x["score"], reverse=True)
             take_a = avail_slots_a + (2 if self.enable_ai_veto else 0)
@@ -1245,17 +1369,21 @@ class Daily5LinesBot:
                     continue
                 if not bool(r.get("rot_eligible", False)):
                     continue
+                base_score_b = float(r.get("mom20_pct", 0.0))
+                l1_meta_b = self._compute_layer1_bonus(cc, l1_ctx)
                 eligible_b.append({
                     "bucket": "B",
                     "strategy": "4B",
                     "code": cc,
                     "name": self._name_map.get(cc, cc),
                     "ref_price": float(r["close"]),
-                    "score": round(float(r.get("mom20_pct", 0.0)), 2),
+                    "score": round(base_score_b + float(l1_meta_b["layer1_bonus"]), 2),
+                    "base_score": round(base_score_b, 2),
                     "day_ret_pct": round(float(r.get("day_ret_pct", 0.0)), 2),
                     "mom20_pct": round(float(r.get("mom20_pct", 0.0)), 2),
                     "gijun": float(r.get("gijun", 0.0) or 0.0),
                     "seryek": float(r.get("seryek", 0.0) or 0.0),
+                    **l1_meta_b,
                 })
             eligible_b.sort(key=lambda x: x["score"], reverse=True)
             top3_b = eligible_b[: int(b_b["max_slots"])]
@@ -1317,6 +1445,12 @@ class Daily5LinesBot:
             "planned_sells": planned_sells,
             "planned_buys": planned_buys,
             "ai_filtered_out": ai_filtered_out,
+            "layer1_summary": {
+                "enabled": self.enable_layer1_bonus,
+                "stage1_loaded": bool(l1_ctx.get("stage1_loaded", False)),
+                "sector_rs_count": len(l1_ctx.get("sector_rs_by_code") or {}),
+                "passed_sectors": l1_ctx.get("passed_sectors") or [],
+            },
         }
         _atomic_write_json(self.plan_path, plan_payload)
         self.state["last_plan_date"] = as_of_date

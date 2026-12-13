@@ -33,6 +33,8 @@ from execution.scalp_120t_bot import (  # noqa: E402
     compute_entry_stop_price,
     is_overheated_entry,
     is_rest_quiet_window,
+    snap_price_to_krx_tick,
+    to_hhmmss,
 )
 
 
@@ -41,6 +43,7 @@ class _DummyAPI:
         self.orderable_cash = float(orderable_cash)
         self.prices = {}
         self.daily_dfs = {}
+        self.m5_dfs = {}
         self.m2_dfs = {}
         self.m1_dfs = {}
         self.t120_dfs = {}
@@ -67,6 +70,9 @@ class _DummyAPI:
 
     def get_daily_candles(self, code: str) -> pd.DataFrame:
         return self.daily_dfs.get(code, pd.DataFrame())
+
+    def get_5m_candles(self, code: str) -> pd.DataFrame:
+        return self.m5_dfs.get(code, pd.DataFrame())
 
     def get_2m_candles(self, code: str) -> pd.DataFrame:
         return self.m2_dfs.get(code, pd.DataFrame())
@@ -334,6 +340,10 @@ def _seed_strong_orderflow_and_accel(bot: Scalp120tBot, code: str, price: float,
 class TestScalp120tBot(unittest.TestCase):
     def _new_bot(self, tmp: str, api=None, **kwargs) -> Scalp120tBot:
         kwargs.setdefault("universe_path", os.path.join(tmp, "universe.json"))
+        kwargs.setdefault("chart_timeframe", "120t")
+        kwargs.setdefault("entry_formula", "legacy")
+        kwargs.setdefault("block_reverse_alignment", False)
+        kwargs.setdefault("require_flow_all_trades", False)
         return Scalp120tBot(
             api=api or _DummyAPI(),
             enable_ws=False,
@@ -358,14 +368,21 @@ class TestScalp120tBot(unittest.TestCase):
                     "planned_buys": [{"code": "000660", "name": "SK하이닉스"}],
                 }, fp)
 
-            bot = self._new_bot(tmp)
+            bot = self._new_bot(tmp, min_price=1000.0, max_tick_pct=0.255)
 
             # 일봉 봇 보유 및 매수 예정 종목 무조건 제외
             self.assertFalse(bot.on_condition_insert("005930", "Traiding", price_hint=70000.0, name_hint="삼성전자"))
             self.assertFalse(bot.on_condition_insert("247540", "Traiding", price_hint=150000.0, name_hint="에코프로비엠"))
             self.assertFalse(bot.on_condition_insert("000660", "Traiding", price_hint=200000.0, name_hint="SK하이닉스"))
 
-            # ETF / 우선주 / 1,000원 미만 / 1호가 > max_tick_pct(기본 0.255%, 엄격 0.20%) 제외
+            # 기본(규제 해제) 봇은 동전주/고호가 규제도 적용하지 않음 확인
+            with tempfile.TemporaryDirectory() as tmp_noreg:
+                bot_noreg = self._new_bot(tmp_noreg)
+                self.assertEqual(bot_noreg.min_price, 0.0)
+                self.assertEqual(bot_noreg.max_tick_pct, 0.0)
+                self.assertTrue(bot_noreg.on_condition_insert("300010", "Traiding", price_hint=900.0, name_hint="동전주"))
+
+            # ETF / 우선주 / 명시적 min_price=1,000원 미만 / 1호가 > max_tick_pct(0.255%, 엄격 0.20%) 제외
             self.assertFalse(bot.on_condition_insert("069500", "Traiding", price_hint=40000.0, name_hint="KODEX 200"))
             self.assertFalse(bot.on_condition_insert("005935", "Traiding", price_hint=60000.0, name_hint="삼성전자우"))
             self.assertFalse(bot.on_condition_insert("300010", "Traiding", price_hint=900.0, name_hint="동전주"))
@@ -396,7 +413,7 @@ class TestScalp120tBot(unittest.TestCase):
             api.t120_dfs["042700"] = df_120t
 
             # 1) 명시적 budget_cap=1,000,000 설정 시 100만원 내 1차(20%)+2차(80%) 분할
-            bot = self._new_bot(tmp, api=api, budget_cap=1_000_000.0)
+            bot = self._new_bot(tmp, api=api, budget_cap=1_000_000.0, strict_first_buy=False)
             self.assertTrue(bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
 
             now_gold = datetime(2026, 12, 5, 9, 35, 0)
@@ -407,6 +424,7 @@ class TestScalp120tBot(unittest.TestCase):
                 bot_narrow = self._new_bot(
                     tmp_narrow, api=api, budget_cap=1_000_000.0,
                     entry_start_time="09:03", entry_end_time="10:30", force_exit_time="15:15",
+                    strict_first_buy=False,
                 )
                 self.assertTrue(bot_narrow.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
                 _seed_strong_orderflow_and_accel(bot_narrow, "042700", price=fin_px, now_dt=now_gold, n_ticks=32)
@@ -555,8 +573,8 @@ class TestScalp120tBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t0 = datetime(2026, 12, 5, 9, 45, 0)
 
-            # 4A: 관문선 미지정/원거리 시 -2.0% 상한(9,800원) 적용 (-1.0% 9,900원은 지지 홀딩, 9,790원 이탈 시 즉시 손절)
-            bot_sl = self._new_bot(tmp)
+            # 4A: 명시적 관문선 손절(-2.0% 상한 9,800원) 검증 (기본값은 매수가 대비 -2.5% 9,750원 고정)
+            bot_sl = self._new_bot(tmp, use_gate_stop=True, hard_sl_pct=2.0, require_profit_for_sma_dc=True)
             bot_sl.state["position"] = {
                 "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
                 "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t0.timestamp(),
@@ -570,8 +588,8 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertIn("관문선 이탈 손절", r_sl["reason"])
             self.assertIsNone(bot_sl.state["position"])
 
-            # 4B: +0.5% 미도달 구간에서는 240초 경과 및 TEMA DC에도 관문선 지지 중(매도 금지) 유지
-            bot_hold = self._new_bot(tmp)
+            # 4B: +0.5% 미도달 구간에서 require_profit_for_sma_dc=True 시 매도 금지 유지
+            bot_hold = self._new_bot(tmp, use_gate_stop=True, hard_sl_pct=2.0, require_profit_for_sma_dc=True)
             bot_hold.state["position"] = {
                 "code": "042700", "name": "A", "qty": 10, "orig_qty": 10,
                 "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t0.timestamp(),
@@ -622,7 +640,7 @@ class TestScalp120tBot(unittest.TestCase):
             t0 = datetime(2026, 12, 5, 9, 30, 0)
 
             # 5A: 3연속 관문선 손절 이후에도 서킷 브레이커가 발동하지 않고 봇이 계속 실행 상태를 유지함
-            bot_3l = self._new_bot(tmp)
+            bot_3l = self._new_bot(tmp, use_gate_stop=True)
             for k in range(3):
                 tk = t0 + timedelta(minutes=k * 5)
                 bot_3l.state["position"] = {
@@ -667,7 +685,7 @@ class TestScalp120tBot(unittest.TestCase):
     def test_06_tick_recorder_0B_0D_120t_bar_and_trade_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
-            bot = self._new_bot(tmp, api=api)
+            bot = self._new_bot(tmp, api=api, use_gate_stop=True, hard_sl_pct=2.0)
             dt_base = datetime(2026, 12, 5, 9, 32, 0)
 
             bot.on_orderbook({"code": "042700", "exchange": "KRX", "ask1": 10550.0, "bid1": 10500.0}, now_dt=dt_base, now_ts=dt_base.timestamp())
@@ -867,11 +885,12 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertFalse(bot.should_stop)
 
     def test_10_entry_gate_stop_and_check_exit_signal_unit(self):
-        # 1) compute_entry_stop_price: max(관문선 * 0.998, -2.0%) 및 진입가 이상 비지지선 폴백 검증
-        self.assertEqual(compute_entry_stop_price(10000.0, 9910.0), 9890.18)
-        self.assertEqual(compute_entry_stop_price(10000.0, 9600.0), 9800.0)
-        self.assertEqual(compute_entry_stop_price(10000.0, 0.0), 9800.0)
-        self.assertEqual(compute_entry_stop_price(10000.0, 10050.0), 9800.0)
+        # 1) compute_entry_stop_price: 기본 매수가 대비 -2.5%(9,750원) & 옵트인 관문선 -0.2% 버퍼(-2.0% 상한) 검증
+        self.assertEqual(compute_entry_stop_price(10000.0, 9910.0), 9750.0)
+        self.assertEqual(compute_entry_stop_price(10000.0, 9910.0, hard_sl_pct=2.0, use_gate_stop=True), 9890.18)
+        self.assertEqual(compute_entry_stop_price(10000.0, 9600.0, hard_sl_pct=2.0, use_gate_stop=True), 9800.0)
+        self.assertEqual(compute_entry_stop_price(10000.0, 0.0, hard_sl_pct=2.0, use_gate_stop=True), 9800.0)
+        self.assertEqual(compute_entry_stop_price(10000.0, 10050.0, hard_sl_pct=2.0, use_gate_stop=True), 9800.0)
 
         # 2) extract_entry_gate_line: 120t/2m/daily 중 price * 1.002(-0.2% 허용) 이하의 최고 테마급등관문선 선택
         df_120t_g = pd.DataFrame([{"close": 10000.0, "theme_gate": 9920.0}])
@@ -955,9 +974,9 @@ class TestScalp120tBot(unittest.TestCase):
             for i, c in enumerate(closes_bull)
         ])
 
-        # 11A: 관문선 -0.2% 버퍼(9,910*0.998 = 9,890.18 > -2% 9,800) 고정 -> 9,900원 생존, 9,885원 이탈 시 손절
+        # 11A: 관문선 -0.2% 버퍼(9,910*0.998 = 9,890.18 > -2% 9,800) 고정(옵트인) -> 9,900원 생존, 9,885원 이탈 시 손절
         with tempfile.TemporaryDirectory() as tmp:
-            bot = self._new_bot(tmp, api=_DummyAPI(), dry_run=True)
+            bot = self._new_bot(tmp, api=_DummyAPI(), dry_run=True, use_gate_stop=True, hard_sl_pct=2.0, require_profit_for_sma_dc=True)
             pos = bot._enter_position(
                 {"code": "042700", "name": "한미반도체", "price": 10000.0, "gate_line_at_entry": 9910.0},
                 now_dt=t0,
@@ -986,7 +1005,7 @@ class TestScalp120tBot(unittest.TestCase):
 
         # 11B: 관문선(-4% 9,600) < -2%(9,800) 시 -2% 상한 고정 -> +0.5% 돌파 후 단순10-60 DC 전량 익절
         with tempfile.TemporaryDirectory() as tmp2:
-            bot2 = self._new_bot(tmp2, api=_DummyAPI(), dry_run=True)
+            bot2 = self._new_bot(tmp2, api=_DummyAPI(), dry_run=True, use_gate_stop=True, hard_sl_pct=2.0, require_profit_for_sma_dc=True)
             pos2 = bot2._enter_position(
                 {"code": "042700", "name": "한미반도체", "price": 10000.0, "gate_line_at_entry": 9600.0},
                 now_dt=t0,
@@ -1063,7 +1082,7 @@ class TestScalp120tBot(unittest.TestCase):
             df_2m = _make_gate_above_df(n=40, gate_base=fin_px * 1.034, final_price=fin_px, freq="2min")
             df_1m = _make_gate_above_df(n=40, gate_base=fin_px * 0.99, final_price=fin_px, freq="1min")
 
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_vwap_block=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=True, enable_market_vwap_block=True, strict_first_buy=False)
             bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
@@ -1187,7 +1206,7 @@ class TestScalp120tBot(unittest.TestCase):
 
             # 별도 인스턴스: 완성 1분봉 3연속 음봉(close < open), 단 현재가는 VWAP 위 & 3분 변동률 > -0.5%
             with tempfile.TemporaryDirectory() as tmp2:
-                bot_bear = self._new_bot(tmp2, api=api, dry_run=True)
+                bot_bear = self._new_bot(tmp2, api=api, dry_run=True, enable_market_filter=True, strict_first_buy=False)
                 self.assertTrue(bot_bear.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
                 t_b = datetime(2026, 12, 5, 9, 40, 0)
                 # 09:37(10020->10010), 09:38(10010->10000), 09:39(10000->9990) 3연속 음봉 후 09:40 10030 반등 35초 안착
@@ -1292,7 +1311,7 @@ class TestScalp120tBot(unittest.TestCase):
             api.get_recent_ticks_ka10003 = _c_ka10003
             api.get_current_price = _c_price
 
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_vwap_block=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=True, enable_market_vwap_block=True, strict_first_buy=False)
             bot.market_index_filter.vwap_buffer_pct = 0.0015
             ws = _DummyWSClient()
             bot.ws_client = ws
@@ -1375,7 +1394,7 @@ class TestScalp120tBot(unittest.TestCase):
             df_daily = _make_gate_above_df(n=40, gate_base=fin_px * 1.034, final_price=fin_px, freq="1D")
             df_2m = _make_gate_above_df(n=40, gate_base=fin_px * 1.034, final_price=fin_px, freq="2min")
 
-            bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, max_vwap_disp_pct=8.0, f2_signal_vwap_bonus_pct=3.0, strict_first_buy=False)
             self.assertTrue(bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
             t_gold = datetime(2026, 12, 5, 9, 40, 0)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_gold, n_ticks=32)
@@ -1435,7 +1454,8 @@ class TestScalp120tBot(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp_strict:
                 bot_strict = self._new_bot(
-                    tmp_strict, api=api, dry_run=True, max_ma60_disp_pct=2.0, max_5m_surge_pct=5.0
+                    tmp_strict, api=api, dry_run=True, max_ma60_disp_pct=2.0, max_5m_surge_pct=5.0,
+                    strict_first_buy=False,
                 )
                 bot_strict.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체")
                 _seed_strong_orderflow_and_accel(bot_strict, "042700", price=fin_px, now_dt=t_b, n_ticks=32)
@@ -1460,7 +1480,8 @@ class TestScalp120tBot(unittest.TestCase):
 
                 with tempfile.TemporaryDirectory() as tmp_strict_5m:
                     bot_strict_5m = self._new_bot(
-                        tmp_strict_5m, api=api, dry_run=True, max_ma60_disp_pct=3.5, max_5m_surge_pct=5.0
+                        tmp_strict_5m, api=api, dry_run=True, max_ma60_disp_pct=3.5, max_5m_surge_pct=5.0,
+                        strict_first_buy=False,
                     )
                     bot_strict_5m.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체")
                     _seed_strong_orderflow_and_accel(bot_strict_5m, "042700", price=fin_px, now_dt=t_c, n_ticks=32)
@@ -1555,7 +1576,7 @@ class TestScalp120tBot(unittest.TestCase):
             }, index=times_1m)
 
             # TEMA60-120 / max_sma60_disp 엄격 설정이어도 evaluate_entry_candidate는 새 수식 전환으로 통과
-            bot = self._new_bot(tmp, api=api, dry_run=True, max_ma60_disp_pct=3.5, max_sma60_disp=0.4)
+            bot = self._new_bot(tmp, api=api, dry_run=True, max_ma60_disp_pct=3.5, max_sma60_disp=0.4, strict_first_buy=False)
             self.assertTrue(bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
             t_pass = datetime(2026, 12, 5, 9, 40, 20)
             api.prices["042700"] = fin_px
@@ -1624,7 +1645,7 @@ class TestScalp120tBot(unittest.TestCase):
                 "volume": [5000] * 40,
             }, index=times_1m)
 
-            bot = self._new_bot(tmp, api=api, dry_run=True)
+            bot = self._new_bot(tmp, api=api, dry_run=True, hard_sl_pct=2.0, use_gate_stop=True, enable_gate_stop_eod_lock=True, strict_first_buy=False)
             self.assertTrue(bot.on_condition_insert("042700", "Traiding", price_hint=fin_px, name_hint="한미반도체"))
             t_gold = datetime(2026, 12, 5, 9, 40, 0)
             _seed_strong_orderflow_and_accel(bot, "042700", price=fin_px, now_dt=t_gold, n_ticks=32)
@@ -1717,7 +1738,7 @@ class TestScalp120tBot(unittest.TestCase):
             api.get_2m_candles = _get_m2
             api.get_1m_candles = _get_m1
 
-            bot = self._new_bot(tmp, api=api)
+            bot = self._new_bot(tmp, api=api, use_gate_stop=True, hard_sl_pct=2.0)
 
             # 1) 1분/2분봉 REST 캐시 TTL 45초 검증
             with patch("execution.scalp_120t_bot.is_rest_quiet_window", return_value=False), \
@@ -1863,8 +1884,8 @@ class TestScalp120tBot(unittest.TestCase):
         # 4) evaluate_entry_candidate 통합 검증: TEMA 역배열 구간에서도 새 수식(SMA10×WMA5-20) & VWAP +3.1% 통과
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
-            bot = self._new_bot(tmp, api=api, dry_run=True)
             df_mild_v = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, strict_first_buy=False)
             fin_px = float(df_mild_v["close"].iloc[-1])
             df_daily = _make_gate_above_df(n=40, gate_base=fin_px * 1.034, final_price=fin_px, freq="1D")
             df_2m = _make_gate_above_df(n=40, gate_base=fin_px * 1.034, final_price=fin_px, freq="2min")
@@ -1911,7 +1932,12 @@ class TestScalp120tBot(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI()
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(
+                tmp, api=api, dry_run=True, enable_market_filter=False,
+                enable_flow_filter=True, enable_eviction=True,
+                tp_exit_cooldown_sec=600.0, sl_exit_cooldown_sec=1800.0,
+                strict_first_buy=False,
+            )
 
             # 2) [필터1/2/3 미달] 60초 간격 Throttled logger.info 로깅 + 새 120틱 수식 점심(12:15) 진입 검증
             df_80 = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0)
@@ -2000,7 +2026,12 @@ class TestScalp120tBot(unittest.TestCase):
     def test_26_vwap_sma3_5_chase_rr_and_gijun_seryek_split_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(
+                tmp, api=api, dry_run=True, enable_market_filter=False,
+                max_gate_chase_pct=6.0, enable_rr_filter=True, enable_gijun_ladder_exit=True,
+                use_gate_stop=True, hard_sl_pct=2.0,
+                strict_first_buy=False,
+            )
             t_ev = datetime(2026, 12, 9, 9, 35, 0)
             entry_px = 10000.0
 
@@ -2153,7 +2184,10 @@ class TestScalp120tBot(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp2:
                 api2 = _DummyAPI()
                 api2.holdings = {"005020": {"qty": 10, "current_price": 10090.0}}
-                bot_live = self._new_bot(tmp2, api=api2, dry_run=False)
+                bot_live = self._new_bot(
+                    tmp2, api=api2, dry_run=False,
+                    enable_gijun_ladder_exit=True, use_gate_stop=True,
+                )
                 bot_live.state["position"] = {
                     "code": "005020", "name": "목표테스트", "qty": 10, "orig_qty": 10,
                     "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t_ev.timestamp(),
@@ -2276,7 +2310,7 @@ class TestScalp120tBot(unittest.TestCase):
 
             # 4) 10개 후보 중 grp_no='5' 감시 풀 상시 체결강도 측정 -> 항상 Top 5 선정 & WS 핀닝 검증
             ws = _DummyWSClient()
-            bot2 = self._new_bot(tmp, api=_DummyAPI(), enable_market_filter=False)
+            bot2 = self._new_bot(tmp, api=_DummyAPI(), enable_market_filter=False, top1_leader_only=False)
             bot2.ws_client = ws
             t_scan = datetime(2026, 12, 5, 9, 40, 0)
             codes_10 = [f"0051{i}0" for i in range(10)]
@@ -2423,7 +2457,13 @@ class TestScalp120tBot(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=True)
+            bot = self._new_bot(
+                tmp, api=api, dry_run=True, enable_market_filter=True,
+                max_vwap_disp_pct=5.0, small_trail_trigger_pct=0.5, small_trail_floor_pct=0.15,
+                tp_exit_cooldown_sec=600.0, sl_exit_cooldown_sec=1800.0,
+                use_gate_stop=True, hard_sl_pct=2.0, enable_gate_stop_eod_lock=True,
+                strict_first_buy=False,
+            )
 
             # 2) 오후장 BREAKING_WINDOW에서도 WMA60 +1.5% / 5분저점 +3.5% 감축 없이 VWAP(+5.0%) + 관문선(+1.5%)만 적용
             df_120t_wma_high = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0, prior_low_mult=0.985)
@@ -2581,8 +2621,11 @@ class TestScalp120tBot(unittest.TestCase):
                 api=api,
                 dry_run=True,
                 enable_market_filter=False,
+                enable_flow_filter=True,
+                enable_late_power_filter=True,
                 min_accel_3s=12,
                 min_rvp_60s=115.0,
+                strict_first_buy=False,
             )
 
             # 1) WS 0D 호가잔량 깊이(ask1_vol/bid1_vol/total_ask_vol/total_bid_vol) 파싱 -> 매도벽 소진 추적
@@ -2878,7 +2921,10 @@ class TestScalp120tBot(unittest.TestCase):
         # 2) 예수금 20% 1차 매수 + 직전 봉 최저가 80% 2차 매수(--dry-run 터치 체결 평단 합산) + 다단 기준선 추격 & SMA10-60 DC 청산
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(
+                tmp, api=api, dry_run=True, enable_market_filter=False,
+                enable_gijun_ladder_exit=True, require_profit_for_sma_dc=True,
+            )
             t0 = datetime(2026, 12, 10, 9, 35, 0)
             sig = {
                 "code": "042700",
@@ -2992,7 +3038,7 @@ class TestScalp120tBot(unittest.TestCase):
                 scalp_path = os.path.join(log_dir, f"scalp_120t_{today_str}.log")
 
                 # 2) 필터1 탈락 시에도 F1/F2/F3 수치가 모두 통합 로그로 기록되고 10초 스로틀/상태변화 즉시 기록 동작
-                bot = self._new_bot(tmp, api=_DummyAPI(orderable_cash=5_000_000.0), enable_market_filter=False)
+                bot = self._new_bot(tmp, api=_DummyAPI(orderable_cash=5_000_000.0), enable_market_filter=False, strict_first_buy=False)
                 t0 = datetime(2026, 12, 10, 10, 55, 0)
                 price_low = 10000.0
                 df_120t = _make_120t_sma10_wma_valuewhen_df(entry_price=price_low, prior_low_mult=0.992)
@@ -3080,7 +3126,7 @@ class TestScalp120tBot(unittest.TestCase):
         # 2) run_cycle 전체 통합: 수식2 진입 -> 1차 20% @ 10,500 + 2차 80% @ SMA10(10,410) 대기 및 체결
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False, strict_first_buy=False)
             fin_px = 10500.0
             api.prices["042700"] = fin_px
             api.daily_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="1D")
@@ -3150,7 +3196,7 @@ class TestScalp120tBot(unittest.TestCase):
         # 2) run_cycle 통합: 수식3 진입 -> 1차 20% @ 10,050 + 2차 80% @ SMA10(9,990) 대기·체결
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False, strict_first_buy=False)
             fin_px = 10050.0
             api.prices["042700"] = fin_px
             api.daily_dfs["042700"] = _make_gate_above_df(n=40, gate_base=fin_px * 1.026, final_price=fin_px, freq="1D")
@@ -3179,7 +3225,10 @@ class TestScalp120tBot(unittest.TestCase):
     def test_35_no_nxt_premarket_buy_and_2m_opening_range_low_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = _DummyAPI(orderable_cash=10_000_000.0)
-            bot = self._new_bot(tmp, api=api, dry_run=True, enable_market_filter=False)
+            bot = self._new_bot(
+                tmp, api=api, dry_run=True, enable_market_filter=False,
+                opening_range_max_pos=0.50, strict_first_buy=False,
+            )
             ws = _DummyWSClient()
             bot.ws_client = ws
 
@@ -3244,6 +3293,882 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertLessEqual(r_lo["open_pos"], 0.50)
             self.assertEqual(r_lo["open_low"], 10000.0)
             self.assertEqual(r_lo["open_high"], 10500.0)
+
+    def test_36_pure_baseline_2_5pct_stop_10_60_dc_and_no_regulations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True, strict_first_buy=False)
+
+            # 1) 순수 기본 모드 기본값 검증 (모든 추가 규제 기본 해제 + -2.5% 손절 + 10-60 DC 전용)
+            self.assertFalse(bot.enable_market_filter)
+            self.assertEqual(bot.max_vwap_disp_pct, 0.0)
+            self.assertEqual(bot.max_gate_chase_pct, 0.0)
+            self.assertFalse(bot.enable_eviction)
+            self.assertFalse(bot.enable_flow_filter)
+            self.assertFalse(bot.enable_late_power_filter)
+            self.assertEqual(bot.opening_range_max_pos, 0.0)
+            self.assertFalse(bot.enable_rr_filter)
+            self.assertFalse(bot.enable_gijun_ladder_exit)
+            self.assertFalse(bot.require_profit_for_sma_dc)
+            self.assertEqual(bot.small_trail_trigger_pct, 0.0)
+            self.assertEqual(bot.tp_exit_cooldown_sec, 0.0)
+            self.assertEqual(bot.sl_exit_cooldown_sec, 0.0)
+            self.assertEqual(bot.max_tick_pct, 0.0)
+            self.assertEqual(bot.min_price, 0.0)
+            self.assertEqual(bot.hard_sl_pct, 2.5)
+            self.assertFalse(bot.use_gate_stop)
+
+            # 2) 극단적 규제 조건(VWAP +20%, 관문선 +15%, 장초상단 95%, 오후 14:30 약수급, DART VETO 플래그, 지수 급락)에서도 F1+F2 기본 로직만 통과하면 즉시 진입
+            t_pm = datetime(2026, 12, 11, 14, 30, 0)
+            bot.on_condition_insert("042700", "Traiding", price_hint=10500.0, name_hint="한미반도체", now_dt=t_pm, now_ts=t_pm.timestamp())
+            with bot._cond_lock:
+                bot.condition_picks["042700"]["is_emergency_block"] = True
+                bot.condition_picks["042700"]["catalyst_tier"] = "BLOCKED"
+            bot._opening_ranges["042700"] = {"date": "20261211", "open_low": 9000.0, "open_high": 10600.0, "open_first": 9200.0, "ticks": 5}
+            bot._opening_ranges_date = "20261211"
+            bot.market_index_filter.on_tick("233740", 10000.0, 1000, now_dt=t_pm - timedelta(seconds=60), now_ts=t_pm.timestamp() - 60)
+            bot.market_index_filter.on_tick("233740", 9500.0, 1000, now_dt=t_pm, now_ts=t_pm.timestamp())
+
+            df_120t = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0, prior_low_mult=0.992)
+            fin_px = float(df_120t["close"].iloc[-1])
+            df_daily = _make_gate_above_df(n=40, gate_base=round(fin_px / 1.15, 1), final_price=fin_px, freq="1D")
+            df_2m = _make_gate_above_df(n=40, gate_base=round(fin_px / 1.15, 1), final_price=fin_px, freq="2min")
+            df_2m["theme_gate"] = round(fin_px / 1.15, 1)
+            df_2m["theme_gijun"] = fin_px + 20.0  # +0.19% 근접 기준선 (구 RR +0.4% 규제였으면 차단될 조건)
+            df_2m["theme_seryek"] = fin_px + 10.0
+            df_1m_vw = pd.DataFrame({
+                "open": [round(fin_px / 1.20, 1)] * 10,
+                "high": [round(fin_px / 1.20, 1)] * 9 + [fin_px],
+                "low": [round(fin_px / 1.20, 1)] * 10,
+                "close": [round(fin_px / 1.20, 1)] * 9 + [fin_px],
+                "volume": [10000] * 9 + [10],
+            }, index=pd.date_range("2026-12-11 09:00:00", periods=10, freq="1min"))
+
+            r_entry = bot.evaluate_entry_candidate(
+                "042700", "한미반도체", fin_px, df_120t, df_2m, df_daily, df_1m_vw,
+                now_dt=t_pm, now_ts=t_pm.timestamp(),
+            )
+            self.assertTrue(r_entry["should_buy"], r_entry)
+            self.assertEqual(r_entry["entry_stop_price"], round(fin_px * 0.975, 2))
+            self.assertEqual(r_entry["gijun_levels"], [])
+
+            bot._t120_cache["042700"] = (t_pm.timestamp(), df_120t)
+            pos = bot._enter_position(r_entry, now_dt=t_pm, now_ts=t_pm.timestamp())
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["entry_stop_price"], round(fin_px * 0.975, 2))
+
+            # 3) 보유 중 기준선/세력선/소익 트레일링(+0.6% -> +0.05%)에도 전혀 매도하지 않고, -2.0%(10,290)에서도 버티다 -2.5%(10,237.5) 이탈 시에만 손절
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=round(fin_px * 1.006, 0),
+                now_dt=t_pm + timedelta(seconds=10), now_ts=t_pm.timestamp() + 10.0,
+            ))
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=round(fin_px * 1.0005, 0),
+                now_dt=t_pm + timedelta(seconds=20), now_ts=t_pm.timestamp() + 20.0,
+            ))
+            # buy2 미체결 취소 시 buy2_done=False 정확 유지 + 2차 매수 전 -2.5% 손절(1차만 체결 시)
+            # 테스트 위해 pending_buy2 취소 전 2차 가격(10,400) 터치 안 하게 10,410 유지 후 별도 포지션으로 -2.5% 검증
+            r_dc_low_profit = bot.evaluate_position_exit(
+                current_price=round(fin_px * 1.002, 0),
+                df_120t=_make_120t_sma10_60_dc_df(base_price=fin_px),
+                now_dt=t_pm + timedelta(seconds=30), now_ts=t_pm.timestamp() + 30.0,
+            )
+            self.assertIsNotNone(r_dc_low_profit)
+            self.assertEqual(r_dc_low_profit["exit_type"], "TAKE_PROFIT_SMA10_60_DC")
+            self.assertIn("단순 10-60 데드크로스 매도", r_dc_low_profit["reason"])
+            self.assertFalse(pos["buy2_done"])
+
+            # 4) 마이너스 구간(-0.3%, > -2.5%)에서도 단순 10-60 DC 발생 시 즉시 매도 + 재진입 쿨다운 없음
+            pos2 = bot._enter_position({
+                **r_entry,
+                "price": 10000.0,
+                "buy2_target_price": 0.0,
+                "entry_stop_price": 0.0,
+                "entry_gc_key": "SMA10_WMA_VW|TEST2|1",
+            }, now_dt=t_pm + timedelta(minutes=1), now_ts=t_pm.timestamp() + 60.0)
+            self.assertEqual(pos2["entry_stop_price"], 9750.0)
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=9800.0,  # -2.0% 구간에서는 -2.5%(9,750) 전이므로 홀딩
+                now_dt=t_pm + timedelta(minutes=1, seconds=10), now_ts=t_pm.timestamp() + 70.0,
+            ))
+            r_sl = bot.evaluate_position_exit(
+                current_price=9740.0,  # -2.6% < 9,750 -> -2.5% 고정 손절
+                now_dt=t_pm + timedelta(minutes=1, seconds=20), now_ts=t_pm.timestamp() + 80.0,
+            )
+            self.assertIsNotNone(r_sl)
+            self.assertEqual(r_sl["exit_type"], "STOP_LOSS_FIXED")
+            self.assertIn("매수가 대비 -2.5% 손절", r_sl["reason"])
+            self.assertFalse(bot._is_code_in_exit_or_evict_cooldown("042700", ts=t_pm.timestamp() + 81.0))
+
+    def test_37_top1_condition_leader_only_and_strict_first_buy_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _DummyAPI(orderable_cash=10_000_000.0)
+            bot = self._new_bot(tmp, api=api, dry_run=True)
+
+            # 1) 기본값 검증: 조건검색 Top-1 대장주 집중(True) + 첫 번째 매수 무패 가드(True)
+            self.assertTrue(bot.top1_leader_only)
+            self.assertTrue(bot.strict_first_buy)
+            self.assertEqual(bot.leader_switch_margin, 1.25)
+
+            t0 = datetime(2026, 12, 11, 9, 12, 0)
+            ts0 = t0.timestamp()
+
+            # 120틱 중기 정배열(SMA60 > SMA120) + SMA10-20 GC + C <= SMA120*1.05 충족 시리즈
+            closes_uptrend = [10000.0] * 60 + [10680.0] * 44 + [10400.0] * 6 + [10490.0] * 10 + [10800.0]
+            t120_start = t0 - timedelta(seconds=10 * len(closes_uptrend))
+            df_120t_leader = pd.DataFrame([
+                {
+                    "time": (t120_start + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": round(c * 0.999, 2),
+                    "high": round(c * 1.002, 2),
+                    "low": round(c * 0.998, 2),
+                    "close": float(c),
+                    "volume": 5000,
+                }
+                for i, c in enumerate(closes_uptrend)
+            ])
+            # 일봉: 전일(20261210) 종가 9,500 -> 현재 10,800 (+13.68% 대장주)
+            daily_dates = pd.date_range("2026-10-15", periods=40, freq="B")
+            daily_dates = daily_dates[daily_dates < pd.Timestamp("2026-12-11")][-39:]
+            df_daily_strong = pd.DataFrame({
+                "date": [d.strftime("%Y%m%d") for d in daily_dates] + ["20261211"],
+                "open": [9400.0] * len(daily_dates) + [9800.0],
+                "high": [9600.0] * len(daily_dates) + [10900.0],
+                "low": [9300.0] * len(daily_dates) + [9750.0],
+                "close": [9500.0] * len(daily_dates) + [10800.0],
+                "volume": [100000] * len(daily_dates) + [800000],
+                "theme_gate": [9600.0] * (len(daily_dates) + 1),
+            })
+            df_2m_strong = _make_gate_above_df(n=40, gate_base=9800.0, final_price=10800.0, freq="2min")
+            df_2m_strong["theme_gate"] = 9900.0
+            df_1m_strong = pd.DataFrame({
+                "open": [10300.0] * 10,
+                "high": [10820.0] * 10,
+                "low": [10250.0] * 10,
+                "close": [10350.0] * 9 + [10790.0],
+                "volume": [50000] * 9 + [120000],
+            }, index=pd.date_range("2026-12-11 09:02:00", periods=10, freq="1min"))
+
+            # 비조건 priority_picks 전용 강세 종목("999000")이 있어도 condition_picks 외 종목은 무시
+            bot.seed_priority_picks([{
+                "code": "999000", "name": "비조건테마주", "price": 10800.0,
+                "catalyst_tier": "BREAKING_CATALYST", "leader_score": 500.0, "daily_5line_score": 30.0,
+            }], now_ts=ts0)
+            api.t120_dfs["999000"] = df_120t_leader
+            api.daily_dfs["999000"] = df_daily_strong
+            api.m2_dfs["999000"] = df_2m_strong
+            api.m1_dfs["999000"] = df_1m_strong
+            api.prices["999000"] = 10800.0
+            _seed_strong_orderflow_and_accel(bot, "999000", price=10800.0, now_dt=t0, n_ticks=40)
+
+            # 조건검색 2종목: 대장주("111000", +13.68% 강세) vs 약한 2등주("222000", +0.5% 보합)
+            bot.on_condition_insert("222000", "Traiding", price_hint=10500.0, name_hint="약한후보주", now_dt=t0, now_ts=ts0 - 2.0)
+            bot.on_condition_insert("111000", "Traiding", price_hint=10800.0, name_hint="실전대장주", now_dt=t0, now_ts=ts0 - 1.0)
+            api.t120_dfs["222000"] = _make_120t_sma10_wma_valuewhen_df(entry_price=10500.0)
+            df_daily_weak = df_daily_strong.copy()
+            df_daily_weak["close"] = [10450.0] * len(daily_dates) + [10500.0]
+            api.daily_dfs["222000"] = df_daily_weak
+            api.m2_dfs["222000"] = _make_gate_above_df(n=40, gate_base=9800.0, final_price=10500.0, freq="2min")
+            api.m2_dfs["222000"]["theme_gate"] = 9900.0
+            api.m1_dfs["222000"] = pd.DataFrame({
+                "open": [10600.0] * 10, "high": [10650.0] * 10, "low": [10480.0] * 10,
+                "close": [10600.0] * 9 + [10490.0], "volume": [10000] * 10,
+            }, index=pd.date_range("2026-12-11 09:02:00", periods=10, freq="1min"))
+            api.prices["222000"] = 10500.0
+
+            api.t120_dfs["111000"] = df_120t_leader
+            api.daily_dfs["111000"] = df_daily_strong
+            api.m2_dfs["111000"] = df_2m_strong
+            # Step (2)에서는 아직 1분 거래량 확장/0B 수급이 약한 상태로 설정해 첫매수 무패가드 대기 검증
+            df_1m_quiet = df_1m_strong.copy()
+            df_1m_quiet.iloc[-1, df_1m_quiet.columns.get_loc("volume")] = 30000
+            api.m1_dfs["111000"] = df_1m_quiet
+            api.prices["111000"] = 10800.0
+
+            # 2) #1 대장주("111000")가 첫매수 수급·거래량 미충족 시 -> 2순위("222000") 또는 비조건("999000")으로 폴백하지 않고 차단
+            evaluated_codes: list = []
+            orig_eval = bot.evaluate_entry_candidate
+
+            def _spy_eval(*args, **kwargs):
+                evaluated_codes.append(kwargs.get("code") or args[0])
+                return orig_eval(*args, **kwargs)
+
+            with patch.object(bot, "evaluate_entry_candidate", side_effect=_spy_eval):
+                cyc_wait = bot.run_cycle(now_dt=t0, now_ts=ts0)
+            self.assertEqual(cyc_wait["status"], "SCANNING")
+            self.assertEqual(evaluated_codes, ["111000"])  # 1등만 평가, 2등·비조건주 폴백 차단!
+            api.m1_dfs["111000"] = df_1m_strong
+            bot._m1_cache.pop("111000", None)
+
+            # 3) 첫매수 무패 가드 개별 차단 검증:
+            #   (a) 약한 0B 매도 수급 (rvp_valid=True, RVP60 < 115%, 3분 순매수 음전) -> 차단
+            bot.first_buy_min_rvp_60s = 115.0
+            t_low_rvp = t0 + timedelta(seconds=10)
+            for s_i in range(8):
+                tk_ts = (t_low_rvp.timestamp() - 40.0) if s_i == 0 else (t_low_rvp.timestamp() - 5.0 + s_i * 0.4)
+                tk_dt = datetime.fromtimestamp(tk_ts)
+                bot.on_real_tick({
+                    "code": "111000", "exchange": "KRX", "price": 10800.0, "qty": 500,
+                    "raw_15": "-500", "accum_volume": 10000 + (s_i + 1) * 500,
+                    "time": tk_dt.strftime("%H%M%S"), "gangdo": 80.0,
+                }, now_dt=tk_dt, now_ts=tk_ts)
+            r_bad_flow = bot.evaluate_entry_candidate(
+                "111000", "실전대장주", 10800.0, df_120t_leader, df_2m_strong, df_daily_strong, df_1m_strong,
+                now_dt=t_low_rvp, now_ts=t_low_rvp.timestamp(),
+            )
+            self.assertFalse(r_bad_flow["should_buy"], r_bad_flow)
+            self.assertTrue(r_bad_flow.get("first_buy_blocked"))
+
+            #   (b) 중기 역배열(SMA60 <= SMA120) 및 상승탄력 부족(+0.5%) -> 차단
+            _seed_strong_orderflow_and_accel(bot, "222000", price=10500.0, now_dt=t_low_rvp, n_ticks=32)
+            r_downtrend = bot.evaluate_entry_candidate(
+                "222000", "약한후보주", 10500.0, api.t120_dfs["222000"], api.m2_dfs["222000"], df_daily_weak, df_1m_strong,
+                now_dt=t_low_rvp, now_ts=t_low_rvp.timestamp(),
+            )
+            self.assertFalse(r_downtrend["should_buy"])
+            self.assertIn("중기역배열", r_downtrend["reason"])
+            self.assertIn("당일상승탄력부족", r_downtrend["reason"])
+
+            # 4) 고확신 첫 매수 수급 주입 후 Trade #1 진입 성공 + active_leader_code / last_traded_leader_code 고정
+            t_enter = t0 + timedelta(seconds=30)
+            _seed_strong_orderflow_and_accel(bot, "111000", price=10800.0, now_dt=t_enter, n_ticks=36)
+            bot.data_managers.pop("111000", None)
+            bot._t120_cache.pop("111000", None)
+            bot._live_prices["111000"] = 10800.0
+            cyc_enter = bot.run_cycle(now_dt=t_enter, now_ts=t_enter.timestamp())
+            self.assertEqual(cyc_enter["status"], "ENTERED")
+            self.assertEqual(cyc_enter["position"]["code"], "111000")
+            self.assertEqual(bot.state["active_leader_code"], "111000")
+            self.assertEqual(bot.state["last_traded_leader_code"], "111000")
+
+            # 5) 10-60 정배열 전환(armed) -> 10-60 DC 익절 후(trade_count=1): 약한 도전자에 흔들리지 않고 기존 대장주("111000") 순환 재매수
+            t_arm = t_enter + timedelta(minutes=2)
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=11200.0,
+                df_120t=_make_120t_sma10_60_gc_df(entry_price=11200.0),
+                now_dt=t_arm,
+                now_ts=t_arm.timestamp(),
+            ))
+            self.assertTrue(bot.state["position"]["sma10_60_armed"])
+            t_exit = t_enter + timedelta(minutes=3)
+            dc_res = bot.evaluate_position_exit(
+                current_price=10850.0,
+                df_120t=_make_120t_sma10_60_dc_df(base_price=10800.0),
+                now_dt=t_exit,
+                now_ts=t_exit.timestamp(),
+            )
+            self.assertIsNotNone(dc_res)
+            self.assertEqual(bot.state["trade_count"], 1)
+
+            t_round2 = t_exit + timedelta(minutes=2)
+            api.t120_dfs["111000"] = _make_120t_sma10_wma_valuewhen_df(entry_price=11100.0)
+            bot._t120_cache.pop("111000", None)
+            api.prices["111000"] = 11100.0
+            bot._live_prices["111000"] = 11100.0
+            cyc_round2 = bot.run_cycle(now_dt=t_round2, now_ts=t_round2.timestamp())
+            self.assertEqual(cyc_round2["status"], "ENTERED")
+            self.assertEqual(cyc_round2["position"]["code"], "111000")
+
+            # 6) 청산 후 기존 대장주가 조건검색 이탈하면("333000" 등 신규 #1) 즉시 대장주 교체
+            bot.state["position"] = None
+            bot.on_condition_delete("111000", "Traiding")
+            bot.on_condition_insert("333000", "Traiding", price_hint=10800.0, name_hint="신규교체대장", now_dt=t_round2, now_ts=t_round2.timestamp())
+            api.t120_dfs["333000"] = df_120t_leader
+            api.daily_dfs["333000"] = df_daily_strong
+            api.m2_dfs["333000"] = df_2m_strong
+            api.m1_dfs["333000"] = df_1m_strong
+            api.prices["333000"] = 10800.0
+            bot._live_prices["333000"] = 10800.0
+            _seed_strong_orderflow_and_accel(bot, "333000", price=10800.0, now_dt=t_round2 + timedelta(seconds=10), n_ticks=36)
+            bot.data_managers.pop("333000", None)
+            bot._t120_cache.pop("333000", None)
+            cyc_switch = bot.run_cycle(now_dt=t_round2 + timedelta(seconds=10), now_ts=t_round2.timestamp() + 10.0)
+            self.assertEqual(cyc_switch["status"], "ENTERED")
+            self.assertEqual(cyc_switch["position"]["code"], "333000")
+            self.assertEqual(bot.state["active_leader_code"], "333000")
+
+            # 7) 보유 중에는 1슬롯 유지 + 청산 후 도전자("444000")가 1.25x & +40점 압도 시 조건유지 중에도 대장주 교체
+            bot.state["position"] = None
+            bot.on_condition_insert("444000", "Traiding", price_hint=12000.0, name_hint="상한가슈퍼도전자", now_dt=t_round2 + timedelta(seconds=20), now_ts=t_round2.timestamp() + 20.0)
+            closes_super = [10000.0] * 60 + [10680.0] * 44 + [10400.0] * 6 + [10490.0] * 10 + [10800.0]
+            api.t120_dfs["444000"] = pd.DataFrame([
+                {"time": (t120_start + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"), "open": c * 0.999, "high": c * 1.002, "low": c * 0.998, "close": float(c), "volume": 5000}
+                for i, c in enumerate(closes_super)
+            ])
+            df_daily_super = df_daily_strong.copy()
+            df_daily_super["close"] = [8300.0] * len(daily_dates) + [10800.0]  # 전일 8,300 -> +30.1% 초강세
+            api.daily_dfs["444000"] = df_daily_super
+            api.m2_dfs["444000"] = df_2m_strong
+            df_1m_super = df_1m_strong.copy()
+            df_1m_super["volume"] = [500000] * 10  # 대규모 거래대금 유입
+            api.m1_dfs["444000"] = df_1m_super
+            api.prices["444000"] = 10800.0
+            bot._live_prices["444000"] = 10800.0
+            bot.condition_picks["444000"]["catalyst_tier"] = "BREAKING_CATALYST"
+            _seed_strong_orderflow_and_accel(bot, "444000", price=10800.0, now_dt=t_round2 + timedelta(seconds=25), n_ticks=50)
+            bot.data_managers.pop("444000", None)
+            bot._t120_cache.pop("444000", None)
+            cyc_overtake = bot.run_cycle(now_dt=t_round2 + timedelta(seconds=25), now_ts=t_round2.timestamp() + 25.0)
+            self.assertEqual(cyc_overtake["status"], "ENTERED")
+            self.assertEqual(cyc_overtake["position"]["code"], "444000")
+            self.assertEqual(bot.state["active_leader_code"], "444000")
+
+    def test_38_stale_cache_reverse_entry_true_crossdown_and_intrabar_dup_key(self):
+        """2026-12-11 025770/125490/448900 즉시청산·기관총 재진입 버그 회귀 테스트."""
+        t0 = datetime(2026, 12, 11, 9, 19, 40)
+        # 실시간(라이브) 역배열 시리즈: SMA10 < SMA60 (반등 초입)
+        closes_bear = [12630.0] * 60 + [12630.0 - 4.0 * i for i in range(50)] + [12430.0] * 10 + [12440.0]
+        df_live_bear = pd.DataFrame({"close": closes_bear})
+        # 동결된 초기 REST 스냅샷: SMA10 > SMA60 (정배열)
+        closes_bull = [12400.0] * 60 + [12400.0 + 4.0 * i for i in range(61)]
+        df_stale_bull = pd.DataFrame({"close": closes_bull})
+
+        b_live, _, _ = Scalp120tBot._eval_sma10_60_series(df_live_bear, cur_px=12440.0)
+        b_stale, _, _ = Scalp120tBot._eval_sma10_60_series(df_stale_bull, cur_px=12440.0)
+        self.assertFalse(b_live)
+        self.assertTrue(b_stale)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._new_bot(tmp, api=_DummyAPI(orderable_cash=10_000_000.0), dry_run=True)
+            # (A) 동결 캐시가 정배열이어도 실시간 df_120t(역배열) 기준으로 armed=False 초기화
+            bot._t120_cache["025770"] = (t0.timestamp() - 800.0, df_stale_bull)
+            pos = bot._enter_position(
+                {"code": "025770", "name": "한국정보통신", "price": 12440.0,
+                 "gate_line_at_entry": 12000.0, "buy2_target_price": 12430.0,
+                 "entry_gc_key": "SMA10_20_GC|seq:100|1"},
+                now_dt=t0, now_ts=t0.timestamp(), df_120t=df_live_bear,
+            )
+            self.assertIsNotNone(pos)
+            self.assertIs(pos["sma10_60_armed"], False)
+
+            # (B) 0.24초 뒤 BUY_2(12,430) 체결 + 여전히 역배열 -> 즉시 청산 금지 (dc_bar 우회 불가)
+            closes_b2 = closes_bear[:-1] + [12430.0]
+            r_b2 = bot.evaluate_position_exit(
+                current_price=12430.0, df_120t=pd.DataFrame({"close": closes_b2}),
+                now_dt=t0 + timedelta(milliseconds=240), now_ts=t0.timestamp() + 0.24,
+            )
+            self.assertIsNone(r_b2)
+            self.assertTrue(bot.state["position"]["buy2_done"])
+            r_b2b = bot.evaluate_position_exit(
+                current_price=12410.0, df_120t=pd.DataFrame({"close": closes_bear[:-1] + [12410.0]}),
+                now_dt=t0 + timedelta(milliseconds=280), now_ts=t0.timestamp() + 0.28,
+            )
+            self.assertIsNone(r_b2b)
+            self.assertIsNotNone(bot.state["position"])
+
+            # (C) dc_bar=True 차트가 들어와도 armed=False 상태면 매도 금지
+            df_dc = _make_120t_sma10_60_dc_df(base_price=12000.0)
+            bot.state["position"]["sma10_60_armed"] = False
+            bot.state["position"]["sma10_60_last_bull"] = False
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=12450.0, df_120t=df_dc,
+                now_dt=t0 + timedelta(seconds=5), now_ts=t0.timestamp() + 5.0,
+            ))
+
+            # (D) SMA10 >= SMA60 안착(arming) 후 실제 CrossDown 발생 시에만 청산
+            df_gc = _make_120t_sma10_60_gc_df(entry_price=12600.0)
+            self.assertIsNone(bot.evaluate_position_exit(
+                current_price=12600.0, df_120t=df_gc,
+                now_dt=t0 + timedelta(minutes=2), now_ts=t0.timestamp() + 120.0,
+            ))
+            self.assertIs(bot.state["position"]["sma10_60_armed"], True)
+            r_dc = bot.evaluate_position_exit(
+                current_price=12500.0, df_120t=_make_120t_sma10_60_dc_df(base_price=12000.0),
+                now_dt=t0 + timedelta(minutes=18), now_ts=t0.timestamp() + 1080.0,
+            )
+            self.assertIsNotNone(r_dc)
+            self.assertIn(r_dc["exit_type"], ("TAKE_PROFIT_SMA10_60_DC", "EXIT_SMA10_60_DC"))
+
+        # (E) 순수 상태 비교 금지: armed=True & last_bull=True 이후 DC로 disarm되면 역배열 지속만으로 재매도 없음
+        with tempfile.TemporaryDirectory() as tmp2:
+            bot2 = self._new_bot(tmp2, api=_DummyAPI(), dry_run=True, require_profit_for_sma_dc=True)
+            bot2.state["position"] = {
+                "code": "448900", "name": "한국피아이엠", "qty": 10, "orig_qty": 10,
+                "entry_price": 10000.0, "entry_notional": 100000.0, "entry_time": t0.timestamp(),
+                "max_price": 10020.0, "max_profit_pct": 0.2, "entry_stop_price": 9750.0,
+                "sma10_60_armed": True, "sma10_60_last_bull": True,
+                "half_sold": False, "bep_armed": False, "partial_realized_won": 0.0,
+            }
+            df_dc2 = _make_120t_sma10_60_dc_df(base_price=10000.0)
+            # +0.5% 미달(profit_gate 차단) 상태에서 DC -> 매도 없이 disarm
+            self.assertIsNone(bot2.evaluate_position_exit(
+                current_price=10010.0, df_120t=df_dc2, now_dt=t0, now_ts=t0.timestamp(),
+            ))
+            self.assertIs(bot2.state["position"]["sma10_60_armed"], False)
+            # 이후 +0.8% 반등했지만 여전히 SMA10 < SMA60 (신규 교차 없음) -> 매도 금지
+            closes_still_bear = [10000.0] * 50 + [10000.0 + 20.0 * i for i in range(60)] + [11100.0 - 95.0 * i for i in range(11)] + [10080.0]
+            self.assertIsNone(bot2.evaluate_position_exit(
+                current_price=10080.0, df_120t=pd.DataFrame({"close": closes_still_bear}),
+                now_dt=t0 + timedelta(seconds=30), now_ts=t0.timestamp() + 30.0,
+            ))
+            self.assertIsNotNone(bot2.state["position"])
+
+        # (F) 형성 중(is_forming) 120틱 봉의 time이 매 틱 바뀌어도 gc_key 불변 -> F2_DUP로 동일 봉 재진입 차단
+        df_s2 = _make_120t_sma10_20_gc_df(entry_price=10500.0).copy()
+        df_s2["bar_seq"] = list(range(1, len(df_s2) + 1))
+        df_s2["is_forming"] = [False] * (len(df_s2) - 1) + [True]
+        ok1, _, key1, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s2, current_price=10500.0)
+        df_s2b = df_s2.copy()
+        df_s2b.iloc[-1, df_s2b.columns.get_loc("time")] = "2026-12-05 09:30:59"
+        ok2, _, key2, _ = Scalp120tBot.evaluate_120t_sma10_wma5_20_entry(df_s2b, current_price=10500.0)
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual(key1, key2)
+
+        # (G) RealtimeDataManager: 형성봉 메타데이터(bar_seq/start_time/is_forming) 고정
+        from data_manager import RealtimeDataManager
+        dm = RealtimeDataManager("025770", "한국정보통신", 12440.0)
+        for i in range(125):
+            dm.process_realtime_tick(12440.0 + (i % 3), 10, 100.0, f"0919{i % 60:02d}", "20261211")
+        bars = dm.get_completed_and_current_120t_candles()
+        self.assertEqual(len(bars), 2)
+        self.assertFalse(bars[0]["is_forming"])
+        self.assertEqual(bars[0]["bar_seq"], 1)
+        self.assertTrue(bars[1]["is_forming"])
+        self.assertEqual(bars[1]["bar_seq"], 2)
+        self.assertEqual(len(dm.get_completed_and_current_120t_candles(include_forming=False)), 1)
+
+    def test_39_reverse_alignment_and_all_trades_flow_guard(self):
+        """필터2 통과 후 역배열(SMA10 < SMA60) 차단(#4.8) 및 전 매매 공통 수급 검사(#4.9) 검증."""
+        t0 = datetime(2026, 12, 11, 9, 40, 0)
+        with tempfile.TemporaryDirectory() as tmp_def:
+            bot_def = Scalp120tBot(
+                api=_DummyAPI(),
+                enable_ws=False,
+                enable_strength_worker=False,
+                state_path=os.path.join(tmp_def, "s.json"),
+                daily5_state_path=os.path.join(tmp_def, "d5.json"),
+                daily5_plan_path=os.path.join(tmp_def, "dp.json"),
+                universe_path=os.path.join(tmp_def, "u.json"),
+                tick_cache_dir=os.path.join(tmp_def, "tc"),
+                log_dir=os.path.join(tmp_def, "logs"),
+            )
+            self.assertEqual(bot_def.chart_timeframe, "5m")
+            self.assertEqual(bot_def.entry_formula, "5m_gijun_tema")
+            self.assertEqual(bot_def.gate_tema_p1, 5)
+            self.assertEqual(bot_def.gate_tema_p2, 20)
+            self.assertEqual(bot_def.tema_turn_period, 90)
+            self.assertEqual(bot_def.max_gijun_gate_disp_pct, 2.0)
+            self.assertTrue(bot_def.block_reverse_alignment)
+            self.assertTrue(bot_def.require_flow_all_trades)
+            self.assertEqual(bot_def.flow_min_rvp_60s, 100.0)
+            self.assertEqual(bot_def.entry_signal_cutoff_time, dtime(14, 30, 0))
+
+        # SMA10 × SMA20 돌파는 충족하지만 SMA10 < SMA60 역배열 상태인 120틱 차트 구성
+        closes_rev = [12000.0] * 70 + [10000.0] * 35 + [9800.0] * 10 + [9900.0] * 5 + [10200.0]
+        df_rev = pd.DataFrame([
+            {
+                "time": (t0 - timedelta(seconds=10 * (len(closes_rev) - i))).strftime("%Y-%m-%d %H:%M:%S"),
+                "open": c * 0.999, "high": c * 1.002, "low": c * 0.998, "close": float(c), "volume": 5000,
+            }
+            for i, c in enumerate(closes_rev)
+        ])
+        bull_rev, _, _ = Scalp120tBot._eval_sma10_60_series(df_rev, cur_px=10200.0)
+        self.assertFalse(bull_rev)
+
+        fin_px = 10200.0
+        df_daily = _make_gate_above_df(n=40, gate_base=9500.0, final_price=fin_px, freq="1D")
+        df_2m = _make_gate_above_df(n=40, gate_base=9500.0, final_price=fin_px, freq="2min")
+        df_1m = _make_gate_above_df(n=40, gate_base=9500.0, final_price=fin_px, freq="1min")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._new_bot(
+                tmp,
+                api=_DummyAPI(),
+                entry_formula="legacy",
+                block_reverse_alignment=True,
+                require_flow_all_trades=True,
+                strict_first_buy=False,
+            )
+            bot.on_condition_insert("025770", "Traiding", price_hint=fin_px, name_hint="한국정보통신", now_dt=t0, now_ts=t0.timestamp())
+            _seed_strong_orderflow_and_accel(bot, "025770", price=fin_px, now_dt=t0, n_ticks=32)
+
+            r_rev = bot.evaluate_entry_candidate(
+                "025770", "한국정보통신", fin_px, df_rev, df_2m, df_daily, df_1m, now_dt=t0, now_ts=t0.timestamp(),
+            )
+            self.assertFalse(r_rev["should_buy"], r_rev)
+            self.assertTrue(r_rev.get("reverse_align_blocked"))
+            self.assertIn("역배열 차단", r_rev["reason"])
+
+            # block_reverse_alignment=False 전환 후 trade_count>=1에서 수급 미달 차단(#4.9) 확인
+            bot.block_reverse_alignment = False
+            bot.state["trade_count"] = 1
+            t_bad = t0 + timedelta(seconds=90)
+            for s_i in range(8):
+                tk_ts = (t_bad.timestamp() - 40.0) if s_i == 0 else (t_bad.timestamp() - 5.0 + s_i * 0.4)
+                tk_dt = datetime.fromtimestamp(tk_ts)
+                bot.on_real_tick({
+                    "code": "025770", "exchange": "KRX", "price": fin_px, "qty": 500,
+                    "raw_15": "-500", "accum_volume": 50000 + (s_i + 1) * 500,
+                    "time": tk_dt.strftime("%H%M%S"), "gangdo": 75.0,
+                }, now_dt=tk_dt, now_ts=tk_ts)
+            r_flow_bad = bot.evaluate_entry_candidate(
+                "025770", "한국정보통신", fin_px, df_rev, df_2m, df_daily, df_1m, now_dt=t_bad, now_ts=t_bad.timestamp(),
+            )
+            self.assertFalse(r_flow_bad["should_buy"], r_flow_bad)
+            self.assertTrue(r_flow_bad.get("flow_blocked"))
+            self.assertIn("수급 미달 차단", r_flow_bad["reason"])
+
+            t_good = t_bad + timedelta(minutes=4)
+            _seed_strong_orderflow_and_accel(bot, "025770", price=fin_px, now_dt=t_good, n_ticks=36)
+            r_flow_ok = bot.evaluate_entry_candidate(
+                "025770", "한국정보통신", fin_px, df_rev, df_2m, df_daily, df_1m, now_dt=t_good, now_ts=t_good.timestamp(),
+            )
+            self.assertTrue(r_flow_ok["should_buy"], r_flow_ok)
+
+    def test_40_to_hhmmss_and_tema90_turn_blue_arrow_formula(self):
+        """to_hhmmss 시각 파싱 및 신규 TEMA90 연두삼각형 / 파란화살표 / 14:30 마감 수식 검증."""
+        # 1) to_hhmmss 다양한 입력 포맷 검증 (datetime64 / numeric / 문자열 / mixed / 결측치)
+        dt_s = pd.Series(pd.to_datetime(["2026-12-11 09:05:00", "2026-12-11 14:30:01"]))
+        self.assertEqual(to_hhmmss(dt_s).tolist(), [90500, 143001])
+
+        num_s = pd.Series([20261211093000, 90500, 143000])
+        self.assertEqual(to_hhmmss(num_s).tolist(), [93000, 90500, 143000])
+
+        str_s = pd.Series(["0905", "090500", "20261211093000", "2026-12-11 14:30:00", "14:35:00", None, "bad"])
+        res_hh = to_hhmmss(str_s)
+        self.assertEqual(res_hh.iloc[:5].tolist(), [90500, 90500, 93000, 143000, 143500])
+        self.assertTrue(pd.isna(res_hh.iloc[5]))
+        self.assertTrue(pd.isna(res_hh.iloc[6]))
+
+        # 2) [1] 연두삼각형: TEMA(90) 하락 후 바닥 상승 전환(t0 > t1 <= t2) & 14:30 마감 검증
+        closes_turn = [11000.0] * 70 + [11000.0 - 20.0 * i for i in range(60)] + [9820.0 + 180.0 * i for i in range(40)]
+        t_start = datetime(2026, 12, 11, 9, 10, 0)
+        df_turn_full = pd.DataFrame([
+            {"time": (t_start + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"), "close": float(c)}
+            for i, c in enumerate(closes_turn)
+        ])
+        sig_turn_df = Scalp120tBot.compute_tema_turn_blue_arrow_signals(df_turn_full)
+        turn_indices = [int(i) for i in sig_turn_df.index[sig_turn_df["green_tri"]] if i >= 121]
+        self.assertTrue(len(turn_indices) >= 1, "연두삼각형 전환 봉이 최소 1개 존재해야 함")
+        t_idx = turn_indices[0]
+
+        df_exact_turn = df_turn_full.iloc[: t_idx + 1].copy()
+        ok_t, msg_t, key_t, _ = Scalp120tBot.evaluate_120t_tema_turn_blue_arrow_entry(
+            df_exact_turn, now_time=dtime(14, 30, 0),
+        )
+        self.assertTrue(ok_t, msg_t)
+        self.assertTrue(key_t.startswith("TEMA90_TURN|") or key_t.startswith("TEMA_BLUE|"))
+
+        # 전환 직후 봉(t1 > t2)에서는 연두삼각형 False
+        if t_idx + 2 < len(df_turn_full) and not bool(sig_turn_df["blue_arrow"].iloc[t_idx + 1]):
+            ok_after, _, _, _ = Scalp120tBot.evaluate_120t_tema_turn_blue_arrow_entry(
+                df_turn_full.iloc[: t_idx + 2].copy(), now_time=dtime(14, 29, 0),
+            )
+            self.assertFalse(ok_after)
+
+        # 14:30:00 이후(now_time=14:30:01 및 df time='143001' with now_time=None) 차단
+        ok_late_now, msg_late_now, _, _ = Scalp120tBot.evaluate_120t_tema_turn_blue_arrow_entry(
+            df_exact_turn, now_time=dtime(14, 30, 1),
+        )
+        self.assertFalse(ok_late_now)
+        self.assertIn("시간마감", msg_late_now)
+
+        df_late_bar = df_exact_turn.copy()
+        df_late_bar.iloc[-1, df_late_bar.columns.get_loc("time")] = "20261211143001"
+        ok_late_bar, msg_late_bar, _, _ = Scalp120tBot.evaluate_120t_tema_turn_blue_arrow_entry(
+            df_late_bar, now_time=None,
+        )
+        self.assertFalse(ok_late_bar)
+        self.assertIn("시간마감", msg_late_bar)
+
+        # 3) [2] 파란화살표: W기준선 -> 선행(S3×S5<W기준선) -> 신호1(CountSince==1) -> 5봉이내 신호2(S10×S20 & C<S120)
+        #    또한 blue_lookback_bars 축소 시(BarsSince 초과) 미발동 및 C<S120 조건 검증
+        closes_blue = (
+            [11500.0] * 68
+            + [9850.0] * 16
+            + [10250.0] * 12  # WMA5 × WMA20 골든 -> W기준선(~9,983) 형성
+            + [10280.0 - 25.0 * i for i in range(18)]  # 9,855까지 하락 (W기준선 하회, SMA20 > SMA10)
+            + [9880.0, 9910.0, 9950.0, 10000.0, 10050.0, 10100.0, 10150.0, 10200.0, 10250.0, 10300.0]
+        )
+        df_blue = pd.DataFrame([
+            {"time": (t_start + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"), "close": float(c)}
+            for i, c in enumerate(closes_blue)
+        ])
+        sig_b_df = Scalp120tBot.compute_tema_turn_blue_arrow_signals(df_blue)
+        blue_indices = [int(i) for i in sig_b_df.index[sig_b_df["blue_arrow"]] if i >= 121]
+        self.assertTrue(len(blue_indices) >= 1, f"파란화살표 시그널이 존재해야 함: sig1={int(sig_b_df['sig1'].sum())}, sig2={int(sig_b_df['sig2'].sum())}")
+        b_idx = blue_indices[0]
+        self.assertLessEqual(float(sig_b_df["bars_since_sig1"].iloc[b_idx]), 5.0)
+        self.assertTrue(float(sig_b_df["close_calc"].iloc[b_idx]) < float(sig_b_df["s120"].iloc[b_idx]))
+
+        df_exact_blue = df_blue.iloc[: b_idx + 1].copy()
+        ok_b, msg_b, key_b, _ = Scalp120tBot.evaluate_120t_tema_turn_blue_arrow_entry(
+            df_exact_blue, now_time=dtime(10, 0, 0),
+        )
+        self.assertTrue(ok_b, msg_b)
+        self.assertTrue("BLUE_ARROW" in key_b or "TEMA_BLUE" in key_b)
+
+        # blue_lookback_bars=-1 또는 strict cutoff 시 파란화살표 제외 확인
+        sig_b_nolook = Scalp120tBot.compute_tema_turn_blue_arrow_signals(df_exact_blue, blue_lookback_bars=-1)
+        self.assertFalse(bool(sig_b_nolook["blue_arrow"].iloc[-1]))
+
+        # 4) production 기본 설정(entry_formula='tema_blue', block_reverse_alignment=True, require_flow_all_trades=True) 통합 진입 검증
+        #   - 바닥권(SMA10 < SMA60) TEMA90 전환은 block_reverse_alignment=True 시 역배열 차단, 해제 시 통과
+        #   - 상승 눌림목(SMA10 >= SMA60) TEMA90 전환은 production 기본값 그대로 통과
+        closes_aligned_turn = [9000.0] * 95 + [9000.0 + 30.0 * i for i in range(15)] + [9420.0 - 30.0 * i for i in range(12)] + [9090.0 + 65.0 * i for i in range(25)]
+        df_aligned_full = pd.DataFrame([
+            {"time": (t_start + timedelta(seconds=10 * i)).strftime("%Y-%m-%d %H:%M:%S"), "close": float(c)}
+            for i, c in enumerate(closes_aligned_turn)
+        ])
+        sig_a_df = Scalp120tBot.compute_tema_turn_blue_arrow_signals(df_aligned_full)
+        aligned_idx = [int(i) for i in sig_a_df.index[sig_a_df["green_tri"]] if i >= 121][0]
+        df_aligned_turn = df_aligned_full.iloc[: aligned_idx + 1].copy()
+        fin_a = float(df_aligned_turn["close"].iloc[-1])
+
+        fin_t = float(df_exact_turn["close"].iloc[-1])
+        df_daily_t = _make_gate_above_df(n=40, gate_base=fin_t * 0.90, final_price=fin_t, freq="1D")
+        df_2m_t = _make_gate_above_df(n=40, gate_base=fin_t * 0.90, final_price=fin_t, freq="2min")
+        df_1m_t = _make_gate_above_df(n=40, gate_base=fin_t * 0.90, final_price=fin_t, freq="1min")
+        df_daily_a = _make_gate_above_df(n=40, gate_base=fin_a * 0.90, final_price=fin_a, freq="1D")
+        df_2m_a = _make_gate_above_df(n=40, gate_base=fin_a * 0.90, final_price=fin_a, freq="2min")
+        df_1m_a = _make_gate_above_df(n=40, gate_base=fin_a * 0.90, final_price=fin_a, freq="1min")
+        t_enter = datetime(2026, 12, 11, 10, 15, 0)
+        with tempfile.TemporaryDirectory() as tmp_p:
+            bot_prod = Scalp120tBot(
+                api=_DummyAPI(),
+                enable_ws=False,
+                enable_strength_worker=False,
+                chart_timeframe="120t",
+                entry_formula="tema_blue",
+                strict_first_buy=False,
+                state_path=os.path.join(tmp_p, "s.json"),
+                daily5_state_path=os.path.join(tmp_p, "d5.json"),
+                daily5_plan_path=os.path.join(tmp_p, "dp.json"),
+                universe_path=os.path.join(tmp_p, "u.json"),
+                tick_cache_dir=os.path.join(tmp_p, "tc"),
+                log_dir=os.path.join(tmp_p, "logs"),
+            )
+            bot_prod.on_condition_insert("448900", "Traiding", price_hint=fin_t, name_hint="한국피아이엠", now_dt=t_enter, now_ts=t_enter.timestamp())
+            _seed_strong_orderflow_and_accel(bot_prod, "448900", price=fin_t, now_dt=t_enter, n_ticks=36)
+            res_rev = bot_prod.evaluate_entry_candidate(
+                "448900", "한국피아이엠", fin_t, df_exact_turn, df_2m_t, df_daily_t, df_1m_t,
+                now_dt=t_enter, now_ts=t_enter.timestamp(),
+            )
+            self.assertFalse(res_rev["should_buy"])
+            self.assertTrue(res_rev.get("reverse_align_blocked"))
+
+            _seed_strong_orderflow_and_accel(bot_prod, "448900", price=fin_a, now_dt=t_enter + timedelta(seconds=5), n_ticks=36)
+            res_prod = bot_prod.evaluate_entry_candidate(
+                "448900", "한국피아이엠", fin_a, df_aligned_turn, df_2m_a, df_daily_a, df_1m_a,
+                now_dt=t_enter + timedelta(seconds=5), now_ts=t_enter.timestamp() + 5.0,
+            )
+            bull_a, _, _ = Scalp120tBot._eval_sma10_60_series(df_aligned_turn, cur_px=fin_a)
+            self.assertTrue(bull_a)
+            self.assertTrue(res_prod["should_buy"], res_prod)
+
+    def test_41_5m_gijun_gate_tema90_entry_and_crossdown_exit(self):
+        """5분봉 메인 전환(기준선·관문선 이격<=2.0% + TEMA90 상승전환 매수, CrossDown(C,기준선) 및 -2.5% 손절, WS병합) 통합 검증."""
+        # 1) 5분봉 시계열에서 기준선 형성(a>b>d 정배열 피크 K(1)), 관문선(TEMA5×20) 이격<=2%, TEMA90 상승전환 및 CrossDown 매도 시그널 검증
+        closes_5m = (
+            [9000.0] * 65
+            + [9000.0 + 45.0 * i for i in range(25)]      # 정배열 구간 -> 피크 K=10080 (기준선=10080)
+            + [10040.0 - 6.0 * i for i in range(32)]      # 완만한 조정 -> 이격<=2% 유지 + TEMA90 하락 기울기
+            + [9850.0 + 35.0 * i for i in range(22)]      # 반등 -> 관문선(9901.9) 이격 1.77% + TEMA90 상승전환(bar 123)
+            + [10580.0 - 120.0 * i for i in range(8)]     # CrossDown(C, 기준선) 이탈 구간(bar 144)
+        )
+        t0_5m = datetime(2026, 12, 10, 9, 0, 0)
+        df_5m_full = pd.DataFrame([
+            {
+                "time": (t0_5m + timedelta(minutes=5 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "open": float(c * 0.998),
+                "high": float(c * 1.002),
+                "low": float(c * 0.997),
+                "close": float(c),
+                "volume": 25000 + i * 100,
+            }
+            for i, c in enumerate(closes_5m)
+        ])
+
+        sig_df = Scalp120tBot.compute_5m_gijun_tema_signals(
+            df_5m_full, gate_p1=5, gate_p2=20, tema_period=90, max_disp_pct=2.0
+        )
+        self.assertFalse(sig_df.empty)
+        buy_indices = [int(i) for i in sig_df.index[sig_df["buy_signal"]] if i >= 65]
+        self.assertTrue(len(buy_indices) >= 1, f"5분봉 매수 신호 필요: turn={int(sig_df['turn'].sum())}, gijun_valid={int((sig_df['gijun'] > 0).sum())}")
+        b_idx = buy_indices[0]
+        self.assertEqual(b_idx, 123)
+        self.assertLessEqual(float(sig_df["disp_pct"].iloc[b_idx]), 2.0)
+
+        sell_indices = [int(i) for i in sig_df.index[sig_df["sell_signal"]] if i > b_idx]
+        self.assertTrue(len(sell_indices) >= 1, "매수봉 이후 CrossDown(C, 기준선) 매도 신호가 1회 이상 발생해야 함")
+        # 매수 이전이나 동일 봉에서는 매도 신호가 발생하면 안 됨 (매수봉(1) > 매도봉(1))
+        self.assertFalse(bool(sig_df["sell_signal"].iloc[: b_idx + 1].any()))
+
+        # 2) 이격도 초과(>2.0%), TEMA90 미전환, 봉 부족(<65) 거절 확인
+        ok_short, msg_short, _, _ = Scalp120tBot.evaluate_5m_gijun_tema_entry(df_5m_full.iloc[:40])
+        self.assertFalse(ok_short)
+        self.assertIn("부족", msg_short)
+
+        ok_disp, msg_disp, _, _ = Scalp120tBot.evaluate_5m_gijun_tema_entry(
+            df_5m_full.iloc[: b_idx + 1], max_disp_pct=0.5
+        )
+        self.assertFalse(ok_disp)
+        self.assertIn("이격률 초과", msg_disp)
+
+        df_flat = df_5m_full.iloc[:70].copy()
+        df_flat["close"] = 9000.0
+        ok_flat, _, _, _ = Scalp120tBot.evaluate_5m_gijun_tema_entry(df_flat)
+        self.assertFalse(ok_flat)
+
+        # 3) WS 실시간 5분봉 병합 + 5분봉 메인 진입/이중매수(5분봉 SMA10)/미무장→돌파→CrossDown(C, 기준선) 청산/-2.5% 손절 검증
+        df_5m_entry = df_5m_full.iloc[: b_idx + 1].copy()
+        entry_px = float(df_5m_entry["close"].iloc[-1])        # 9885.0
+        gj_entry_val = float(sig_df["gijun"].iloc[b_idx])       # 10080.0
+        s10_entry_val = float(sig_df["s10"].iloc[b_idx])
+
+        api = _DummyAPI()
+        api.m5_dfs["042000"] = df_5m_entry.iloc[:-1].copy()
+        df_daily = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="1D")
+        df_2m = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="2min")
+        df_1m = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="1min")
+        api.daily_dfs["042000"] = df_daily
+        api.m2_dfs["042000"] = df_2m
+        api.m1_dfs["042000"] = df_1m
+        api.t120_dfs["042000"] = pd.DataFrame()  # 120틱 없어도 5분봉 메인으로 정상 매매해야 함
+
+        t_last = pd.to_datetime(df_5m_entry["time"].iloc[-1]).to_pydatetime()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = Scalp120tBot(
+                api=api,
+                enable_ws=False,
+                enable_strength_worker=False,
+                strict_first_buy=False,
+                state_path=os.path.join(tmp, "s.json"),
+                daily5_state_path=os.path.join(tmp, "d5.json"),
+                daily5_plan_path=os.path.join(tmp, "dp.json"),
+                universe_path=os.path.join(tmp, "u.json"),
+                tick_cache_dir=os.path.join(tmp, "tc"),
+                log_dir=os.path.join(tmp, "logs"),
+            )
+            bot.on_condition_insert("042000", "Traiding", price_hint=entry_px, name_hint="카페24", now_dt=t_last, now_ts=t_last.timestamp())
+            # 실시간 WS 5분봉 버퍼 형성 확인 + _get_5m_df 병합 확인 + 수급 미달 시 #4.9 차단 확인
+            t_ws = t_last + timedelta(seconds=10)
+            for s_i in range(6):
+                tk_ts = (t_ws.timestamp() - 40.0) if s_i == 0 else (t_ws.timestamp() - 5.0 + s_i * 0.4)
+                tk_dt = datetime.fromtimestamp(tk_ts)
+                bot.on_real_tick(
+                    {
+                        "code": "042000",
+                        "exchange": "KRX",
+                        "price": entry_px,
+                        "qty": 500,
+                        "raw_15": "-500",
+                        "accum_volume": 100_000 + (s_i + 1) * 500,
+                        "time": tk_dt.strftime("%H%M%S"),
+                        "gangdo": 75.0,
+                    },
+                    now_dt=tk_dt,
+                    now_ts=tk_ts,
+                )
+            merged_5m = bot._get_5m_df("042000")
+            self.assertGreaterEqual(len(merged_5m), len(df_5m_entry))
+            self.assertEqual(float(merged_5m["close"].iloc[-1]), entry_px)
+
+            res_flow_fail = bot.evaluate_entry_candidate(
+                "042000", "카페24", entry_px, None, df_2m, df_daily, df_1m,
+                now_dt=t_ws, now_ts=t_ws.timestamp(), df_5m=df_5m_entry,
+            )
+            self.assertFalse(res_flow_fail["should_buy"], res_flow_fail)
+            self.assertTrue(res_flow_fail.get("flow_blocked"), res_flow_fail)
+
+            # 수급 정상 시(4분 후 매도체결 창 만료 + 강한 매수유입) 5분봉 메인 진입 통과 + 2차 목표가(5m SMA10) 검증
+            t_buy = t_last + timedelta(minutes=4)
+            _seed_strong_orderflow_and_accel(bot, "042000", price=entry_px, now_dt=t_buy, n_ticks=36)
+            res_buy = bot.evaluate_entry_candidate(
+                "042000", "카페24", entry_px, None, df_2m, df_daily, df_1m,
+                now_dt=t_buy, now_ts=t_buy.timestamp(), df_5m=df_5m_entry,
+            )
+            self.assertTrue(res_buy["should_buy"], res_buy)
+            self.assertAlmostEqual(
+                float(res_buy["buy2_target_price"]),
+                float(snap_price_to_krx_tick(min(s10_entry_val, entry_px))),
+                delta=10.0,
+            )
+
+            pos = bot._enter_position(res_buy, now_dt=t_last, now_ts=t_last.timestamp(), df_5m=df_5m_entry)
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["exit_mode"], "5m_gijun_cross")
+            self.assertEqual(pos["chart_timeframe"], "5m")
+            # 진입가(9885) < 기준선(10080) 이므로 초기 gijun_cross_armed == False
+            self.assertFalse(bool(pos["gijun_cross_armed"]))
+
+            # 3-a) 기준선 하단 미무장 상태에서 -2.5% 손절 위(예: 9840) 하락 시 CrossDown 오발동 금지
+            df_unarmed_next = pd.concat([
+                df_5m_entry,
+                pd.DataFrame([{
+                    "time": (t_last + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 9880.0, "high": 9900.0, "low": 9820.0, "close": 9840.0, "volume": 9000,
+                }]),
+            ], ignore_index=True)
+            no_exit_unarmed = bot.evaluate_position_exit(
+                current_price=9840.0,
+                now_dt=t_last + timedelta(minutes=5),
+                now_ts=t_last.timestamp() + 300.0,
+                df_5m=df_unarmed_next,
+            )
+            self.assertIsNone(no_exit_unarmed)
+
+            # 3-b) 기준선 상향 돌파(10120 >= 10080) 시 gijun_cross_armed == True로 무장(매도 없음)
+            df_above_bar = pd.concat([
+                df_5m_entry,
+                pd.DataFrame([{
+                    "time": (t_last + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 10020.0, "high": 10150.0, "low": 10010.0, "close": 10120.0, "volume": 15000,
+                }]),
+            ], ignore_index=True)
+            no_exit_above = bot.evaluate_position_exit(
+                current_price=10120.0,
+                now_dt=t_last + timedelta(minutes=10),
+                now_ts=t_last.timestamp() + 600.0,
+                df_5m=df_above_bar,
+            )
+            self.assertIsNone(no_exit_above)
+            self.assertTrue(bool(bot.state["position"]["gijun_cross_armed"]))
+
+            # 3-c) 동일 5분봉(entry_bar_key) 내에서는 무장 상태라도 CrossDown 즉시 청산 금지 (매수봉(1) > 매도봉(1))
+            bot.state["position"]["entry_bar_key"] = Scalp120tBot._stable_5m_bar_key(df_above_bar)
+            exit_same_bar = bot.evaluate_position_exit(
+                current_price=gj_entry_val - 20.0,
+                now_dt=t_last + timedelta(minutes=11),
+                now_ts=t_last.timestamp() + 660.0,
+                df_5m=df_above_bar,
+            )
+            self.assertIsNone(exit_same_bar)
+
+            # 3-d) 다음 5분봉 진행 후 기준선 하향돌파 시 CrossDown(C, 기준선) 전량 익절/청산
+            bot.state["position"]["gijun_cross_armed"] = True
+            bot.state["position"]["gijun_last_above"] = True
+            sell_px = float(snap_price_to_krx_tick(gj_entry_val - 20.0))  # 10060 (+1.77% > entry 9885, SL 9637.9)
+            df_cross_bar = pd.concat([
+                df_above_bar,
+                pd.DataFrame([{
+                    "time": (t_last + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 10120.0, "high": 10130.0, "low": sell_px - 10.0, "close": sell_px, "volume": 12000,
+                }]),
+            ], ignore_index=True)
+            exit_cross = bot.evaluate_position_exit(
+                current_price=sell_px,
+                now_dt=t_last + timedelta(minutes=15),
+                now_ts=t_last.timestamp() + 900.0,
+                df_5m=df_cross_bar,
+            )
+            self.assertIsNotNone(exit_cross)
+            self.assertEqual(exit_cross.get("exit_type"), "TAKE_PROFIT_5M_GIJUN_CROSSDOWN")
+            self.assertIsNone(bot.state.get("position"))
+
+            # 3-e) 기준선 아래 보유 중 -2.5% 고정 손절 확인
+            pos2 = bot._enter_position(res_buy, now_dt=t_last + timedelta(minutes=20), now_ts=t_last.timestamp() + 1200.0, df_5m=df_5m_entry)
+            self.assertIsNotNone(pos2)
+            sl_px = float(snap_price_to_krx_tick(entry_px * 0.970))
+            exit_sl = bot.evaluate_position_exit(
+                current_price=sl_px,
+                now_dt=t_last + timedelta(minutes=25),
+                now_ts=t_last.timestamp() + 1500.0,
+                df_5m=df_unarmed_next,
+            )
+            self.assertIsNotNone(exit_sl)
+            self.assertEqual(exit_sl.get("exit_type"), "STOP_LOSS_FIXED")
 
 
 if __name__ == "__main__":

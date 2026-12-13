@@ -6,6 +6,8 @@ import threading
 import logging
 from datetime import datetime, time as dtime
 
+import pandas as pd
+
 if sys.platform.startswith("win"):
     import msvcrt
 else:
@@ -36,6 +38,7 @@ from kiwoom_rest_api.koreanstock.chart import Chart
 from kiwoom_rest_api.koreanstock.market_condition import MarketCondition
 from kiwoom_rest_api.koreanstock.order import Order
 from kiwoom_rest_api.koreanstock.rank_info import RankInfo
+from kiwoom_rest_api.koreanstock.sector import Sector
 from kiwoom_rest_api.koreanstock.stockinfo import StockInfo
 from kiwoom_rest_api.koreanstock.theme import Theme
 
@@ -145,6 +148,7 @@ class KiwoomRealClient:
         self.rank_api = RankInfo(base_url=self.base_url, token_manager=self.token_manager)
         self.stock_info_api = StockInfo(base_url=self.base_url, token_manager=self.token_manager)
         self.market_condition_api = MarketCondition(base_url=self.base_url, token_manager=self.token_manager)
+        self.sector_api = Sector(base_url=self.base_url, token_manager=self.token_manager)
         self.theme_api = Theme(base_url=self.base_url, token_manager=self.token_manager)
         self._tick_cache_lock = threading.Lock()
         self._tick_cache = {}
@@ -161,6 +165,7 @@ class KiwoomRealClient:
         self._install_api_instance_patch(self.rank_api, is_account=False)
         self._install_api_instance_patch(self.stock_info_api, is_account=False)
         self._install_api_instance_patch(self.market_condition_api, is_account=False)
+        self._install_api_instance_patch(self.sector_api, is_account=False)
         self._install_api_instance_patch(self.theme_api, is_account=False)
 
     @staticmethod
@@ -871,9 +876,9 @@ class KiwoomRealClient:
         """주식 종목의 3분봉 차트 데이터를 조회합니다. (TEMA 60·120·240 완전 수렴용 연속조회 포함 최대 2,400봉)"""
         return self._fetch_minute_candles(stock_code, tic_scope="3", last_n_days=last_n_days, limit=limit)
 
-    def get_5min_candles(self, stock_code: str, last_n_days: int = 2) -> list:
-        """주식 종목의 5분봉 차트 데이터를 조회합니다."""
-        return self._fetch_minute_candles(stock_code, tic_scope="5", last_n_days=last_n_days)
+    def get_5min_candles(self, stock_code: str, last_n_days: int = 15, limit: Optional[int] = 1200) -> list:
+        """주식 종목의 5분봉 차트 데이터를 조회합니다. (TEMA90·기준선 수렴용 연속조회 포함 최대 1,200봉)"""
+        return self._fetch_minute_candles(stock_code, tic_scope="5", last_n_days=last_n_days, limit=limit)
 
     def get_10min_candles(self, stock_code: str, last_n_days: int = 60, limit: int = 1500) -> list:
         """주식 종목의 10분봉 차트 데이터를 조회합니다. (TEMA 120 완전 수렴용 연속조회 포함 최대 1,500봉)"""
@@ -1996,6 +2001,200 @@ class KiwoomRealClient:
         except Exception as e:
             logger.debug(f"ka90002 테마 구성종목 조회 예외 ({thema_grp_cd}): {e}")
             return {"flu_rt": 0.0, "stocks": []}
+
+    # -----------------------------------------------------------------------
+    # 업종 지수 · 구성종목 · 차트 래퍼 (ka20001 ~ ka20009)
+    # -----------------------------------------------------------------------
+
+    def get_sector_current_price_ka20001(self, mrkt_tp: str = "0", inds_cd: str = "001") -> dict:
+        """업종 현재가 및 장중 시간대별 흐름 조회(ka20001)."""
+        try:
+            res = self.sector_api.industry_current_price_request_ka20001(
+                mrkt_tp=str(mrkt_tp),
+                inds_cd=str(inds_cd).zfill(3),
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return {}
+            return {
+                "inds_cd": str(inds_cd).zfill(3),
+                "cur_prc": abs(self._parse_signed_float(res.get("cur_prc"))),
+                "pred_pre": self._parse_signed_float(res.get("pred_pre")),
+                "flu_rt": self._parse_signed_float(res.get("flu_rt")),
+                "trde_qty": abs(self._parse_signed_int(res.get("trde_qty"))),
+                "trde_prica": abs(self._parse_signed_int(res.get("trde_prica"))),
+                "open_pric": abs(self._parse_signed_float(res.get("open_pric"))),
+                "high_pric": abs(self._parse_signed_float(res.get("high_pric"))),
+                "low_pric": abs(self._parse_signed_float(res.get("low_pric"))),
+                "rising": abs(self._parse_signed_int(res.get("rising"))),
+                "fall": abs(self._parse_signed_int(res.get("fall"))),
+                "timeline": list(res.get("inds_cur_prc_tm") or []),
+            }
+        except Exception as e:
+            logger.debug(f"ka20001 업종현재가 조회 예외 ({inds_cd}): {e}")
+            return {}
+
+    def get_sector_stocks_ka20002(self, mrkt_tp: str = "0", inds_cd: str = "001", stex_tp: str = "3", max_pages: int = 4) -> list:
+        """업종별 구성종목 현재가 조회(ka20002, 연속조회 포함)."""
+        out = []
+        seen = set()
+        cont_yn = "N"
+        next_key = ""
+        try:
+            for _ in range(max(1, int(max_pages))):
+                res = self.sector_api.industrywise_stock_price_request_ka20002(
+                    mrkt_tp=str(mrkt_tp),
+                    inds_cd=str(inds_cd).zfill(3),
+                    stex_tp=str(stex_tp),
+                    cont_yn=cont_yn,
+                    next_key=next_key,
+                )
+                if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                    break
+                for row in (res.get("inds_stkpc") or []):
+                    cc = self._sanitize_code(row.get("stk_cd", ""))
+                    if not cc or cc == "000000" or cc in seen:
+                        continue
+                    seen.add(cc)
+                    out.append({
+                        "code": cc,
+                        "name": str(row.get("stk_nm", "") or cc).strip(),
+                        "cur_prc": abs(self._parse_signed_float(row.get("cur_prc"))),
+                        "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                        "now_trde_qty": abs(self._parse_signed_int(row.get("now_trde_qty"))),
+                    })
+                if str(res.get("cont-yn", "N")).upper() != "Y" or not str(res.get("next-key", "") or "").strip():
+                    break
+                cont_yn = "Y"
+                next_key = str(res.get("next-key", "")).strip()
+            return out
+        except Exception as e:
+            logger.debug(f"ka20002 업종별주가 조회 예외 ({inds_cd}): {e}")
+            return out
+
+    def get_all_sector_indices_ka20003(self, inds_cd: str = "001") -> list:
+        """전업종 지수 조회(ka20003). inds_cd='001'(코스피 계열) 또는 '101'(코스닥 계열)."""
+        try:
+            res = self.sector_api.all_industries_index_request_ka20003(inds_cd=str(inds_cd).zfill(3))
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            out = []
+            for row in (res.get("all_inds_idex") or []):
+                cd = str(row.get("stk_cd", "") or "").strip()
+                if not cd:
+                    continue
+                out.append({
+                    "inds_cd": cd,
+                    "inds_nm": str(row.get("stk_nm", "") or "").strip(),
+                    "cur_prc": abs(self._parse_signed_float(row.get("cur_prc"))),
+                    "pred_pre": self._parse_signed_float(row.get("pred_pre")),
+                    "flu_rt": self._parse_signed_float(row.get("flu_rt")),
+                    "trde_qty": abs(self._parse_signed_int(row.get("trde_qty"))),
+                    "trde_prica": abs(self._parse_signed_int(row.get("trde_prica"))),
+                    "rising": abs(self._parse_signed_int(row.get("rising"))),
+                    "fall": abs(self._parse_signed_int(row.get("fall"))),
+                    "flo_stk_num": abs(self._parse_signed_int(row.get("flo_stk_num"))),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"ka20003 전업종지수 조회 예외 ({inds_cd}): {e}")
+            return []
+
+    def _parse_sector_chart_rows(self, rows: list, *, scale_100: bool = True) -> pd.DataFrame:
+        if not rows or not isinstance(rows, list):
+            return pd.DataFrame()
+        div = 100.0 if scale_100 else 1.0
+        parsed = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            dt_v = str(row.get("dt") or row.get("cntr_tm") or "").strip()
+            c_v = abs(self._parse_signed_float(row.get("cur_prc"))) / div
+            if not dt_v or c_v <= 0:
+                continue
+            parsed.append({
+                "date": dt_v,
+                "open": abs(self._parse_signed_float(row.get("open_pric"))) / div or c_v,
+                "high": abs(self._parse_signed_float(row.get("high_pric"))) / div or c_v,
+                "low": abs(self._parse_signed_float(row.get("low_pric"))) / div or c_v,
+                "close": c_v,
+                "volume": abs(self._parse_signed_int(row.get("trde_qty"))),
+            })
+        if not parsed:
+            return pd.DataFrame()
+        df = pd.DataFrame(parsed)
+        df = df.sort_values("date").reset_index(drop=True)
+        return df
+
+    def get_sector_tick_chart_ka20004(self, inds_cd: str = "001", tic_scope: str = "1") -> pd.DataFrame:
+        """업종 틱 차트 조회(ka20004)."""
+        try:
+            res = self.chart_api.industry_tick_chart_request_ka20004(
+                inds_cd=str(inds_cd).zfill(3), tic_scope=str(tic_scope)
+            )
+            return self._parse_sector_chart_rows((res or {}).get("inds_tic_chart_qry") or [])
+        except Exception as e:
+            logger.debug(f"ka20004 업종틱차트 조회 예외 ({inds_cd}): {e}")
+            return pd.DataFrame()
+
+    def get_sector_minute_chart_ka20005(self, inds_cd: str = "001", tic_scope: str = "5") -> pd.DataFrame:
+        """업종 분봉 차트 조회(ka20005)."""
+        try:
+            res = self.chart_api.industry_minute_chart_request_ka20005(
+                inds_cd=str(inds_cd).zfill(3), tic_scope=str(tic_scope)
+            )
+            return self._parse_sector_chart_rows((res or {}).get("inds_min_pole_qry") or [])
+        except Exception as e:
+            logger.debug(f"ka20005 업종분봉차트 조회 예외 ({inds_cd}): {e}")
+            return pd.DataFrame()
+
+    def get_sector_daily_chart_ka20006(self, inds_cd: str = "001", base_dt: str = "") -> pd.DataFrame:
+        """업종 일봉 차트 조회(ka20006)."""
+        try:
+            bdt = base_dt or datetime.now().strftime("%Y%m%d")
+            res = self.chart_api.industry_daily_chart_request_ka20006(
+                inds_cd=str(inds_cd).zfill(3), base_dt=str(bdt)
+            )
+            return self._parse_sector_chart_rows((res or {}).get("inds_dt_pole_qry") or [])
+        except Exception as e:
+            logger.debug(f"ka20006 업종일봉차트 조회 예외 ({inds_cd}): {e}")
+            return pd.DataFrame()
+
+    def get_sector_weekly_chart_ka20007(self, inds_cd: str = "001", base_dt: str = "") -> pd.DataFrame:
+        """업종 주봉 차트 조회(ka20007)."""
+        try:
+            bdt = base_dt or datetime.now().strftime("%Y%m%d")
+            res = self.chart_api.industry_weekly_chart_request_ka20007(
+                inds_cd=str(inds_cd).zfill(3), base_dt=str(bdt)
+            )
+            return self._parse_sector_chart_rows((res or {}).get("inds_stk_wk_pole_qry") or [])
+        except Exception as e:
+            logger.debug(f"ka20007 업종주봉차트 조회 예외 ({inds_cd}): {e}")
+            return pd.DataFrame()
+
+    def get_sector_monthly_chart_ka20008(self, inds_cd: str = "001", base_dt: str = "") -> pd.DataFrame:
+        """업종 월봉 차트 조회(ka20008)."""
+        try:
+            bdt = base_dt or datetime.now().strftime("%Y%m%d")
+            res = self.chart_api.industry_monthly_chart_request_ka20008(
+                inds_cd=str(inds_cd).zfill(3), base_dt=str(bdt)
+            )
+            return self._parse_sector_chart_rows((res or {}).get("inds_mth_pole_qry") or [])
+        except Exception as e:
+            logger.debug(f"ka20008 업종월봉차트 조회 예외 ({inds_cd}): {e}")
+            return pd.DataFrame()
+
+    def get_sector_daily_price_ka20009(self, mrkt_tp: str = "0", inds_cd: str = "001") -> list:
+        """업종별 일별 주가 조회(ka20009)."""
+        try:
+            res = self.sector_api.industry_daily_current_price_request_ka20009(
+                mrkt_tp=str(mrkt_tp), inds_cd=str(inds_cd).zfill(3)
+            )
+            if not isinstance(res, dict) or res.get("return_code") not in (0, "0", None):
+                return []
+            return list(res.get("inds_dt_cur_prc") or [])
+        except Exception as e:
+            logger.debug(f"ka20009 업종일별주가 조회 예외 ({inds_cd}): {e}")
+            return []
 
 KiwoomClient = KiwoomRealClient
 

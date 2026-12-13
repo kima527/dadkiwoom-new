@@ -35,8 +35,10 @@ from execution.overnight_market_radar import (
     KRX_THEME_KEYWORDS_BY_SECTOR,
     fetch_overnight_us_sectors,
     get_overnight_market_radar,
+    score_theme_100pt,
 )
 from execution.refresh_daily_universe import is_excluded_instrument, normalize_code
+from execution.sector_rs import evaluate_theme_fallback_rs, evaluate_universe_sector_rs
 
 try:
     from kiwoom_client import KiwoomRealClient, is_global_rest_quiet_window
@@ -167,6 +169,8 @@ def load_universe_lookup(universe_path: Optional[str] = None) -> Dict[str, Dict[
                     "code": cc,
                     "name": str((row or {}).get("name") or cc).strip(),
                     "market": str((row or {}).get("market") or "").strip(),
+                    "inds_cd": str((row or {}).get("inds_cd") or "").strip(),
+                    "inds_nm": str((row or {}).get("inds_nm") or "").strip(),
                     "avg20_tv_eok": float((row or {}).get("avg_tv_eok") or (row or {}).get("avg20_tv_eok") or 0.0),
                 }
         except Exception:
@@ -247,22 +251,31 @@ def run_stage1_pipeline(
 
     active_us_sectors = [sec for sec, info in us_sectors.items() if info.get("active")]
 
-    # 3) KRX 테마 동적 매핑 (ka90001 / ka90002)
+    # 3) KRX 테마 동적 매핑 (ka90001 / ka90002) + 100점 스코어링 (US 45% + KRX 40% + 정책 +15 - Trap -25)
     expected_themes: List[Dict[str, Any]] = []
     theme_stock_bonus: Dict[str, Dict[str, Any]] = {}
+    groups: List[Dict[str, Any]] = []
     if real_client is not None and hasattr(real_client, "get_theme_groups_ka90001") and not is_global_rest_quiet_window(now):
         groups = real_client.get_theme_groups_ka90001(qry_tp="0", date_tp="1", flu_pl_amt_tp="3", stex_tp="3")
         for g in groups:
             t_name = str(g.get("thema_nm") or "")
             matched_sectors = [
-                sec for sec in active_us_sectors
-                if any(kw in t_name for kw in KRX_THEME_KEYWORDS_BY_SECTOR.get(sec, []))
+                sec for sec, kws in KRX_THEME_KEYWORDS_BY_SECTOR.items()
+                if any(kw in t_name for kw in kws)
             ]
-            if not matched_sectors and float(g.get("flu_rt", 0.0) or 0.0) < 2.0:
+            active_matched = [sec for sec in matched_sectors if sec in active_us_sectors]
+            flu_rt_g = float(g.get("flu_rt", 0.0) or 0.0)
+            if not active_matched and flu_rt_g < 1.5 and not matched_sectors:
                 continue
+            stk_n = max(0, int(g.get("stk_num", 0) or 0))
+            ris_n = max(0, int(g.get("rising_stk_num", 0) or 0))
+            rising_ratio = (ris_n / stk_n) if stk_n > 0 else None
+            theme_rs_fb = evaluate_theme_fallback_rs(g, bench_eff_pct=0.0)
+
             comp = real_client.get_theme_components_ka90002(g["thema_grp_cd"], stex_tp="3", date_tp="1")
             comps = sorted(comp.get("stocks") or [], key=lambda x: float(x.get("est_tv_eok", 0.0)), reverse=True)
             leader_codes = []
+            top_score_in_grp = 0.0
             for rank_i, st in enumerate(comps[:3], start=1):
                 sc = st["code"]
                 is_bad, _ = is_excluded_instrument(sc, st.get("name", ""))
@@ -270,15 +283,27 @@ def run_stage1_pipeline(
                     continue
                 leader_codes.append(sc)
                 role = "LEADER" if rank_i == 1 else "SECOND" if rank_i == 2 else "CANDIDATE"
-                bonus = 75.0 if (rank_i == 1 and matched_sectors) else (60.0 if rank_i == 1 else 45.0)
+                scored = score_theme_100pt(
+                    matched_sectors=matched_sectors,
+                    us_sectors=us_sectors,
+                    krx_flu_rt=flu_rt_g,
+                    rank_in_theme=rank_i,
+                    rising_ratio=rising_ratio,
+                )
+                bonus = float(scored["theme_score"])
+                top_score_in_grp = max(top_score_in_grp, bonus)
                 cur_meta = theme_stock_bonus.get(sc)
                 if cur_meta is None or bonus > cur_meta["theme_score"]:
                     theme_stock_bonus[sc] = {
                         "name": st.get("name", sc),
                         "krx_theme_nm": t_name,
                         "us_sectors": matched_sectors,
+                        "active_us_sectors": active_matched,
                         "role": role,
                         "theme_score": bonus,
+                        "theme_tier": scored["tier"],
+                        "theme_score_detail": scored,
+                        "theme_fallback_rs": theme_rs_fb,
                         "cur_prc": float(st.get("cur_prc") or 0.0),
                     }
             if leader_codes:
@@ -286,11 +311,26 @@ def run_stage1_pipeline(
                     "krx_theme_cd": g["thema_grp_cd"],
                     "krx_theme_nm": t_name,
                     "us_sectors": matched_sectors,
-                    "flu_rt": g.get("flu_rt", 0.0),
+                    "active_us_sectors": active_matched,
+                    "flu_rt": flu_rt_g,
+                    "rising_ratio": round(rising_ratio, 3) if rising_ratio is not None else None,
+                    "theme_rs_passed": bool(theme_rs_fb.get("passed")),
+                    "theme_score": round(top_score_in_grp, 2),
                     "leader_codes": leader_codes,
                 })
-            if len(expected_themes) >= 8:
-                break
+        expected_themes.sort(key=lambda x: float(x.get("theme_score", 0.0)), reverse=True)
+
+    # 3.5) 업종지수 RS (ka20006 + 1/2차 폴백) 평가
+    sector_rs_eval: Dict[str, Any] = {"by_sector": {}, "by_code": {}, "passed_sectors": [], "theme_fallback_rs": []}
+    if real_client is not None and not is_global_rest_quiet_window(now):
+        try:
+            u_list = [{"code": c, **meta} for c, meta in universe_by_code.items() if meta.get("inds_cd")]
+            if u_list or groups:
+                sector_rs_eval = evaluate_universe_sector_rs(
+                    real_client, u_list, theme_groups=groups, base_dt=tgt_dt
+                )
+        except Exception as exc:
+            logger.debug(f"업종지수 RS 평가 예외: {exc}")
 
     # 4) 시간외 단일가 (ka10098 + ka10087) 스캔 + 18:10+ 이후 공백 시 NXT 애프터 vs KRX 15:30 괴리 폴백
     ah_by_code: Dict[str, Dict[str, Any]] = {}
@@ -445,19 +485,27 @@ def run_stage1_pipeline(
             d5_bonus = 3.0
 
         multi_bonus = 8.0 if (ah and (df_info or tm)) else 0.0
-        s1_score = round(min(100.0, base_s1 + d5_bonus + multi_bonus), 2)
+        sec_rs = (sector_rs_eval.get("by_code") or {}).get(cc)
+        if not sec_rs and tm and tm.get("theme_fallback_rs"):
+            sec_rs = tm.get("theme_fallback_rs")
+        sec_rs_bonus = 6.0 if (sec_rs and sec_rs.get("passed")) else (-5.0 if (sec_rs and sec_rs.get("available") and not sec_rs.get("passed")) else 0.0)
+        s1_score = round(max(0.0, min(100.0, base_s1 + d5_bonus + multi_bonus + sec_rs_bonus)), 2)
         tier = "TIER_1" if (s1_score >= 55.0 or (d5["tier"] in ("S_TRIPLE_BREAK", "A_GATE_AND_PREP") and s1_score >= 42.0)) else "WATCH"
 
+        u_meta = universe_by_code.get(cc) or {}
         candidates.append({
             "code": cc,
             "name": nm,
-            "market": (ah or {}).get("market") or (universe_by_code.get(cc) or {}).get("market") or "",
+            "market": (ah or {}).get("market") or u_meta.get("market") or "",
+            "inds_cd": u_meta.get("inds_cd", ""),
+            "inds_nm": u_meta.get("inds_nm", ""),
             "cur_prc": cur_px,
             "avg20_tv_eok": round(avg20_eok, 2),
             "after_hours": ah,
             "dart_filings": (df_info or {}).get("filings") or [],
             "dart_score": round(dart_score, 1),
             "theme_match": tm,
+            "sector_rs": sec_rs,
             "daily_5line": d5,
             "daily_5line_score": d5["score"],
             "daily_5line_tier": d5["tier"],
@@ -488,6 +536,10 @@ def run_stage1_pipeline(
             "us_sectors": us_sectors,
         },
         "expected_themes": expected_themes,
+        "sector_rs_summary": {
+            "passed_sectors": sector_rs_eval.get("passed_sectors") or [],
+            "evaluated_sector_count": len(sector_rs_eval.get("by_sector") or {}),
+        },
         "candidates": candidates,
         "veto_codes": veto_codes,
     }

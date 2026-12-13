@@ -989,6 +989,61 @@ class TestDaily5LinesBot(unittest.TestCase):
             self.assertEqual(res["actions"][0]["code"], "222222")
             self.assertIn("하드손절", res["actions"][0]["reason"])
 
+    def test_layer1_soft_ranking_bonus_and_non_blocking(self):
+        """Layer 1 업종 RS + 테마 점수가 차단 없이 순위 가산점 및 AI 컨텍스트로만 반영되는지 검증."""
+        universe, dmap = self._make_universe_10()
+        for row in universe:
+            row["market"] = "KOSPI"
+            if row["code"] == "111111":
+                row["inds_cd"] = "126"
+                row["inds_nm"] = "운송장비/부품"
+            else:
+                row["inds_cd"] = "027"
+                row["inds_nm"] = "금융"
+        api = _FakeDailyBrokerAPI(dmap, cash_100=10_000_000.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import json as _json
+            s1_path = os.path.join(tmp, "stage1_overnight_catalyst_20261201.json")
+            with open(s1_path, "w", encoding="utf-8") as fp:
+                _json.dump({
+                    "candidates": [
+                        {
+                            "code": "111111",
+                            "theme_score": 80.0,
+                            "sector_rs": {"passed": True, "rs_swing": 10.5, "inds_cd": "126", "inds_nm": "운송장비/부품"},
+                        },
+                        {
+                            "code": "222222",
+                            "theme_score": 0.0,
+                            "sector_rs": {"passed": False, "rs_swing": -3.2, "inds_cd": "027", "inds_nm": "금융"},
+                        },
+                    ],
+                    "sector_rs_summary": {"passed_sectors": [{"inds_cd": "126", "inds_nm": "운송장비/부품", "rs_swing": 10.5}]},
+                }, fp, ensure_ascii=False)
+
+            bot = Daily5LinesBot(
+                dry_run=True,
+                enable_ai_veto=False,
+                api=api,
+                universe=universe,
+                state_path=os.path.join(tmp, "state.json"),
+                plan_path=os.path.join(tmp, "plan.json"),
+                stage1_dir=tmp,
+                news_agent=_FakeNewsAgent({}),
+                ai_client=None,
+                enable_market_filter=False,
+            )
+            plan = bot.run_plan(now_dt=datetime(2026, 12, 1, 15, 45), force_weekly_rebalance=False)
+            buys = [b for b in plan["planned_buys"] if b["bucket"] == "A"]
+            self.assertEqual([b["code"] for b in buys], ["111111", "222222"])  # 222222도 차단되지 않고 2순위로 생존
+            self.assertEqual(buys[0]["layer1_bonus"], 9.0)  # +5.0(업종RS) + 4.0(테마80점/20)
+            self.assertEqual(buys[1]["layer1_bonus"], 0.0)
+            self.assertGreater(buys[0]["score"], buys[1]["score"])
+            self.assertIn("운송장비/부품", buys[0]["ai_eval"]["sector_peers_summary"])
+            self.assertIn("업종RS통과", buys[0]["ai_eval"]["sector_peers_summary"])
+            self.assertTrue(plan["layer1_summary"]["stage1_loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

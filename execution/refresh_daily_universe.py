@@ -914,6 +914,23 @@ def refresh_daily_universe(
         target_count=target_count,
     )
 
+    # 6.5) 업종코드(inds_cd / inds_nm) 매핑 보강 (ka20003/ka20002 -> 기존값 폴백)
+    sector_map: Dict[str, Dict[str, str]] = {}
+    if rc is not None and hasattr(rc, "get_all_sector_indices_ka20003"):
+        try:
+            from execution.sector_rs import build_sector_code_map
+            sector_map = build_sector_code_map(
+                rc, target_codes={str(x.get("code") or "").zfill(6) for x in final_stocks}
+            )
+        except Exception as exc:
+            logger.debug(f"업종코드 매핑 생략: {exc}")
+    for row in final_stocks:
+        cc = str(row.get("code") or "").zfill(6)
+        s_info = sector_map.get(cc) or {}
+        prev_u = existing_map.get(cc) or {}
+        row["inds_cd"] = str(s_info.get("inds_cd") or prev_u.get("inds_cd") or "").strip()
+        row["inds_nm"] = str(s_info.get("inds_nm") or prev_u.get("inds_nm") or "").strip()
+
     # 7) 직전 파일 .tmp/ 백업 및 원자적 교체
     backup_path = _backup_existing_file(universe_path, backup_dir=backup_dir, now=now)
     payload = {

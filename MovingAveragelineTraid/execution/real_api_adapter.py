@@ -267,13 +267,40 @@ class RealAPIAdapter:
             logger.error(f"일봉 변환 에러 ({stock_code}): {e}")
             return pd.DataFrame()
 
-    def get_5m_candles(self, stock_code: str) -> pd.DataFrame:
-        """실전 5분봉 데이터를 가져와서 Pandas DataFrame으로 변환"""
+    def get_5m_candles(self, stock_code: str, last_n_days: int = 15, limit: int = 1200) -> pd.DataFrame:
+        """실전 5분봉 데이터를 가져와서 Pandas DataFrame으로 변환 (부족 시 1분봉 리샘플링 보강)"""
         try:
-            raw_candles = self.real_client.get_5min_candles(stock_code, last_n_days=3)
-            return self._convert_raw_candles_to_df(raw_candles, stock_code, "5분봉")
+            raw_candles = []
+            if hasattr(self.real_client, 'get_5min_candles'):
+                try:
+                    raw_candles = self.real_client.get_5min_candles(stock_code, last_n_days=last_n_days, limit=limit)
+                except TypeError:
+                    raw_candles = self.real_client.get_5min_candles(stock_code, last_n_days=last_n_days)
+            elif hasattr(self.real_client, '_fetch_minute_candles'):
+                raw_candles = self.real_client._fetch_minute_candles(
+                    stock_code, tic_scope="5", last_n_days=last_n_days, limit=limit
+                )
+            df = self._convert_raw_candles_to_df(raw_candles, stock_code, "5분봉") if raw_candles else pd.DataFrame()
+            if df.empty or len(df) < 120:
+                df_1m = self.get_1m_candles(stock_code, last_n_days=max(10, last_n_days), limit=2400)
+                if isinstance(df_1m, pd.DataFrame) and not df_1m.empty:
+                    src = df_1m.copy()
+                    if not isinstance(src.index, pd.DatetimeIndex):
+                        t_col = 'time' if 'time' in src.columns else ('datetime' if 'datetime' in src.columns else None)
+                        if t_col is not None:
+                            src[t_col] = pd.to_datetime(src[t_col], errors='coerce')
+                            src = src.dropna(subset=[t_col]).set_index(t_col)
+                    if isinstance(src.index, pd.DatetimeIndex) and not src.empty:
+                        src = src.sort_index()
+                        agg_spec = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}
+                        if 'volume' in src.columns:
+                            agg_spec['volume'] = 'sum'
+                        df_res = src.resample('5min').agg(agg_spec).dropna(subset=['close'])
+                        if len(df_res) > len(df):
+                            df = df_res
+            return df
         except Exception as e:
-            logger.error(f"5분봉 조회 에러 ({stock_code}): {e}")
+            logger.error(f"5분봉 변환 에러 ({stock_code}): {e}")
             return pd.DataFrame()
 
     def get_3m_candles(self, stock_code: str) -> pd.DataFrame:

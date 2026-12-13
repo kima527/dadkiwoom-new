@@ -359,26 +359,92 @@ def get_overnight_market_radar(force_refresh: bool = False) -> Dict[str, Any]:
 
 
 US_SECTOR_ETFS: Dict[str, Dict[str, Any]] = {
-    "SEMICONDUCTOR": {"symbols": ["SOXX"], "naver": [".SOX"], "threshold_pct": 1.2},
-    "AI_SW_CLOUD": {"symbols": ["IGV", "NQ=F"], "naver": [".IXIC"], "threshold_pct": 1.0},
-    "BIO_HEALTH": {"symbols": ["XBI"], "naver": [], "threshold_pct": 1.2},
-    "POWER_GRID_INFRA": {"symbols": ["PAVE", "XLI"], "naver": [], "threshold_pct": 1.0},
-    "DEFENSE": {"symbols": ["ITA"], "naver": [], "threshold_pct": 1.0},
-    "NUCLEAR_ENERGY": {"symbols": ["URA"], "naver": [], "threshold_pct": 1.2},
+    "SEMICONDUCTOR": {"symbols": ["SOXX"], "naver": [".SOX"], "threshold_pct": 1.2, "policy": True, "trap": False},
+    "POWER_GRID_INFRA": {"symbols": ["GRID", "PAVE", "XLI"], "naver": [], "threshold_pct": 1.0, "policy": True, "trap": False},
+    "NUCLEAR_ENERGY": {"symbols": ["URA"], "naver": [], "threshold_pct": 1.2, "policy": True, "trap": False},
+    "DEFENSE": {"symbols": ["ITA"], "naver": [], "threshold_pct": 1.0, "policy": True, "trap": False},
+    "SHIPBUILDING_MRO": {"symbols": ["BOAT", "SEA"], "naver": [], "threshold_pct": 1.0, "policy": True, "trap": False},
+    "ROBOTICS_PHYSICAL_AI": {"symbols": ["BOTZ", "ROBO"], "naver": [], "threshold_pct": 1.0, "policy": True, "trap": False},
+    "FINANCE_VALUEUP": {"symbols": ["XLF"], "naver": [], "threshold_pct": 0.9, "policy": True, "trap": False},
+    "AI_SW_CLOUD": {"symbols": ["IGV", "NQ=F"], "naver": [".IXIC"], "threshold_pct": 1.0, "policy": False, "trap": True},
+    "BIO_HEALTH": {"symbols": ["XBI"], "naver": [], "threshold_pct": 1.2, "policy": False, "trap": True},
 }
 
-KRX_THEME_KEYWORDS_BY_SECTOR: Dict[str, List[str]] = {
-    "SEMICONDUCTOR": ["반도체", "HBM", "온디바이스AI", "유리기판", "CXL", "시스템반도체", "패키징"],
-    "AI_SW_CLOUD": ["AI", "인공지능", "로봇", "소프트웨어", "클라우드", "데이터센터"],
-    "BIO_HEALTH": ["바이오", "비만치료제", "알츠하이머", "항암", "제약", "의료AI", "유전자"],
-    "POWER_GRID_INFRA": ["전력설비", "전선", "변압기", "ESS", "스마트그리드", "데이터센터"],
-    "DEFENSE": ["방위산업", "방산", "우주항공", "드론"],
-    "NUCLEAR_ENERGY": ["원자력", "SMR", "소형모듈원전"],
+POLICY_TAILWIND_SECTORS = {
+    "SEMICONDUCTOR",
+    "POWER_GRID_INFRA",
+    "NUCLEAR_ENERGY",
+    "DEFENSE",
+    "SHIPBUILDING_MRO",
+    "ROBOTICS_PHYSICAL_AI",
+    "FINANCE_VALUEUP",
 }
+
+TRAP_SECTORS = {"AI_SW_CLOUD", "BIO_HEALTH"}
+
+KRX_THEME_KEYWORDS_BY_SECTOR: Dict[str, List[str]] = {
+    "SEMICONDUCTOR": ["반도체", "HBM", "HBM4", "소부장", "온디바이스AI", "유리기판", "CXL", "시스템반도체", "패키징"],
+    "POWER_GRID_INFRA": ["전력설비", "전력", "전선", "변압기", "ESS", "스마트그리드", "데이터센터"],
+    "NUCLEAR_ENERGY": ["원자력", "SMR", "소형모듈원전", "원전"],
+    "DEFENSE": ["방위산업", "방산", "우주항공", "드론"],
+    "SHIPBUILDING_MRO": ["조선", "조선기자재", "LNG", "MRO", "함정", "해양"],
+    "ROBOTICS_PHYSICAL_AI": ["로봇", "휴머노이드", "피지컬AI", "액추에이터", "협동로봇", "자동화"],
+    "FINANCE_VALUEUP": ["밸류업", "금융", "지주", "증권", "은행", "보험"],
+    "AI_SW_CLOUD": ["AI", "인공지능", "소프트웨어", "클라우드", "보안"],
+    "BIO_HEALTH": ["바이오", "비만치료제", "알츠하이머", "항암", "제약", "의료AI", "유전자"],
+}
+
+
+def score_theme_100pt(
+    *,
+    matched_sectors: List[str],
+    us_sectors: Optional[Dict[str, Any]] = None,
+    krx_flu_rt: float = 0.0,
+    rank_in_theme: int = 1,
+    rising_ratio: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    100점 만점 테마 티어 스코어링:
+      ThemeScore = US_Overnight(45%) + KRX_Momentum(40%) + Policy_Tailwind(+15) - Trap_Penalty(-25)
+    """
+    us_map = us_sectors or {}
+    us_subscores: List[float] = []
+    for sec in matched_sectors:
+        info = us_map.get(sec) or {}
+        if not info.get("available"):
+            continue
+        pct = float(info.get("pct", 0.0) or 0.0)
+        thr = float(info.get("threshold_pct", 1.0) or 1.0)
+        if pct >= thr:
+            us_subscores.append(min(100.0, 50.0 + (pct - thr) * 20.0))
+        else:
+            us_subscores.append(max(0.0, 30.0 + pct * 10.0))
+    us_score = max(us_subscores) if us_subscores else 30.0
+
+    rank_bonus = 25.0 if rank_in_theme == 1 else (15.0 if rank_in_theme == 2 else 8.0)
+    breadth_bonus = 10.0 if (rising_ratio is not None and rising_ratio >= 0.60) else 0.0
+    krx_score = min(100.0, max(0.0, float(krx_flu_rt) * 15.0 + rank_bonus + breadth_bonus))
+
+    has_policy = any(sec in POLICY_TAILWIND_SECTORS for sec in matched_sectors)
+    is_trap_only = bool(matched_sectors) and all(sec in TRAP_SECTORS for sec in matched_sectors) and (not has_policy)
+    policy_bonus = 15.0 if has_policy else 0.0
+    trap_penalty = 25.0 if is_trap_only else 0.0
+
+    raw = (us_score * 0.45) + (krx_score * 0.40) + policy_bonus - trap_penalty
+    final_score = round(min(100.0, max(0.0, raw)), 2)
+    tier = "TIER_S" if final_score >= 80.0 else ("TIER_A" if final_score >= 60.0 else ("TIER_B" if final_score >= 45.0 else "WATCH"))
+    return {
+        "theme_score": final_score,
+        "tier": tier,
+        "us_score": round(us_score, 2),
+        "krx_score": round(krx_score, 2),
+        "policy_bonus": policy_bonus,
+        "trap_penalty": trap_penalty,
+    }
 
 
 def fetch_overnight_us_sectors() -> Dict[str, Dict[str, Any]]:
-    """간밤 미국 6대 주도 섹터(반도체/AI/바이오/전력기기/방산/원전) ETF 등락률 조회."""
+    """간밤 미국 주도 섹터(반도체/전력망/원전/방산/조선MRO/피지컬AI로봇/금융밸류업/AI_SW/바이오) ETF 등락률 조회."""
     sectors: Dict[str, Dict[str, Any]] = {}
     for sector, spec in US_SECTOR_ETFS.items():
         pct: Optional[float] = None
@@ -401,6 +467,8 @@ def fetch_overnight_us_sectors() -> Dict[str, Dict[str, Any]]:
             "symbol": src_sym or (spec.get("symbols") or [""])[0],
             "pct": round(float(pct or 0.0), 2),
             "threshold_pct": thr,
+            "policy_tailwind": bool(spec.get("policy", False)),
+            "trap": bool(spec.get("trap", False)),
             "active": bool(pct is not None and pct >= thr),
             "available": pct is not None,
         }

@@ -487,6 +487,96 @@ class TestStage1To4CatalystPipeline(unittest.TestCase):
         self.assertEqual(len(exp), 1)
         self.assertEqual(exp[0]["exp_tv_eok"], 40.0)
 
+    def test_06_layer1_theme_100pt_and_sector_rs_fallbacks(self):
+        """Layer 1 테마/ETF 확장, 100점 스코어링, ka20003/ka20006 업종 RS 및 1·2차 폴백 검증."""
+        from execution.overnight_market_radar import (
+            KRX_THEME_KEYWORDS_BY_SECTOR,
+            US_SECTOR_ETFS,
+            score_theme_100pt,
+        )
+        from execution.sector_rs import (
+            compute_intraday_sector_rs,
+            compute_swing_sector_rs,
+            evaluate_basket_fallback_rs,
+            evaluate_theme_fallback_rs,
+        )
+
+        # 1) 누락 섹터·ETF 확장 확인
+        self.assertIn("BOAT", US_SECTOR_ETFS["SHIPBUILDING_MRO"]["symbols"])
+        self.assertIn("BOTZ", US_SECTOR_ETFS["ROBOTICS_PHYSICAL_AI"]["symbols"])
+        self.assertIn("GRID", US_SECTOR_ETFS["POWER_GRID_INFRA"]["symbols"])
+        self.assertIn("XLF", US_SECTOR_ETFS["FINANCE_VALUEUP"]["symbols"])
+        self.assertIn("MRO", KRX_THEME_KEYWORDS_BY_SECTOR["SHIPBUILDING_MRO"])
+        self.assertIn("피지컬AI", KRX_THEME_KEYWORDS_BY_SECTOR["ROBOTICS_PHYSICAL_AI"])
+
+        # 2) 100점 스코어링 (정책 가산 +15 vs Trap 감점 -25)
+        us_mock = {
+            "SHIPBUILDING_MRO": {"available": True, "pct": 2.5, "threshold_pct": 1.0},
+            "BIO_HEALTH": {"available": True, "pct": 1.5, "threshold_pct": 1.2},
+        }
+        s_policy = score_theme_100pt(
+            matched_sectors=["SHIPBUILDING_MRO"],
+            us_sectors=us_mock,
+            krx_flu_rt=4.0,
+            rank_in_theme=1,
+            rising_ratio=0.75,
+        )
+        self.assertEqual(s_policy["policy_bonus"], 15.0)
+        self.assertEqual(s_policy["trap_penalty"], 0.0)
+        self.assertGreaterEqual(s_policy["theme_score"], 80.0)
+        self.assertEqual(s_policy["tier"], "TIER_S")
+
+        s_trap = score_theme_100pt(
+            matched_sectors=["BIO_HEALTH"],
+            us_sectors=us_mock,
+            krx_flu_rt=1.0,
+            rank_in_theme=2,
+            rising_ratio=0.40,
+        )
+        self.assertEqual(s_trap["trap_penalty"], 25.0)
+        self.assertLess(s_trap["theme_score"], s_policy["theme_score"])
+
+        # 3) 스윙/장중 업종 RS 검증
+        dates = pd.date_range("2026-11-01", periods=30, freq="B").strftime("%Y%m%d").tolist()
+        df_b = pd.DataFrame({"date": dates, "close": [2500.0 + i * 2.0 for i in range(30)]})
+        df_s_strong = pd.DataFrame({"date": dates, "close": [1000.0 + i * 15.0 for i in range(30)]})
+        df_s_weak = pd.DataFrame({"date": dates, "close": [1000.0 - i * 4.0 for i in range(30)]})
+
+        rs_strong = compute_swing_sector_rs(df_s_strong, df_b)
+        rs_weak = compute_swing_sector_rs(df_s_weak, df_b)
+        self.assertTrue(rs_strong["available"] and rs_strong["passed"])
+        self.assertGreater(rs_strong["rs_swing"], 0.0)
+        self.assertTrue(rs_weak["available"] and not rs_weak["passed"])
+
+        intra = compute_intraday_sector_rs(1.20, 0.40, prev_rs_intra=0.50, threshold_pct=0.30)
+        self.assertTrue(intra["passed"])
+
+        # 4) 1차(ka90001) & 2차(바스켓) 폴백 검증
+        fb1_ok = evaluate_theme_fallback_rs({"stk_num": 10, "rising_stk_num": 7, "flu_rt": 2.5}, bench_eff_pct=0.5)
+        fb1_low = evaluate_theme_fallback_rs({"stk_num": 10, "rising_stk_num": 4, "flu_rt": 2.5}, bench_eff_pct=0.5)
+        self.assertTrue(fb1_ok["passed"])
+        self.assertFalse(fb1_low["passed"])
+
+        fb2 = evaluate_basket_fallback_rs([(3.0, 500.0), (1.0, 200.0)], bench_eff_pct=0.5)
+        self.assertTrue(fb2["passed"])
+
+        # 5) KiwoomRealClient 업종 래퍼 파서 테스트
+        client = object.__new__(KiwoomRealClient)
+        client.sector_api = MagicMock()
+        client.chart_api = MagicMock()
+        client.chart_api.industry_daily_chart_request_ka20006.return_value = {
+            "return_code": 0,
+            "inds_dt_pole_qry": [
+                {"dt": "20261211", "open_pric": "513976", "high_pric": "519266", "low_pric": "506408", "cur_prc": "506432", "trde_qty": "213598"},
+                {"dt": "20261210", "open_pric": "500000", "high_pric": "510000", "low_pric": "495000", "cur_prc": "505000", "trde_qty": "180000"},
+            ],
+        }
+        df_sec = client.get_sector_daily_chart_ka20006("001", base_dt="20261211")
+        self.assertEqual(len(df_sec), 2)
+        self.assertEqual(df_sec["date"].iloc[0], "20261210")
+        self.assertAlmostEqual(float(df_sec["close"].iloc[-1]), 5064.32, places=2)
+
+
 
 if __name__ == "__main__":
     unittest.main()
