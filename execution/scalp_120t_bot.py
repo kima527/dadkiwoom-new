@@ -160,7 +160,12 @@ def configure_scalp_logger(log_dir: str = DEFAULT_LOG_DIR) -> None:
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
-    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root.handlers):
+    if (
+        sys.stdout is not None
+        and not getattr(sys.stdout, "closed", False)
+        and getattr(sys.stdout, "name", "") != os.devnull
+        and not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root.handlers)
+    ):
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(fmt)
         root.addHandler(sh)
@@ -906,7 +911,8 @@ class Scalp120tBot:
         require_flow_all_trades: bool = True,
         flow_min_rvp_60s: float = 100.0,
         chart_timeframe: str = "5m",
-        entry_formula: str = "5m_gijun_tema",
+        entry_formula: str = "5m_3pct_high_break",
+        exit_mode: str = "auto",
         gate_tema_p1: int = 5,
         gate_tema_p2: int = 20,
         tema_turn_period: int = 90,
@@ -998,8 +1004,20 @@ class Scalp120tBot:
         self.flow_min_rvp_60s = float(flow_min_rvp_60s)
         tf_norm = str(chart_timeframe or "5m").strip().lower()
         self.chart_timeframe = "5m" if tf_norm in ("5m", "5min", "5분봉") else "120t"
-        default_formula = "5m_gijun_tema" if self.chart_timeframe == "5m" else "tema_blue"
+        default_formula = "5m_3pct_high_break" if self.chart_timeframe == "5m" else "tema_blue"
         self.entry_formula = str(entry_formula or default_formula).strip().lower()
+        em_norm = str(exit_mode or "auto").strip().lower()
+        if em_norm in ("", "auto"):
+            if self.chart_timeframe == "5m" and self.entry_formula == "5m_3pct_high_break":
+                self.exit_mode_config = "5m_tema10_60_dc"
+            elif self.chart_timeframe == "5m" and self.entry_formula == "5m_gijun_tema":
+                self.exit_mode_config = "5m_gijun_cross"
+            elif self.chart_timeframe == "5m":
+                self.exit_mode_config = "5m_tema10_60_dc"
+            else:
+                self.exit_mode_config = "120t_sma10_60_dc"
+        else:
+            self.exit_mode_config = em_norm
         self.gate_tema_p1 = max(2, int(gate_tema_p1))
         self.gate_tema_p2 = max(2, int(gate_tema_p2))
         self.tema_turn_period = max(2, int(tema_turn_period))
@@ -3912,14 +3930,129 @@ class Scalp120tBot:
         )
         return True, msg, gc_key, sma10_target
 
+    @classmethod
+    def evaluate_5m_3pct_high_break_entry(
+        cls,
+        df_5m: Optional[pd.DataFrame],
+        current_price: Optional[float] = None,
+        now_dt: Optional[datetime] = None,
+        min_range_pct: float = 3.0,
+    ) -> Tuple[bool, str, str, float]:
+        """
+        5분봉 3%+ 기준봉 -> 하락(눌림) 발생 -> 기준봉 고가 돌파 실시간 매수 진입 판정.
+          - 당일(today) 완료된 5분봉 중 진폭((고가-저가)/저가*100) >= 3.0% 인 기준봉 포착
+          - 기준봉 이후 하락/눌림(음봉 또는 기준봉 종가 하회 또는 기준봉 고가 대비 -0.5%+ 조정) 발생 확인
+          - 이후 현재가(또는 현재 봉 종가)가 기준봉 고가를 상향 돌파 시 진입
+        """
+        df_work = _normalize_candle_df(df_5m)
+        if df_work.empty or not all(col in df_work.columns for col in ("open", "high", "low", "close")):
+            return False, "5분봉 OHLC 데이터 미비", "", 0.0
+
+        for col in ("open", "high", "low", "close"):
+            df_work[col] = pd.to_numeric(df_work[col], errors="coerce")
+        df_work = df_work.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        if len(df_work) < 2:
+            return False, f"5분봉 봉 수 부족({len(df_work)} < 2)", "", 0.0
+
+        fallback_ymd = now_dt.strftime("%Y%m%d") if now_dt is not None else ""
+        keys = cls._extract_5m_bucket_keys(df_work, fallback_ymd=fallback_ymd)
+        key_strs = [str(k or "") for k in keys]
+        ymds = [k.split("_")[0] if ("_" in k and len(k.split("_")[0]) == 8) else "" for k in key_strs]
+
+        if any(ymds):
+            target_ymd = fallback_ymd or [y for y in ymds if y][-1]
+            today_mask = pd.Series([y == target_ymd for y in ymds], index=df_work.index)
+            today_df = df_work.loc[today_mask].reset_index(drop=True)
+            today_keys = [key_strs[idx] for idx, keep in enumerate(today_mask) if keep]
+        else:
+            target_ymd = ""
+            today_df = df_work
+            today_keys = key_strs
+
+        if len(today_df) < 2:
+            return False, f"당일({target_ymd or 'today'}) 5분봉 부족({len(today_df)} < 2)", "", 0.0
+
+        o = today_df["open"].to_numpy(dtype=float)
+        h = today_df["high"].to_numpy(dtype=float)
+        l = today_df["low"].to_numpy(dtype=float)
+        c = today_df["close"].to_numpy(dtype=float)
+
+        live_px = float(current_price) if (current_price is not None and float(current_price) > 0) else float(c[-1])
+        min_rng = max(0.5, float(min_range_pct))
+
+        ref_high = 0.0
+        ref_low = 0.0
+        ref_close = 0.0
+        ref_rng = 0.0
+        ref_key = ""
+        pullback_seen = False
+
+        for i in range(len(today_df) - 1):
+            cur_o, cur_h, cur_l, cur_c = o[i], h[i], l[i], c[i]
+            if ref_high > 0.0 and pullback_seen and cur_c > ref_high:
+                # 이전 3%+ 기준봉 파동은 이미 직전 완료 봉에서 종가 돌파가 끝났으므로 초기화
+                ref_high = 0.0
+                ref_low = 0.0
+                ref_close = 0.0
+                ref_rng = 0.0
+                ref_key = ""
+                pullback_seen = False
+
+            rng_pct = ((cur_h - cur_l) / cur_l * 100.0) if cur_l > 0.0 else 0.0
+            if rng_pct >= min_rng:
+                if ref_high <= 0.0 or cur_h >= ref_high:
+                    ref_high = cur_h
+                    ref_low = cur_l
+                    ref_close = cur_c
+                    ref_rng = rng_pct
+                    ref_key = today_keys[i] if i < len(today_keys) else str(i)
+                    pullback_seen = False
+                    continue
+
+            if ref_high > 0.0 and (not pullback_seen):
+                if (cur_c < cur_o) or (cur_c < ref_close) or (cur_l <= ref_high * 0.995):
+                    pullback_seen = True
+
+        if ref_high <= 0.0:
+            return False, f"5분봉 {min_rng:g}%+ 기준봉 미발생(당일:{len(today_df)}봉)", "", 0.0
+        if not pullback_seen:
+            return False, f"3%+ 기준봉({ref_key}, 고가:{ref_high:,.0f}) 후 하락(눌림) 대기", "", 0.0
+        if live_px <= ref_high:
+            return False, (
+                f"3%+ 기준봉 고가 돌파 대기(현재:{live_px:,.0f} <= 고가:{ref_high:,.0f}, 기준봉:{ref_key})"
+            ), "", 0.0
+
+        close_all = df_work["close"].astype(float).copy()
+        close_all.iloc[-1] = live_px
+        s10_val = float(close_all.rolling(10).mean().iloc[-1]) if len(close_all) >= 10 else 0.0
+        sma10_target = snap_price_to_krx_tick(s10_val) if (np.isfinite(s10_val) and s10_val > 0) else 0.0
+        c_snapped = snap_price_to_krx_tick(live_px)
+        if sma10_target > 0 and c_snapped > 0:
+            sma10_target = min(sma10_target, c_snapped)
+
+        gc_key = f"5M_3PCT_HIGH_BRK|{ref_key}|{round(ref_high, 2)}"
+        msg = (
+            f"5분봉 3%+기준봉({ref_key}, 진폭:{ref_rng:.1f}%, 고가:{ref_high:,.0f}) "
+            f"하락후 돌파(C:{live_px:,.0f}>{ref_high:,.0f})"
+        )
+        return True, msg, gc_key, sma10_target
+
     def _evaluate_entry_formula(
         self,
         df_120t: Optional[pd.DataFrame],
         current_price: Optional[float] = None,
         now_time: Optional[dtime] = None,
         df_5m: Optional[pd.DataFrame] = None,
+        now_dt: Optional[datetime] = None,
     ) -> Tuple[bool, str, str, float]:
         """설정된 진입 수식(entry_formula)에 따라 필터2 매수 신호를 판정합니다."""
+        if self.entry_formula == "5m_3pct_high_break":
+            df_target = df_5m if df_5m is not None else df_120t
+            return self.evaluate_5m_3pct_high_break_entry(
+                df_target,
+                current_price=current_price,
+                now_dt=now_dt,
+            )
         if self.entry_formula == "5m_gijun_tema":
             df_target = df_5m if df_5m is not None else df_120t
             return self.evaluate_5m_gijun_tema_entry(
@@ -4918,6 +5051,7 @@ class Scalp120tBot:
             current_price=price,
             now_time=now.time(),
             df_5m=df_signal if self.chart_timeframe == "5m" else None,
+            now_dt=now,
         )
         eff_vwap_disp_pct = (
             self.max_vwap_disp_pct + self.f2_signal_vwap_bonus_pct
@@ -5244,6 +5378,8 @@ class Scalp120tBot:
             gijun_levels, fallback_lines = [], []
 
         entry_s10_60_bull, _, _ = self._eval_sma10_60_series(df_signal, cur_px=price)
+        tema_entry_d = self._eval_5m_tema10_60_details(df_signal, cur_px=price) if self.chart_timeframe == "5m" else {}
+        entry_t10_60_bull = tema_entry_d.get("is_bull_now")
         gj_entry_details = self._eval_5m_gijun_details(df_signal, cur_px=price) if self.chart_timeframe == "5m" else {}
         entry_stop_price = self.compute_stop_price(price, gate_line_at_entry=gate_price)
         target_gijun = gijun_levels[0] if gijun_levels else (base_line if base_line >= price * 1.0015 else 0.0)
@@ -5251,7 +5387,11 @@ class Scalp120tBot:
             target_note = (
                 f"추격기준선:{target_gijun:,.0f}원({len(gijun_levels)}단)" if target_gijun > 0 else "기준선미형성"
             ) + (f"/2차SMA10:{sma10_buy2_px:,.0f}원" if sma10_buy2_px > 0 else "")
-        elif self.chart_timeframe == "5m" and self.entry_formula == "5m_gijun_tema":
+        elif self.exit_mode_config == "5m_tema10_60_dc":
+            target_note = "청산:5분봉TEMA10-60DC" + (
+                f"/2차SMA10:{sma10_buy2_px:,.0f}원" if sma10_buy2_px > 0 else ""
+            )
+        elif self.exit_mode_config == "5m_gijun_cross":
             target_note = "청산:5분봉CrossDown(C,기준선)" + (
                 f"/2차SMA10:{sma10_buy2_px:,.0f}원" if sma10_buy2_px > 0 else ""
             )
@@ -5291,8 +5431,9 @@ class Scalp120tBot:
             "entry_stop_price": entry_stop_price,
             "entry_gc_key": entry_gc_key,
             "entry_sma10_60_bull": entry_s10_60_bull,
+            "entry_tema10_60_bull": entry_t10_60_bull,
             "entry_gijun_above": gj_entry_details.get("is_above_now"),
-            "entry_bar_key": str(gj_entry_details.get("bar_key") or ""),
+            "entry_bar_key": str(gj_entry_details.get("bar_key") or tema_entry_d.get("bar_key") or ""),
             "rvp_60s": f3_info.get("rvp_60s"),
             "accel_3s": f3_info.get("accel_3s"),
             "block_buy_used": f3_info.get("block_buy_used", False),
@@ -5445,16 +5586,24 @@ class Scalp120tBot:
         init_s10_60_armed = bull_now
         init_s10_60_last_bull = bull_now
 
-        exit_mode = (
-            "5m_gijun_cross"
-            if (self.chart_timeframe == "5m" and self.entry_formula == "5m_gijun_tema")
-            else "120t_sma10_60_dc"
-        )
+        t10_60_d = self._eval_5m_tema10_60_details(live_chart, cur_px=price) if self.chart_timeframe == "5m" else {}
+        t_bull_now = t10_60_d.get("is_bull_now")
+        if t_bull_now is None and signal.get("entry_tema10_60_bull") is not None:
+            t_bull_now = bool(signal.get("entry_tema10_60_bull"))
+        init_t10_60_armed = t_bull_now
+        init_t10_60_last_bull = t_bull_now
+
+        exit_mode = str(self.exit_mode_config or "5m_tema10_60_dc")
         gj_d = self._eval_5m_gijun_details(live_chart, cur_px=price) if exit_mode == "5m_gijun_cross" else {}
         init_gj_armed = gj_d.get("is_above_now")
         if init_gj_armed is None and signal.get("entry_gijun_above") is not None:
             init_gj_armed = bool(signal.get("entry_gijun_above"))
-        entry_bar_key = str(gj_d.get("bar_key") or signal.get("entry_bar_key") or self._stable_5m_bar_key(live_chart))
+        entry_bar_key = str(
+            gj_d.get("bar_key")
+            or t10_60_d.get("bar_key")
+            or signal.get("entry_bar_key")
+            or self._stable_5m_bar_key(live_chart)
+        )
 
         sig_name = signal.get("name") or cc
         sig_reason = signal.get("reason", "")
@@ -5558,6 +5707,9 @@ class Scalp120tBot:
             "gijun_cross_armed": init_gj_armed,
             "gijun_last_above": init_gj_armed,
             "gijun_cross_latched": False,
+            "tema10_60_armed": init_t10_60_armed,
+            "tema10_60_last_bull": init_t10_60_last_bull,
+            "tema10_60_dc_latched": False,
             "sma10_60_armed": init_s10_60_armed,
             "sma10_60_last_bull": init_s10_60_last_bull,
             "half_sold": False,
@@ -6124,6 +6276,144 @@ class Scalp120tBot:
             return bool(cross_down_bar or (last_above_before is True) or (last_above_before is None and had_above_before))
         return bool(cross_down_bar)
 
+    @classmethod
+    def _eval_5m_tema10_60_details(
+        cls,
+        df_5m: Optional[pd.DataFrame],
+        cur_px: float = 0.0,
+    ) -> Dict[str, Any]:
+        """5분봉 TEMA(10) vs TEMA(60) 상태·하향교차(CrossDown)·괴리율·형성봉 여부를 추출합니다."""
+        out: Dict[str, Any] = {
+            "is_bull_now": None,
+            "dc_bar": False,
+            "had_bull_before": False,
+            "prev_is_bull": None,
+            "spread_pct": 0.0,
+            "is_forming_bar": False,
+            "t10": 0.0,
+            "t60": 0.0,
+            "bar_key": "",
+        }
+        df_work = _normalize_candle_df(df_5m)
+        if df_work.empty or "close" not in df_work.columns or len(df_work) < 62:
+            return out
+
+        df_work = df_work.copy()
+        if cur_px and cur_px > 0:
+            has_forming_col = "is_forming" in df_work.columns
+            last_is_closed = (
+                has_forming_col
+                and pd.notna(df_work["is_forming"].iloc[-1])
+                and (not bool(df_work["is_forming"].iloc[-1]))
+            )
+            if last_is_closed:
+                last_close = float(pd.to_numeric(pd.Series([df_work["close"].iloc[-1]]), errors="coerce").iloc[0] or 0.0)
+                if abs(last_close - float(cur_px)) > 1e-9:
+                    synth = df_work.iloc[[-1]].copy()
+                    synth.iat[0, synth.columns.get_loc("close")] = float(cur_px)
+                    synth.iat[0, synth.columns.get_loc("is_forming")] = True
+                    df_work = pd.concat([df_work, synth], ignore_index=True)
+            else:
+                df_work.iat[-1, df_work.columns.get_loc("close")] = float(cur_px)
+
+        close_num = pd.to_numeric(df_work["close"], errors="coerce")
+        valid_mask = close_num.notna() & (close_num > 0)
+        if int(valid_mask.sum()) < 62:
+            return out
+
+        df_work = df_work.loc[valid_mask].reset_index(drop=True)
+        close_s = close_num.loc[valid_mask].astype(float).reset_index(drop=True)
+        if "is_forming" in df_work.columns and pd.notna(df_work["is_forming"].iloc[-1]):
+            out["is_forming_bar"] = bool(df_work["is_forming"].iloc[-1])
+
+        t10_s = calc_tema(close_s, 10)
+        t60_s = calc_tema(close_s, 60)
+        cur_t10, prev_t10 = float(t10_s.iloc[-1]), float(t10_s.iloc[-2])
+        cur_t60, prev_t60 = float(t60_s.iloc[-1]), float(t60_s.iloc[-2])
+        if np.isfinite(cur_t10) and np.isfinite(cur_t60) and cur_t60 > 0:
+            is_bull_now = bool(cur_t10 >= cur_t60)
+            prev_valid = np.isfinite(prev_t10) and np.isfinite(prev_t60) and prev_t60 > 0
+            prev_is_bull = bool(prev_t10 >= prev_t60) if prev_valid else None
+            dc_bar = bool(prev_valid and prev_t10 >= prev_t60 and cur_t10 < cur_t60)
+            had_bull_before = bool(((t10_s >= t60_s) & (t60_s > 0)).iloc[:-1].any())
+            out.update({
+                "is_bull_now": is_bull_now,
+                "dc_bar": dc_bar,
+                "had_bull_before": had_bull_before,
+                "prev_is_bull": prev_is_bull,
+                "spread_pct": ((cur_t10 - cur_t60) / cur_t60) * 100.0,
+                "t10": cur_t10,
+                "t60": cur_t60,
+                "bar_key": cls._stable_5m_bar_key(df_work),
+            })
+        return out
+
+    def _check_5m_tema10_60_dc(
+        self,
+        cc: str,
+        cur_px: float,
+        pos: Dict[str, Any],
+        df_5m: Optional[pd.DataFrame] = None,
+        mutate_state: bool = True,
+    ) -> bool:
+        """
+        5분봉 테마 10-60 데드크로스(CrossDown(TEMA10, TEMA60)) 청산 판정.
+        - 역배열 진입(`tema10_60_armed is False`) 시 `TEMA10 >= TEMA60` 안착 전까지 매도 금지
+        - 진입 봉(`entry_bar_key`)과 동일한 5분봉에서는 즉시 청산 금지
+        - 안착 후 실제 하락 교차 시에만 True 반환 + latch 처리
+        """
+        df_exit = _normalize_candle_df(df_5m)
+        if df_exit.empty:
+            df_exit = self._get_5m_df(cc)
+        if df_exit.empty:
+            return False
+
+        d = self._eval_5m_tema10_60_details(df_exit, cur_px=cur_px)
+        is_bull_now = d["is_bull_now"]
+        dc_bar = bool(d["dc_bar"])
+        had_bull_before = bool(d["had_bull_before"])
+        prev_is_bull = d["prev_is_bull"]
+        spread_pct = float(d["spread_pct"])
+        is_forming_bar = bool(d["is_forming_bar"])
+        bar_key = str(d.get("bar_key") or "")
+        entry_bar_key = str(pos.get("entry_bar_key") or "")
+
+        if is_bull_now is None:
+            return False
+
+        armed_before = pos.get("tema10_60_armed")
+        last_bull_before = pos.get("tema10_60_last_bull")
+
+        if is_bull_now:
+            if is_forming_bar and (armed_before is not True) and (prev_is_bull is False) and (spread_pct < 0.03):
+                if mutate_state:
+                    pos["tema10_60_last_bull"] = False
+                return False
+            if mutate_state:
+                pos["tema10_60_armed"] = True
+                pos["tema10_60_last_bull"] = True
+                pos["tema10_60_dc_latched"] = False
+            return False
+
+        if entry_bar_key and bar_key and bar_key == entry_bar_key and (pos.get("tema10_60_dc_latched") is not True):
+            return False
+
+        if pos.get("tema10_60_dc_latched") is True:
+            return True
+
+        if is_forming_bar and (armed_before is True) and (prev_is_bull is True) and (spread_pct > -0.03):
+            return False
+
+        if mutate_state:
+            pos["tema10_60_armed"] = False
+            pos["tema10_60_last_bull"] = False
+
+        if armed_before is False:
+            return False
+        if armed_before is True:
+            return bool(dc_bar or (last_bull_before is True) or (last_bull_before is None and had_bull_before))
+        return bool(dc_bar)
+
     def _check_primary_trend_exit(
         self,
         cc: str,
@@ -6134,13 +6424,16 @@ class Scalp120tBot:
         df_5m: Optional[pd.DataFrame] = None,
         mutate_state: bool = True,
     ) -> Tuple[bool, str]:
-        """포지션 exit_mode(5분봉 CrossDown(C, 기준선) 또는 120틱 SMA10-60 DC)에 따라 추세 청산 판정."""
+        """포지션 exit_mode(5분봉 TEMA10-60 DC / 5분봉 CrossDown(C, 기준선) / 120틱 SMA10-60 DC)에 따라 추세 청산 판정."""
         exit_mode = str(pos.get("exit_mode") or "")
         if not exit_mode:
             if str(pos.get("chart_timeframe") or "") == "5m":
-                exit_mode = "5m_gijun_cross"
+                exit_mode = self.exit_mode_config if self.exit_mode_config in ("5m_tema10_60_dc", "5m_gijun_cross") else "5m_tema10_60_dc"
             else:
                 exit_mode = "120t_sma10_60_dc"
+        if exit_mode == "5m_tema10_60_dc":
+            hit = self._check_5m_tema10_60_dc(cc, cur_px, pos, df_5m=df_5m, mutate_state=mutate_state)
+            return hit, exit_mode
         if exit_mode == "5m_gijun_cross":
             hit = self._check_5m_gijun_crossdown(cc, cur_px, pos, df_5m=df_5m, mutate_state=mutate_state)
             return hit, exit_mode
@@ -6585,7 +6878,11 @@ class Scalp120tBot:
                     )
                 if is_trend_exit and profit_gate_ok:
                     sell_qty = avail_qty
-                    if trend_mode == "5m_gijun_cross":
+                    if trend_mode == "5m_tema10_60_dc":
+                        pos["tema10_60_dc_latched"] = True
+                        exit_type = "TAKE_PROFIT_TEMA10_60_DC" if ret_pct >= 0.0 else "EXIT_TEMA10_60_DC"
+                        sell_reason = f"📉 5분봉 테마 10-60 데드크로스 매도({ret_pct:+.2f}%)"
+                    elif trend_mode == "5m_gijun_cross":
                         pos["gijun_cross_latched"] = True
                         exit_type = "TAKE_PROFIT_5M_GIJUN_CROSSDOWN" if ret_pct >= 0.0 else "EXIT_5M_GIJUN_CROSSDOWN"
                         sell_reason = f"📉 5분봉 CrossDown(C, 기준선) 매도({ret_pct:+.2f}%)"
@@ -6863,7 +7160,9 @@ class Scalp120tBot:
         sl_desc = f"관문선-0.2%(-{self.hard_sl_pct:g}%상한)" if self.use_gate_stop else f"매수가대비-{self.hard_sl_pct:g}%"
         if self.enable_gijun_ladder_exit:
             sell_desc = "기준선사다리+추세청산"
-        elif self.chart_timeframe == "5m" and self.entry_formula == "5m_gijun_tema":
+        elif self.exit_mode_config == "5m_tema10_60_dc":
+            sell_desc = "5분봉테마10-60DC"
+        elif self.exit_mode_config == "5m_gijun_cross":
             sell_desc = "5분봉CrossDown(C,기준선)"
         else:
             sell_desc = "단순10-60DC전용"
@@ -6875,7 +7174,9 @@ class Scalp120tBot:
         ])
         leader_desc = f"ON(조건Top1집중,교체{self.leader_switch_margin:.2f}x/+40)" if self.top1_leader_only else "OFF(다중평가)"
         fb_desc = "ON(첫매수무패가드)" if self.strict_first_buy else "OFF"
-        if self.entry_formula == "5m_gijun_tema":
+        if self.entry_formula == "5m_3pct_high_break":
+            formula_desc = "5분봉3%+기준봉->하락후고가돌파"
+        elif self.entry_formula == "5m_gijun_tema":
             formula_desc = (
                 f"5분봉기준선-관문선({self.gate_tema_p1}/{self.gate_tema_p2})이격<={self.max_gijun_gate_disp_pct:g}%"
                 f"+TEMA{self.tema_turn_period}상승전환"
@@ -6939,6 +7240,10 @@ class Scalp120tBot:
 
 
 def main() -> None:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     try:
         os.chdir(PROJECT_ROOT)
     except OSError:
@@ -7008,7 +7313,8 @@ def main() -> None:
     parser.add_argument("--no-strict-first-buy", action="store_true", help="첫 번째 매매(trade_count=0) 고확신 무패 가드 해제")
     parser.add_argument("--leader-switch-margin", type=float, default=1.25, help="순환매 중 대장주 교체 압도 배수(기본 1.25)")
     parser.add_argument("--chart-timeframe", choices=["5m", "120t"], default="5m", help="주력 매매 차트 타임프레임(5m=5분봉 메인, 120t=120틱)")
-    parser.add_argument("--entry-formula", choices=["5m_gijun_tema", "tema_blue", "legacy"], default="5m_gijun_tema", help="매수 진입 수식 선택(5m_gijun_tema=5분봉 기준선-관문선 이격+TEMA90전환, tema_blue=연두삼각형 TEMA90+파란화살표, legacy=기존 3중수식)")
+    parser.add_argument("--entry-formula", choices=["5m_3pct_high_break", "5m_gijun_tema", "tema_blue", "legacy"], default="5m_3pct_high_break", help="매수 진입 수식 선택(5m_3pct_high_break=5분봉 3%%+ 기준봉 하락후 고가돌파, 5m_gijun_tema=5분봉 기준선-관문선 이격+TEMA90전환, tema_blue=연두삼각형 TEMA90+파란화살표, legacy=기존 3중수식)")
+    parser.add_argument("--exit-mode", choices=["auto", "5m_tema10_60_dc", "5m_gijun_cross", "120t_sma10_60_dc"], default="auto", help="매도 청산 수식 선택(auto=수식별 기본매도, 5m_tema10_60_dc=5분봉 테마 10-60 데드크로스)")
     parser.add_argument("--gate-p1", type=int, default=5, help="관문선 TEMA1 기간(기본 5)")
     parser.add_argument("--gate-p2", type=int, default=20, help="관문선 TEMA2 기간(기본 20)")
     parser.add_argument("--tema-turn-period", type=int, default=90, help="연두삼각형 Sm60 TEMA 기간(기본 90)")
@@ -7104,6 +7410,7 @@ def main() -> None:
             flow_min_rvp_60s=args.flow_min_rvp,
             chart_timeframe=args.chart_timeframe,
             entry_formula=args.entry_formula,
+            exit_mode=args.exit_mode,
             gate_tema_p1=args.gate_p1,
             gate_tema_p2=args.gate_p2,
             tema_turn_period=args.tema_turn_period,

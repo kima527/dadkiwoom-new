@@ -552,16 +552,20 @@ def run_stage1_pipeline(
 
 
 def main() -> None:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     log_dir = os.path.join(PROJECT_ROOT, "logs")
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, f"stage1_catalyst_{datetime.now().strftime('%Y%m%d')}.log")
+    handlers: List[logging.Handler] = [logging.FileHandler(log_path, encoding="utf-8")]
+    if getattr(sys.stdout, "name", "") != os.devnull:
+        handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
         level=logging.INFO,
         format="[%(asctime)s] [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(log_path, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
+        handlers=handlers,
         force=True,
     )
     parser = argparse.ArgumentParser(description="Stage 1 장후 시간외·DART·미국장 테마 스캐너")

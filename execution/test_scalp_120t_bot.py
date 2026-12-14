@@ -3744,7 +3744,8 @@ class TestScalp120tBot(unittest.TestCase):
                 log_dir=os.path.join(tmp_def, "logs"),
             )
             self.assertEqual(bot_def.chart_timeframe, "5m")
-            self.assertEqual(bot_def.entry_formula, "5m_gijun_tema")
+            self.assertEqual(bot_def.entry_formula, "5m_3pct_high_break")
+            self.assertEqual(bot_def.exit_mode_config, "5m_tema10_60_dc")
             self.assertEqual(bot_def.gate_tema_p1, 5)
             self.assertEqual(bot_def.gate_tema_p2, 20)
             self.assertEqual(bot_def.tema_turn_period, 90)
@@ -4031,6 +4032,7 @@ class TestScalp120tBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bot = Scalp120tBot(
                 api=api,
+                entry_formula="5m_gijun_tema",
                 enable_ws=False,
                 enable_strength_worker=False,
                 strict_first_buy=False,
@@ -4169,6 +4171,178 @@ class TestScalp120tBot(unittest.TestCase):
             )
             self.assertIsNotNone(exit_sl)
             self.assertEqual(exit_sl.get("exit_type"), "STOP_LOSS_FIXED")
+
+    def test_42_5m_3pct_high_break_and_tema10_60_dc_exit(self):
+        """5분봉 3%+ 기준봉(하락후 고가돌파) 매수 기본값 전환 및 5분봉 TEMA10-60 데드크로스 청산 검증."""
+        # 1) 65봉 기초 데이터 구성: 전반부 하락 -> 후반부 반등 구간에서 3%+ 기준봉(09:10) -> 눌림(09:15) -> 돌파(09:20)
+        t_start = datetime(2026, 12, 14, 9, 0, 0)
+        bars_hist = []
+        # 전일(12/11) 62봉: TEMA10 < TEMA60 역배열로 시작하도록 높은 가격에서 완만 하락
+        t_prev = datetime(2026, 12, 11, 9, 0, 0)
+        for i in range(62):
+            px = 12000.0 - i * 35.0
+            bars_hist.append({
+                "time": (t_prev + timedelta(minutes=5 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "open": px, "high": px * 1.003, "low": px * 0.997, "close": px, "volume": 10000,
+            })
+
+        # 당일(12/14): 09:00, 09:05(3%+ 기준봉 H=10,350), 09:10(눌림 음봉)
+        today_bars_no_pullback = [
+            {"time": "2026-12-14 09:00:00", "open": 9850.0, "high": 9920.0, "low": 9820.0, "close": 9900.0, "volume": 12000},
+            {"time": "2026-12-14 09:05:00", "open": 9920.0, "high": 10350.0, "low": 9910.0, "close": 10200.0, "volume": 50000},  # +4.44% 진폭 기준봉
+            {"time": "2026-12-14 09:10:00", "open": 10200.0, "high": 10400.0, "low": 10180.0, "close": 10380.0, "volume": 20000}, # 하락(눌림) 없이 바로 고가 넘음
+        ]
+        ok_np, msg_np, _, _ = Scalp120tBot.evaluate_5m_3pct_high_break_entry(
+            pd.DataFrame(bars_hist + today_bars_no_pullback), current_price=10380.0, now_dt=datetime(2026, 12, 14, 9, 10, 0)
+        )
+        self.assertFalse(ok_np)
+        self.assertIn("하락(눌림) 대기", msg_np)
+
+        # 눌림(09:10 음봉) 발생 후 09:15 아직 고가 미돌파 -> 대기, 10,380 돌파 시 PASS
+        today_bars_pullback = [
+            today_bars_no_pullback[0],
+            today_bars_no_pullback[1],
+            {"time": "2026-12-14 09:10:00", "open": 10200.0, "high": 10220.0, "low": 10050.0, "close": 10080.0, "volume": 15000},  # 음봉 눌림
+            {"time": "2026-12-14 09:15:00", "open": 10090.0, "high": 10300.0, "low": 10070.0, "close": 10250.0, "volume": 18000},
+        ]
+        df_pb = pd.DataFrame(bars_hist + today_bars_pullback)
+        ok_wait, msg_wait, _, _ = Scalp120tBot.evaluate_5m_3pct_high_break_entry(
+            df_pb, current_price=10300.0, now_dt=datetime(2026, 12, 14, 9, 15, 0)
+        )
+        self.assertFalse(ok_wait)
+        self.assertIn("고가 돌파 대기", msg_wait)
+
+        ok_hit, msg_hit, gc_key, s10_px = Scalp120tBot.evaluate_5m_3pct_high_break_entry(
+            df_pb, current_price=10380.0, now_dt=datetime(2026, 12, 14, 9, 16, 0)
+        )
+        self.assertTrue(ok_hit, msg_hit)
+        self.assertTrue(gc_key.startswith("5M_3PCT_HIGH_BRK|"))
+        self.assertGreater(s10_px, 0.0)
+
+        # 2) 기본 설정 Scalp120tBot 진입 -> TEMA10<TEMA60 역배열 진입 시 즉시 매도 금지 -> 상승 안착 후 TEMA10-60 DC 청산 검증
+        api = _DummyAPI()
+        entry_px = 10380.0
+        api.m5_dfs["042000"] = df_pb
+        df_daily = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="1D")
+        df_2m = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="2min")
+        df_1m = _make_gate_above_df(n=40, gate_base=entry_px * 0.90, final_price=entry_px, freq="1min")
+        api.daily_dfs["042000"] = df_daily
+        api.m2_dfs["042000"] = df_2m
+        api.m1_dfs["042000"] = df_1m
+        api.t120_dfs["042000"] = pd.DataFrame()
+
+        t_entry = datetime(2026, 12, 14, 9, 16, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = Scalp120tBot(
+                api=api,
+                enable_ws=False,
+                enable_strength_worker=False,
+                strict_first_buy=False,
+                block_reverse_alignment=False,
+                state_path=os.path.join(tmp, "s.json"),
+                daily5_state_path=os.path.join(tmp, "d5.json"),
+                daily5_plan_path=os.path.join(tmp, "dp.json"),
+                universe_path=os.path.join(tmp, "u.json"),
+                tick_cache_dir=os.path.join(tmp, "tc"),
+                log_dir=os.path.join(tmp, "logs"),
+            )
+            self.assertEqual(bot.entry_formula, "5m_3pct_high_break")
+            self.assertEqual(bot.exit_mode_config, "5m_tema10_60_dc")
+            bot.on_condition_insert("042000", "Traiding", price_hint=entry_px, name_hint="카페24", now_dt=t_entry, now_ts=t_entry.timestamp())
+            _seed_strong_orderflow_and_accel(bot, "042000", price=entry_px, now_dt=t_entry, n_ticks=36)
+
+            res_buy = bot.evaluate_entry_candidate(
+                "042000", "카페24", entry_px, None, df_2m, df_daily, df_1m,
+                now_dt=t_entry, now_ts=t_entry.timestamp(), df_5m=df_pb,
+            )
+            self.assertTrue(res_buy["should_buy"], res_buy)
+            pos = bot._enter_position(res_buy, now_dt=t_entry, now_ts=t_entry.timestamp(), df_5m=df_pb)
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["exit_mode"], "5m_tema10_60_dc")
+            # 진입 봉(entry_bar_key)과 동일 5분봉에서는 TEMA10-60 DC 즉시 청산 금지
+            self.assertEqual(
+                bot.evaluate_position_exit(
+                    current_price=10300.0,
+                    now_dt=t_entry,
+                    now_ts=t_entry.timestamp() + 10.0,
+                    df_5m=df_pb,
+                ),
+                None,
+            )
+
+            # 역배열(TEMA10 < TEMA60) 상태에서 진입한 포지션도 안착 전에는 절대 즉시 매도되지 않음을 별도 검증
+            rev_hist = [
+                {
+                    "time": (datetime(2026, 12, 11, 9, 0, 0) + timedelta(minutes=5 * k)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 13000.0, "high": 13020.0, "low": 12980.0, "close": 13000.0, "volume": 10000,
+                }
+                for k in range(55)
+            ] + [
+                {
+                    "time": (datetime(2026, 12, 14, 9, 0, 0) + timedelta(minutes=5 * k)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 10000.0, "high": 10050.0, "low": 9980.0, "close": 10020.0, "volume": 10000,
+                }
+                for k in range(8)
+            ]
+            d_rev_t = Scalp120tBot._eval_5m_tema10_60_details(pd.DataFrame(rev_hist), cur_px=10020.0)
+            self.assertFalse(bool(d_rev_t["is_bull_now"]))
+            pos_rev = dict(pos)
+            pos_rev["tema10_60_armed"] = False
+            pos_rev["tema10_60_last_bull"] = False
+            self.assertFalse(bot._check_5m_tema10_60_dc("042000", 10000.0, pos_rev, df_5m=pd.DataFrame(rev_hist)))
+
+            # 강한 상승봉들 추가 -> TEMA10 >= TEMA60 안착(arm)
+            rise_rows = [
+                {
+                    "time": (datetime(2026, 12, 14, 9, 20, 0) + timedelta(minutes=5 * k)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 10380.0 + k * 80.0,
+                    "high": 10520.0 + k * 80.0,
+                    "low": 10350.0 + k * 80.0,
+                    "close": 10500.0 + k * 80.0,
+                    "volume": 25000,
+                }
+                for k in range(12)
+            ]
+            df_armed = pd.concat([df_pb, pd.DataFrame(rise_rows)], ignore_index=True)
+            d_arm = Scalp120tBot._eval_5m_tema10_60_details(df_armed, cur_px=float(rise_rows[-1]["close"]))
+            self.assertTrue(d_arm["is_bull_now"])
+            no_exit_arm = bot.evaluate_position_exit(
+                current_price=float(rise_rows[-1]["close"]),
+                now_dt=datetime(2026, 12, 14, 10, 20, 0),
+                now_ts=datetime(2026, 12, 14, 10, 20, 0).timestamp(),
+                df_5m=df_armed,
+            )
+            self.assertIsNone(no_exit_arm)
+            self.assertTrue(bool(bot.state["position"]["tema10_60_armed"]))
+
+            # 하락 전환 -> TEMA10 < TEMA60 데드크로스 시 청산 발동 확인
+            drop_rows = [
+                {
+                    "time": (datetime(2026, 12, 14, 10, 20, 0) + timedelta(minutes=5 * k)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": 11300.0 - k * 90.0,
+                    "high": 11310.0 - k * 90.0,
+                    "low": 11180.0 - k * 90.0,
+                    "close": 11200.0 - k * 90.0,
+                    "volume": 20000,
+                }
+                for k in range(1, 10)
+            ]
+            df_dc = df_armed.copy()
+            exit_res = None
+            for dr in drop_rows:
+                df_dc = pd.concat([df_dc, pd.DataFrame([dr])], ignore_index=True)
+                dt_dr = datetime.strptime(dr["time"], "%Y-%m-%d %H:%M:%S")
+                exit_res = bot.evaluate_position_exit(
+                    current_price=float(dr["close"]),
+                    now_dt=dt_dr,
+                    now_ts=dt_dr.timestamp(),
+                    df_5m=df_dc,
+                )
+                if exit_res is not None:
+                    break
+            self.assertIsNotNone(exit_res, "5분봉 TEMA10-60 데드크로스 청산이 발동해야 함")
+            self.assertIn("TEMA10_60_DC", str(exit_res.get("exit_type") or ""))
+            self.assertIsNone(bot.state.get("position"))
 
 
 if __name__ == "__main__":

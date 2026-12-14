@@ -69,10 +69,15 @@ def _setup_logger(target_date: str) -> logging.Logger:
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setFormatter(fmt)
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
     logger.addHandler(fh)
-    logger.addHandler(sh)
+    if (
+        sys.stdout is not None
+        and not getattr(sys.stdout, "closed", False)
+        and getattr(sys.stdout, "name", "") != os.devnull
+    ):
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
     return logger
 
 
@@ -145,7 +150,10 @@ def verify_mp4_with_ffprobe(mp4_path: str) -> Dict[str, Any]:
     cmd = [
         ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", mp4_path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "check": True}
+    if sys.platform.startswith("win") and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    res = subprocess.run(cmd, **kwargs)
     info = json.loads(res.stdout)
     streams = info.get("streams", [])
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
@@ -360,6 +368,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     args = _parse_args(argv)
     try:
         rc, _ = run_shorts_pipeline(

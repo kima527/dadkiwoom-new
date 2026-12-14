@@ -54,6 +54,11 @@ class KiwoomWebSocketClient:
         self._subscribed_tick_codes = set()
         self._focus_ob_code = None
         self._last_top10_sync_key = None
+        self._last_top10_sync_ts = 0.0
+        self._last_focus_sync_ts = 0.0
+        self._connect_lock = None
+        self._send_lock = None
+        self._lock_loop = None
         self._last_orderbook = {}
         self._last_tick_state = {}
         
@@ -185,12 +190,30 @@ class KiwoomWebSocketClient:
             logger.error(f"❌ [TokenManager] 사전 토큰 갱신 실패: {e}")
             return None
 
-    async def connect(self):
+    def _ensure_async_locks(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None, None
+        if self._lock_loop is not loop or self._connect_lock is None or self._send_lock is None:
+            self._lock_loop = loop
+            self._connect_lock = asyncio.Lock()
+            self._send_lock = asyncio.Lock()
+        return self._connect_lock, self._send_lock
+
+    async def _connect_once(self):
+        if self.connected and self.websocket is not None:
+            return
         try:
             await self.refresh_token_preflight()
-            self.websocket = await websockets.connect(self.uri, ping_interval=20, ping_timeout=20)
+            self.websocket = await websockets.connect(
+                self.uri,
+                ping_interval=30,
+                ping_timeout=30,
+                close_timeout=5,
+            )
             self.connected = True
-            logger.info("웹소켓 서버에 연결되었습니다. (ping_interval=20s 유지)")
+            logger.info("웹소켓 서버에 연결되었습니다. (ping_interval=30s, ping_timeout=30s 유지)")
 
             access_token = self.token_manager.get_token()
             if not access_token:
@@ -209,14 +232,33 @@ class KiwoomWebSocketClient:
             logger.error(f'웹소켓 연결 에러: {e}')
             self.connected = False
 
+    async def connect(self):
+        connect_lock, _ = self._ensure_async_locks()
+        if connect_lock is not None:
+            async with connect_lock:
+                await self._connect_once()
+        else:
+            await self._connect_once()
+
     async def send_message(self, message):
-        if not self.connected:
+        if not self.connected or self.websocket is None:
             await self.connect()
-            
-        if self.connected:
-            if not isinstance(message, str):
-                message = json.dumps(message)
-            await self.websocket.send(message)
+
+        if self.connected and self.websocket is not None:
+            _, send_lock = self._ensure_async_locks()
+            payload = message if isinstance(message, str) else json.dumps(message)
+            try:
+                if send_lock is not None:
+                    async with send_lock:
+                        await self.websocket.send(payload)
+                else:
+                    await self.websocket.send(payload)
+            except websockets.ConnectionClosed as exc:
+                self.connected = False
+                logger.warning(f"웹소켓 송신 중 연결 종료(code={exc.code}, reason={exc.reason or 'none'})")
+            except Exception as exc:
+                self.connected = False
+                logger.warning(f"웹소켓 송신 예외: {exc}")
 
     async def subscribe_nxt_premarket(self, codes: list):
         """
@@ -401,11 +443,15 @@ class KiwoomWebSocketClient:
             ex = "KRX"
             items = list(clean_list)
 
-        sync_key = (tuple(items), ex)
+        sync_key = (frozenset(items), ex)
         if sync_key == self._last_top10_sync_key:
+            return
+        now_ts = time.time()
+        if self._last_top10_sync_key is not None and (now_ts - self._last_top10_sync_ts) < 2.0:
             return
 
         self._last_top10_sync_key = sync_key
+        self._last_top10_sync_ts = now_ts
         req = {
             "trnm": "REG",
             "grp_no": "5",
@@ -438,10 +484,15 @@ class KiwoomWebSocketClient:
                 break
         if not clean_items:
             return
-        sync_key = ("CUSTOM", tuple(clean_items))
+        sync_key = ("CUSTOM", frozenset(clean_items))
         if sync_key == self._last_top10_sync_key:
             return
+        now_ts = time.time()
+        if self._last_top10_sync_key is not None and (now_ts - self._last_top10_sync_ts) < 2.0:
+            return
+
         self._last_top10_sync_key = sync_key
+        self._last_top10_sync_ts = now_ts
         req = {
             "trnm": "REG",
             "grp_no": "5",
@@ -471,6 +522,9 @@ class KiwoomWebSocketClient:
         focus_key = (clean_code, ex_key)
         if not clean_code or self._focus_ob_code == focus_key:
             return
+        now_ts = time.time()
+        if self._focus_ob_code is not None and (now_ts - self._last_focus_sync_ts) < 1.0:
+            return
         if ex_key == "NXT":
             ob_items = [f"{clean_code}_NX"]
         elif ex_key == "AFTER":
@@ -484,6 +538,7 @@ class KiwoomWebSocketClient:
             "data": [{"item": ob_items, "type": ["0D"]}]
         }
         self._focus_ob_code = focus_key
+        self._last_focus_sync_ts = now_ts
         logger.info(f"📘 [집중종목 실시간 호가(0D) REG 구독({ex_key})] 항목: {ob_items}")
         await self.send_message(req)
 
@@ -504,6 +559,11 @@ class KiwoomWebSocketClient:
     async def receive_messages(self):
         while self.keep_running:
             try:
+                if not self.connected or self.websocket is None:
+                    await asyncio.sleep(3)
+                    if self.keep_running:
+                        await self.connect()
+                    continue
                 msg = await self.websocket.recv()
                 response = json.loads(msg)
                 
@@ -792,7 +852,7 @@ class KiwoomWebSocketClient:
                             except Exception as e:
                                 logger.debug(f"호가잔량 파싱 에러: {e}")
 
-            except websockets.ConnectionClosed:
+            except websockets.ConnectionClosed as exc:
                 self.connected = False
                 if not self.keep_running:
                     break
@@ -800,17 +860,20 @@ class KiwoomWebSocketClient:
                 r10001_hist = [t for t in getattr(self, '_r10001_timestamps', []) if now_ts - t <= 30.0]
                 self._r10001_timestamps = r10001_hist
                 reconnect_wait = 15 if len(r10001_hist) >= 2 else 3
+                close_info = f"code={getattr(exc, 'code', '?')}, reason={getattr(exc, 'reason', '') or 'none'}"
                 if reconnect_wait > 3:
                     logger.warning(
-                        f"⚠️ [AppKey 중복 접속 R10001 반복({len(r10001_hist)}회/30초)] 무한 핑퐁 방지를 위해 {reconnect_wait}초 후 재연결합니다."
+                        f"⚠️ [AppKey 중복 접속 R10001 반복({len(r10001_hist)}회/30초, {close_info})] 무한 핑퐁 방지를 위해 {reconnect_wait}초 후 재연결합니다."
                     )
                 else:
-                    logger.error("웹소켓 연결이 끊어졌습니다. 3초 후 재연결을 시도합니다.")
+                    logger.error(f"웹소켓 연결이 끊어졌습니다 ({close_info}). {reconnect_wait}초 후 재연결을 시도합니다.")
                 await asyncio.sleep(reconnect_wait)
                 if self.keep_running:
                     self._subscribed_tick_codes.clear()
                     self._focus_ob_code = None
                     self._last_top10_sync_key = None
+                    self._last_top10_sync_ts = 0.0
+                    self._last_focus_sync_ts = 0.0
                     await self.connect()
             except Exception as e:
                 if not self.keep_running:
@@ -823,6 +886,8 @@ class KiwoomWebSocketClient:
         self._subscribed_tick_codes.clear()
         self._focus_ob_code = None
         self._last_top10_sync_key = None
+        self._last_top10_sync_ts = 0.0
+        self._last_focus_sync_ts = 0.0
         await self.connect()
         await self.receive_messages()
 

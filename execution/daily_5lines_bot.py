@@ -564,7 +564,12 @@ def configure_daily_logger() -> None:
         fh = logging.FileHandler(BOT_LOG_PATH, encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
-    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root.handlers):
+    if (
+        sys.stdout is not None
+        and not getattr(sys.stdout, "closed", False)
+        and getattr(sys.stdout, "name", "") != os.devnull
+        and not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root.handlers)
+    ):
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(fmt)
         root.addHandler(sh)
@@ -1893,6 +1898,10 @@ class Daily5LinesBot:
 
 
 def main() -> None:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     try:
         os.chdir(PROJECT_ROOT)
     except OSError:

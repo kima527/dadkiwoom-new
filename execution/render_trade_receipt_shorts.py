@@ -41,6 +41,12 @@ DEFAULT_VOICE = "ko-KR-InJoonNeural"
 DEFAULT_RATE = "+10%"
 DEFAULT_PITCH = "+2Hz"
 
+_WIN_NO_WINDOW: Dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if sys.platform.startswith("win") and hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
+
 # ──────────────────────────────────────────────────────────────────────
 # 폰트 로드 및 캐시
 # ──────────────────────────────────────────────────────────────────────
@@ -122,7 +128,7 @@ def _decode_audio_to_mono_f32(audio_path: str, sr: int = SAMPLE_RATE) -> np.ndar
         "-i", audio_path, "-ac", "1", "-ar", str(sr),
         "-f", "s16le", "pipe:1",
     ]
-    res = subprocess.run(cmd, capture_output=True, check=True)
+    res = subprocess.run(cmd, capture_output=True, check=True, **_WIN_NO_WINDOW)
     pcm = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
     return pcm
 
@@ -175,7 +181,7 @@ def _apply_atempo_wav(src_wav: str, dst_wav: str, factor: float) -> None:
         "-ar", str(SAMPLE_RATE), "-ac", "1",
         dst_wav,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, **_WIN_NO_WINDOW)
 
 
 async def _synthesize_edge_tts_beat(
@@ -371,7 +377,7 @@ def _apply_2pass_loudnorm(src_wav: str, dst_wav: str) -> None:
         "-af", "loudnorm=I=-14:TP=-1.5:LRA=7:print_format=json",
         "-f", "null", "NUL" if os.name == "nt" else "/dev/null",
     ]
-    res1 = subprocess.run(cmd1, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res1 = subprocess.run(cmd1, capture_output=True, text=True, encoding="utf-8", errors="replace", **_WIN_NO_WINDOW)
     stderr_txt = res1.stderr or ""
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr_txt, re.DOTALL)
     stats = None
@@ -398,7 +404,7 @@ def _apply_2pass_loudnorm(src_wav: str, dst_wav: str) -> None:
         ff, "-y", "-v", "error", "-i", src_wav,
         "-af", af, "-ar", str(SAMPLE_RATE), "-ac", "2", dst_wav,
     ]
-    subprocess.run(cmd2, check=True, capture_output=True)
+    subprocess.run(cmd2, check=True, capture_output=True, **_WIN_NO_WINDOW)
 
 
 def build_audio_and_timeline(
@@ -1282,7 +1288,7 @@ def encode_shorts_mp4(
         "-c:a", "aac", "-b:a", "192k", "-shortest",
         out_mp4,
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, **_WIN_NO_WINDOW)
     assert proc.stdin is not None
     stderr_out = ""
     try:

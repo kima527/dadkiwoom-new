@@ -330,6 +330,52 @@ class TestP0CatalystFoundation(unittest.TestCase):
             self.assertEqual(bot.state["recent_exit_cooldowns"]["042700"]["until_ts"], "EOD")
             self.assertTrue(bot._is_code_in_exit_or_evict_cooldown("042700", ts=t_now + 3600.0))
 
+    def test_05_ws_sync_top10_order_insensitive_dedup_and_debounce(self):
+        KiwoomWebSocketClient = _import_ws_client_class()
+        client = KiwoomWebSocketClient(
+            target_condition_name="Traiding",
+            on_insert=lambda *a, **kw: None,
+            on_delete=lambda *a, **kw: None,
+            token_manager=MagicMock(),
+        )
+        client.connected = True
+        client.websocket = MagicMock()
+        sent = []
+
+        async def _fake_send(msg):
+            sent.append(msg)
+
+        client.send_message = _fake_send
+
+        async def _scenario():
+            fake_now = [1000.0]
+            with patch("websocket_client.time.time", side_effect=lambda: fake_now[0]):
+                await client.sync_top10_stream(["005930", "000660"], exchange_hint="KRX")
+                self.assertEqual(len(sent), 1)
+
+                # 동일 15종목 내 순서만 바뀐 재호출은 추가 REG 패킷을 보내지 않아야 함
+                await client.sync_top10_stream(["000660", "005930"], exchange_hint="KRX")
+                self.assertEqual(len(sent), 1)
+
+                # 2초 디바운스 창 내(<2.0s) 종목 변경은 과다 REG 방지를 위해 스킵되어야 함
+                fake_now[0] = 1000.5
+                await client.sync_top10_stream(["005930", "035420"], exchange_hint="KRX")
+                self.assertEqual(len(sent), 1)
+
+                # 2초 경과 후에는 변경된 집합이 정상 전송되어야 함
+                fake_now[0] = 1002.6
+                await client.sync_top10_stream(["005930", "035420"], exchange_hint="KRX")
+                self.assertEqual(len(sent), 2)
+
+                # sync_custom_stream 역시 2초 이후 새 집합 전송 & 순서 swap 중복 차단
+                fake_now[0] = 1005.0
+                await client.sync_custom_stream(["005930_NX", "000660"])
+                self.assertEqual(len(sent), 3)
+                await client.sync_custom_stream(["000660", "005930_NX"])
+                self.assertEqual(len(sent), 3)
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

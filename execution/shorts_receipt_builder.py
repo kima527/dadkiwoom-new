@@ -19,12 +19,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-if sys.stdout.encoding != "utf-8":
+if sys.stdout is not None and getattr(sys.stdout, "encoding", None) != "utf-8":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-if sys.stderr.encoding != "utf-8":
+if sys.stderr is not None and getattr(sys.stderr, "encoding", None) != "utf-8":
     try:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
