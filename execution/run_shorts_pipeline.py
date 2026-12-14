@@ -235,29 +235,47 @@ def run_shorts_pipeline(
     tmp_dir: Optional[str] = None,
     work_dir: Optional[str] = None,
     last_upload_path: Optional[str] = None,
+    source: str = "trade",
+    picks_json: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     td = (target_date or datetime.now().strftime("%Y%m%d")).replace("-", "")[:8]
     logger = _setup_logger(td)
+    src_mode = str(source or "trade").strip().lower()
+    is_surge_src = (src_mode == "tomorrow-surge")
 
-    if trading_days_only and not receipt_json:
-        log_dir = os.path.join(PROJECT_ROOT, "logs")
-        if not is_krx_trading_day(td, log_dir=log_dir):
-            logger.info("비거래일/휴장일(%s)이므로 쇼츠 파이프라인을 건너뜁니다.", td)
-            return EXIT_OK, {"status": "SKIPPED_NON_TRADING_DAY", "date": td}
+    if trading_days_only and not receipt_json and not picks_json:
+        if is_surge_src:
+            t_check = os.path.join(tmp_dir or os.path.join(PROJECT_ROOT, ".tmp"), f"tomorrow_surge_picks_{td}.json")
+            if not os.path.exists(t_check):
+                logger.info("당일 유망주 파일(%s) 없음(휴장일 등)으로 쇼츠 파이프라인을 건너뜁니다.", td)
+                return EXIT_OK, {"status": "SKIPPED_NON_TRADING_DAY", "date": td}
+        else:
+            log_dir = os.path.join(PROJECT_ROOT, "logs")
+            if not is_krx_trading_day(td, log_dir=log_dir):
+                logger.info("비거래일/휴장일(%s)이므로 쇼츠 파이프라인을 건너뜁니다.", td)
+                return EXIT_OK, {"status": "SKIPPED_NON_TRADING_DAY", "date": td}
 
     t_dir = tmp_dir or os.path.join(PROJECT_ROOT, ".tmp")
-    meta_out = os.path.join(t_dir, "sns_metadata_today.json")
+    meta_out = os.path.join(t_dir, "sns_metadata_tomorrow_surge.json" if is_surge_src else "sns_metadata_today.json")
+    eff_mp4 = out_mp4 or (os.path.join(t_dir, f"tomorrow_surge_shorts_{td}.mp4") if is_surge_src else None)
+    eff_work_dir = work_dir or (os.path.join(t_dir, f"surge_shorts_work_{td}") if is_surge_src else None)
+    eff_last_upload = last_upload_path or (os.path.join(t_dir, "last_uploaded_youtube_surge.json") if is_surge_src else None)
 
     with _single_instance_lock(lock_path):
-        logger.info("=== Shorts 파이프라인 시작 (date=%s) ===", td)
+        logger.info("=== Shorts 파이프라인 시작 (date=%s, source=%s) ===", td, src_mode)
 
         # 1. 영수증 데이터 빌드
-        receipt_out = os.path.join(t_dir, f"trade_receipt_{td}.json")
+        receipt_out = os.path.join(
+            t_dir,
+            f"tomorrow_surge_receipt_{td}.json" if is_surge_src else f"trade_receipt_{td}.json",
+        )
         receipt = build_shorts_receipt(
             target_date=td,
             receipt_json=receipt_json,
             out_path=receipt_out,
             also_latest=(tmp_dir is None),
+            source=src_mode,
+            picks_json=picks_json,
         )
         tr = receipt["trade_receipt"]
         logger.info(
@@ -268,9 +286,9 @@ def run_shorts_pipeline(
         # 2. 영상 렌더링
         render_res = render_trade_receipt_shorts(
             receipt_path=receipt_out,
-            out_mp4=out_mp4,
+            out_mp4=eff_mp4,
             out_copy=out_copy,
-            work_dir=work_dir,
+            work_dir=eff_work_dir,
             fps=fps,
             no_tts=no_tts,
             write_metadata=True,
@@ -307,8 +325,8 @@ def run_shorts_pipeline(
                 }
                 if token_path:
                     kw["token_path"] = token_path
-                if last_upload_path:
-                    kw["last_upload_path"] = last_upload_path
+                if eff_last_upload:
+                    kw["last_upload_path"] = eff_last_upload
                 upload_res = upload_youtube_shorts(**kw)
                 logger.info("4/4 YouTube 처리 결과: %s", json.dumps(upload_res, ensure_ascii=False))
             except AuthRequiredError as exc:
@@ -332,8 +350,9 @@ def run_shorts_pipeline(
 
         if notify_telegram and exit_code == EXIT_OK:
             url_txt = upload_res.get("url") or upload_res.get("status", "")
+            tg_tag = "[내일의 급등유망주 쇼츠 완료]" if src_mode == "tomorrow-surge" else "[일일 매매 쇼츠 완료]"
             _send_telegram_text(
-                f"🎬 [일일 매매 쇼츠 완료] {tr['ticker_name']}({tr['ticker_code']}) "
+                f"🎬 {tg_tag} {tr['ticker_name']}({tr['ticker_code']}) "
                 f"{float(tr['return_pct']):+.2f}%\n"
                 f"영상: {os.path.basename(mp4_path)} ({probe['duration']:.1f}s)\n"
                 f"YouTube: {url_txt}"
@@ -351,6 +370,8 @@ def run_shorts_pipeline(
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="매매 영수증 쇼츠 자동 생성·검증·업로드 오케스트레이터")
     p.add_argument("--date", default=None, help="대상 거래일 YYYYMMDD (기본: 오늘)")
+    p.add_argument("--source", choices=("trade", "tomorrow-surge"), default="trade", help="영상 소스 모드 (trade | tomorrow-surge)")
+    p.add_argument("--picks-json", default=None, help="tomorrow-surge 모드용 명시적 유망주 JSON 경로")
     p.add_argument("--receipt-json", default=None, help="특정 영수증 JSON 수동 override")
     p.add_argument("--out", default=None)
     p.add_argument("--out-copy", default=None)
@@ -389,6 +410,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             publish_at=args.publish_at,
             post_comment=not args.no_post_comment,
             notify_telegram=args.notify_telegram,
+            source=args.source,
+            picks_json=args.picks_json,
         )
         return rc
     except Exception as exc:

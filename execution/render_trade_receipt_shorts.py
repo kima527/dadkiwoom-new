@@ -601,6 +601,8 @@ class DarkQuantVisualEngine:
         self.pt = receipt["patch"]
         self.cs = receipt["chart_series"]
         self.scenario = receipt.get("scenario", "REPLAY_PATCH_SHOWCASE")
+        self.sm = receipt.get("surge_meta") or {}
+        self.is_surge = (self.scenario == "TOMORROW_SURGE_PICKS")
         self.base_bg_pil = self._build_static_background()
         self.chart_static_grid, self.chart_geom = self._build_chart_static_layer()
         self._chart_cache: Dict[Tuple[int, bool, bool], Image.Image] = {}
@@ -644,13 +646,22 @@ class DarkQuantVisualEngine:
         bars = self.cs.get("bars") or []
         nm = str(self.tr.get("ticker_name", ""))
         cc = str(self.tr.get("ticker_code", ""))
-        draw.text((28, 16), f"{nm} ({cc}) · 120틱 리플레이", font=FONTS.get(28, 800), fill=self.TEXT_WHITE)
+        chart_title = f"{nm} ({cc}) · 60일 일봉" if self.is_surge else f"{nm} ({cc}) · 120틱 리플레이"
+        draw.text((28, 17), chart_title, font=FONTS.get(26 if self.is_surge else 28, 800), fill=self.TEXT_WHITE)
 
-        # SMA 레전드
-        draw.line([(cw - 310, 32), (cw - 275, 32)], fill=self.CYAN, width=4)
-        draw.text((cw - 267, 18), "SMA10", font=FONTS.get(20, 700), fill=self.CYAN)
-        draw.line([(cw - 170, 32), (cw - 135, 32)], fill=self.GOLD, width=4)
-        draw.text((cw - 127, 18), "SMA60", font=FONTS.get(20, 700), fill=self.GOLD)
+        # SMA / 기준선 레전드
+        leg1 = "5일선" if self.is_surge else "SMA10"
+        leg2 = "기준선" if self.is_surge else "SMA60"
+        if self.is_surge:
+            draw.line([(cw - 248, 32), (cw - 218, 32)], fill=self.CYAN, width=4)
+            draw.text((cw - 210, 19), leg1, font=FONTS.get(20, 700), fill=self.CYAN)
+            draw.line([(cw - 134, 32), (cw - 104, 32)], fill=self.GOLD, width=4)
+            draw.text((cw - 96, 19), leg2, font=FONTS.get(20, 700), fill=self.GOLD)
+        else:
+            draw.line([(cw - 310, 32), (cw - 275, 32)], fill=self.CYAN, width=4)
+            draw.text((cw - 267, 18), leg1, font=FONTS.get(20, 700), fill=self.CYAN)
+            draw.line([(cw - 170, 32), (cw - 135, 32)], fill=self.GOLD, width=4)
+            draw.text((cw - 127, 18), leg2, font=FONTS.get(20, 700), fill=self.GOLD)
 
         px0, py0, px1, py1 = 28, 68, cw - 108, ch - 46
         draw.rectangle([px0, py0, px1, py1], fill=(9, 14, 26, 255), outline=(30, 48, 78, 180), width=1)
@@ -717,15 +728,24 @@ class DarkQuantVisualEngine:
         # Mode badge
         mode = str(self.tr.get("mode", "DRY_RUN"))
         is_replay = self.scenario == "REPLAY_PATCH_SHOWCASE"
-        badge_txt = "1초 리플레이" if is_replay else ("실전 체결" if mode == "LIVE" else "DRY-RUN")
-        badge_col = self.GOLD if is_replay else (self.EMERALD if mode == "LIVE" else self.CYAN)
+        if self.is_surge:
+            badge_txt = "AI 유망주"
+            badge_col = self.GOLD
+        else:
+            badge_txt = "1초 리플레이" if is_replay else ("실전 체결" if mode == "LIVE" else "DRY-RUN")
+            badge_col = self.GOLD if is_replay else (self.EMERALD if mode == "LIVE" else self.CYAN)
         draw.rounded_rectangle([72, 136, 266, 190], radius=14, fill=(badge_col[0], badge_col[1], badge_col[2], 38), outline=badge_col + (220,), width=2)
         draw.text((88, 148), badge_txt, font=FONTS.get(24, 800), fill=badge_col)
 
         # Ticker / Date
         nm = str(self.tr.get("ticker_name", ""))
         cc = str(self.tr.get("ticker_code", ""))
-        draw.text((286, 144), f"{nm} ({cc})", font=FONTS.get(30, 800), fill=self.TEXT_WHITE)
+        if self.is_surge:
+            next_lbl = str(self.sm.get("next_date_label") or "익일")
+            hdr_txt = f"{next_lbl} 급등유망주 · 1위 {nm}"
+        else:
+            hdr_txt = f"{nm} ({cc})"
+        draw.text((286, 144), hdr_txt, font=FONTS.get(30, 800), fill=self.TEXT_WHITE)
 
         # Beat step dots + progress bar
         for i in range(len(self.beats)):
@@ -759,24 +779,25 @@ class DarkQuantVisualEngine:
         # Main hero card inside safe zone (y: 230..1115, above SUB_Y0=1140)
         draw.rounded_rectangle([56, 230, self.SAFE_RIGHT_LO, 1115], radius=28, fill=self.CARD_BG, outline=self.CARD_BORDER, width=2)
 
-        # Animated counter 2,000 -> 17 -> 1
+        # Animated counter u_cnt -> c_cnt -> 1
+        target_end = 5 if self.is_surge else 1
         if prog < 0.34:
             val = u_cnt
-            lbl = "코스피 · 코스닥 전체 종목"
+            lbl = "Stage 1 · 조건검색 · 일봉 5대선 통합 풀" if self.is_surge else "코스피 · 코스닥 전체 종목"
             col = self.TEXT_WHITE
         elif prog < 0.56:
             sub = _ease_out_cubic((prog - 0.34) / 0.22)
-            val = max(c_cnt, int(round(u_cnt - (u_cnt - c_cnt) * sub)))
-            lbl = "조건검색 1차 압축 진행 중"
+            val = max(target_end, int(round(u_cnt - (u_cnt - target_end) * sub)))
+            lbl = "실증 수식 · 수급 정밀 스코어링 중" if self.is_surge else "조건검색 1차 압축 진행 중"
             col = self.BLUE
         elif prog < 0.70:
             sub = _ease_out_cubic((prog - 0.56) / 0.14)
-            val = max(1, int(round(c_cnt - (c_cnt - 1) * sub)))
-            lbl = "단타 1순위 시스템 선정 완료"
+            val = max(1, int(round(target_end - (target_end - 1) * sub)))
+            lbl = "내일 급등 확률 1순위 확정" if self.is_surge else "단타 1순위 시스템 선정 완료"
             col = self.CYAN
         else:
             val = 1
-            lbl = "TODAY TOP 1 PICK"
+            lbl = "TOMORROW TOP 1 PICK" if self.is_surge else "TODAY TOP 1 PICK"
             col = self.EMERALD
 
         num_txt = f"{val:,}"
@@ -803,7 +824,7 @@ class DarkQuantVisualEngine:
         if rev > 0.02:
             y_off = min(28, int((1.0 - rev) * 32))
             draw.rounded_rectangle([96, 624 + y_off, 872, 1054 + y_off], radius=26, fill=(10, 38, 34, 240), outline=self.EMERALD + (235,), width=3)
-            tag_txt = "오늘의 1픽 종목 확정"
+            tag_txt = f"{self.sm.get('next_date_label', '익일')} 급등유망주 1순위" if self.is_surge else "오늘의 1픽 종목 확정"
             tf = FONTS.get(30, 800)
             tb = draw.textbbox((0, 0), tag_txt, font=tf)
             draw.text((cx_mid - (tb[2] - tb[0]) // 2, 666 + y_off), tag_txt, font=tf, fill=self.EMERALD)
@@ -812,12 +833,20 @@ class DarkQuantVisualEngine:
             tkb = draw.textbbox((0, 0), nm, font=tk_f)
             draw.text((cx_mid - (tkb[2] - tkb[0]) // 2, 738 + y_off), nm, font=tk_f, fill=self.TEXT_WHITE)
 
-            code_txt = f"KRX {cc} · 파이썬 봇 1순위"
+            if self.is_surge:
+                hero_sc = float(self.sm.get("hero_score") or 0.0)
+                hero_ret = float(self.tr.get("return_pct") or 0.0)
+                hero_px = int(round(float(self.tr.get("sell_price") or 0)))
+                hero_tv = float(self.sm.get("hero_tv_eok") or 0.0)
+                code_txt = f"KRX {cc} · 종합 {hero_sc:.1f}점 PRIME"
+                sub_pill = f"종가 {hero_px:,}원 ({hero_ret:+.2f}%) · 거래대금 {hero_tv:.0f}억"
+            else:
+                code_txt = f"KRX {cc} · 파이썬 봇 1순위"
+                sub_pill = str(self.tr.get("mode", "DRY_RUN")) + " 모의 검증 · 120틱 알고리즘"
             cf = FONTS.get(32, 700)
             cb = draw.textbbox((0, 0), code_txt, font=cf)
             draw.text((cx_mid - (cb[2] - cb[0]) // 2, 880 + y_off), code_txt, font=cf, fill=self.GOLD)
 
-            sub_pill = str(self.tr.get("mode", "DRY_RUN")) + " 모의 검증 · 120틱 알고리즘"
             pf = FONTS.get(26, 600)
             pb = draw.textbbox((0, 0), sub_pill, font=pf)
             draw.text((cx_mid - (pb[2] - pb[0]) // 2, 956 + y_off), sub_pill, font=pf, fill=self.TEXT_MUTED)
@@ -853,12 +882,60 @@ class DarkQuantVisualEngine:
         cc = str(self.tr.get("ticker_code", "042000"))
 
         # Header
-        draw.text((76, 224), "3단계 정밀 수급 필터링", font=FONTS.get(38, 800), fill=self.TEXT_WHITE)
-        draw.text((76, 274), f"기준 시각: {sig_time} · 실시간 틱 스캐너", font=FONTS.get(24, 600), fill=self.CYAN)
-
         evs = beat.get("events", {})
         vol_t = float(evs.get("VOLUME_SPIKE", float(beat["start"]) + 3.4))
         ord_t = float(evs.get("ORDERFLOW_SURGE", float(beat["start"]) + 6.4))
+
+        if self.is_surge:
+            bt_days = int(self.sm.get("backtest_days") or 56237)
+            bt_stocks = int(self.sm.get("backtest_stocks") or 126)
+            sup_hit = float(self.sm.get("supply_hit7_pct") or 29.6)
+            top1_hit = float(self.sm.get("top1_hit7_pct") or 50.0)
+            hero_sc = float(self.sm.get("hero_score") or 70.0)
+            draw.text((76, 224), "실증 데이터 3중 검증 스코어", font=FONTS.get(38, 800), fill=self.TEXT_WHITE)
+            draw.text((76, 274), f"{bt_stocks}종목 {bt_days:,}거래일 백테스트 기반", font=FONTS.get(24, 600), fill=self.CYAN)
+
+            s1_p = _ease_out_cubic(_clamp01(prog / 0.25))
+            draw.rounded_rectangle([56, 324, self.SAFE_RIGHT_LO, 512], radius=22, fill=self.CARD_BG, outline=self.BLUE + (210,), width=2)
+            draw.text((88, 342), "STEP 1 · 일봉 수급폭발 & 기준/세력 돌파", font=FONTS.get(26, 700), fill=self.BLUE)
+            draw.text((88, 384), f"익일 +7% {sup_hit * s1_p:.1f}%", font=FONTS.get(48, 900), fill=self.TEXT_WHITE)
+            draw.text((490, 400), "기준선(13.4%) 대비 2.2배", font=FONTS.get(24, 600), fill=self.TEXT_MUTED)
+            draw.rounded_rectangle([88, 464, 876, 488], radius=12, fill=(24, 36, 64, 255))
+            draw.rounded_rectangle([88, 464, int(88 + 788 * min(1.0, (sup_hit / 55.0) * s1_p)), 488], radius=12, fill=self.BLUE)
+
+            draw.polygon([(cx_mid - 14, 520), (cx_mid + 14, 520), (cx_mid, 544)], fill=self.CYAN)
+
+            s2_active = t_s >= vol_t - 0.15
+            s2_p = _ease_out_cubic(_clamp01((t_s - (vol_t - 0.15)) / 0.85)) if s2_active else 0.0
+            draw.rounded_rectangle([56, 552, self.SAFE_RIGHT_LO, 740], radius=22, fill=self.CARD_BG, outline=(self.GOLD + (235,) if s2_active else self.CARD_BORDER), width=3 if s2_active else 2)
+            draw.text((88, 570), "STEP 2 · 장중 조건검색 Top-1 대장주", font=FONTS.get(26, 700), fill=self.GOLD)
+            draw.text((88, 612), f"적중률 {top1_hit * (s2_p if s2_active else 1.0):.1f}%", font=FONTS.get(48, 900), fill=self.TEXT_WHITE if s2_active else self.TEXT_MUTED)
+            draw.text((490, 628), "강수급 포착 이력 반영", font=FONTS.get(24, 600), fill=self.GOLD)
+            draw.rounded_rectangle([88, 692, 876, 716], radius=12, fill=(24, 36, 64, 255))
+            if s2_p > 0:
+                draw.rounded_rectangle([88, 692, int(88 + 788 * (top1_hit / 60.0) * s2_p), 716], radius=12, fill=self.GOLD)
+
+            draw.polygon([(cx_mid - 14, 748), (cx_mid + 14, 748), (cx_mid, 772)], fill=self.EMERALD if t_s >= ord_t else (70, 90, 125))
+
+            s3_active = t_s >= ord_t - 0.15
+            s3_p = _ease_out_cubic(_clamp01((t_s - (ord_t - 0.15)) / 0.85)) if s3_active else 0.0
+            draw.rounded_rectangle([56, 780, self.SAFE_RIGHT_LO, 968], radius=22, fill=self.CARD_BG, outline=(self.EMERALD + (235,) if s3_active else self.CARD_BORDER), width=3 if s3_active else 2)
+            draw.text((88, 798), "STEP 3 · Stage1 테마 · 업종RS 결합", font=FONTS.get(26, 700), fill=self.EMERALD)
+            draw.text((88, 840), f"PRIME {hero_sc * (s3_p if s3_active else 1.0):.1f}점", font=FONTS.get(48, 900), fill=self.TEXT_WHITE if s3_active else self.TEXT_MUTED)
+            draw.text((490, 856), "익일 +10% 확률 2.1배 검증", font=FONTS.get(24, 600), fill=self.EMERALD)
+            draw.rounded_rectangle([88, 920, 876, 944], radius=12, fill=(24, 36, 64, 255))
+            if s3_p > 0:
+                draw.rounded_rectangle([88, 920, int(88 + 788 * min(1.0, hero_sc / 100.0) * s3_p), 944], radius=12, fill=self.EMERALD)
+
+            sel_p = _ease_out_back(_clamp01((prog - 0.72) / 0.18))
+            if sel_p > 0.02:
+                draw.rounded_rectangle([96, 994, 872, 1086], radius=22, fill=(10, 44, 36, 244), outline=self.EMERALD + (240,), width=3)
+                self._draw_checkmark(draw, 148, 1040, 44, self.EMERALD)
+                draw.text((190, 1018), f"1위 확정: {nm} ({hero_sc:.1f}점)", font=FONTS.get(34, 900), fill=self.TEXT_WHITE)
+            return
+
+        draw.text((76, 224), "3단계 정밀 수급 필터링", font=FONTS.get(38, 800), fill=self.TEXT_WHITE)
+        draw.text((76, 274), f"기준 시각: {sig_time} · 실시간 틱 스캐너", font=FONTS.get(24, 600), fill=self.CYAN)
 
         # Stage 1 Funnel Card (y: 324..512)
         s1_p = _ease_out_cubic(_clamp01(prog / 0.22))
@@ -1005,8 +1082,9 @@ class DarkQuantVisualEngine:
                 cdraw.polygon([(bx, by), (bx - 12, by + 20), (bx + 12, by + 20)], fill=self.EMERALD)
                 tag_x = max(px0 + 6, min(px1 - 190, bx - 30))
                 tag_y = min(py1 - 38, by + 22)
+                b_lbl = f"돌파 {int(buy_px):,}" if self.is_surge else f"매수 {int(buy_px):,}"
                 cdraw.rounded_rectangle([tag_x, tag_y, tag_x + 178, tag_y + 34], radius=8, fill=(8, 42, 32, 235), outline=self.EMERALD + (220,), width=2)
-                cdraw.text((tag_x + 10, tag_y + 5), f"매수 {int(buy_px):,}", font=FONTS.get(20, 800), fill=self.EMERALD)
+                cdraw.text((tag_x + 10, tag_y + 5), b_lbl, font=FONTS.get(20, 800), fill=self.EMERALD)
 
             if show_sell:
                 sx = _x_px(exit_idx)
@@ -1017,8 +1095,9 @@ class DarkQuantVisualEngine:
                 tag_y = py0 + 8
                 if sy - 20 > tag_y + 36:
                     cdraw.line([(sx, tag_y + 34), (sx, sy - 20)], fill=(255, 209, 102, 190), width=2)
+                s_lbl = f"종가 {int(sell_px):,}" if self.is_surge else f"매도 {int(sell_px):,}"
                 cdraw.rounded_rectangle([tag_x, tag_y, tag_x + 178, tag_y + 34], radius=8, fill=(48, 34, 8, 240), outline=self.GOLD + (230,), width=2)
-                cdraw.text((tag_x + 10, tag_y + 5), f"매도 {int(sell_px):,}", font=FONTS.get(20, 800), fill=self.GOLD)
+                cdraw.text((tag_x + 10, tag_y + 5), s_lbl, font=FONTS.get(20, 800), fill=self.GOLD)
 
             if len(self._chart_cache) > 160:
                 self._chart_cache.clear()
@@ -1035,6 +1114,53 @@ class DarkQuantVisualEngine:
         draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=22, fill=self.PAPER_BG, outline=(203, 213, 225, 255), width=2)
         # Sawtooth thermal header accent bar
         draw.rounded_rectangle([rx0 + 2, ry0 + 2, rx1 - 2, ry0 + 50], radius=20, fill=(15, 23, 42, 255))
+        if self.is_surge:
+            sup_mult = float(self.sm.get("hero_supply_mult") or 1.0)
+            draw.text((rx0 + 28, ry0 + 10), f"AI 유망주 카드 · {self.tr.get('ticker_name', '')} ({sell_reason})", font=FONTS.get(25, 800), fill=self.CYAN)
+            sr_txt = f"수급 {sup_mult:.1f}배"
+            sr_f = FONTS.get(20, 700)
+            sr_w = int(draw.textlength(sr_txt, font=sr_f))
+            draw.text((rx1 - sr_w - 28, ry0 + 13), sr_txt, font=sr_f, fill=self.GOLD)
+
+            if t_s >= buy_t - 0.18:
+                b_alpha = int(255 * _clamp01((t_s - (buy_t - 0.18)) / 0.28))
+                gj_px = int(self.sm.get("hero_gijun") or buy_px)
+                sy_px = int(self.sm.get("hero_seryek") or gj_px)
+                draw.text((rx0 + 32, ry0 + 68), "돌파 기준선", font=FONTS.get(27, 800), fill=(5, 150, 105, b_alpha))
+                draw.text((rx0 + 220, ry0 + 68), f"세력선 {sy_px:,}원", font=FONTS.get(24, 700), fill=(51, 65, 85, b_alpha))
+                gj_str = f"{gj_px:,}원"
+                gj_f = FONTS.get(30, 900)
+                gj_w = int(draw.textlength(gj_str, font=gj_f))
+                draw.text((rx1 - 28 - gj_w, ry0 + 66), gj_str, font=gj_f, fill=(15, 23, 42, b_alpha))
+
+            if t_s >= sell_t - 0.18:
+                s_alpha = int(255 * _clamp01((t_s - (sell_t - 0.18)) / 0.28))
+                tv_eok = float(self.sm.get("hero_tv_eok") or 0.0)
+                tv_r = float(self.sm.get("hero_tv_ratio") or 1.0)
+                draw.text((rx0 + 32, ry0 + 124), "오늘 마감", font=FONTS.get(27, 800), fill=(217, 119, 6, s_alpha))
+                draw.text((rx0 + 220, ry0 + 124), f"{tv_eok:.0f}억 ({tv_r:.1f}x)", font=FONTS.get(24, 700), fill=(51, 65, 85, s_alpha))
+                cl_str = f"{int(sell_px):,}원 ({'+' if ret_pct >= 0 else ''}{ret_pct:.2f}%)"
+                cl_f = FONTS.get(28, 900)
+                cl_w = int(draw.textlength(cl_str, font=cl_f))
+                draw.text((rx1 - 28 - cl_w, ry0 + 122), cl_str, font=cl_f, fill=(185, 28, 28, s_alpha))
+
+            for dx in range(rx0 + 28, rx1 - 28, 18):
+                draw.line([(dx, ry0 + 180), (min(dx + 10, rx1 - 28), ry0 + 180)], fill=(148, 163, 184, 210), width=2)
+
+            if t_s >= stamp_t - 0.2:
+                sp = _ease_out_back(_clamp01((t_s - (stamp_t - 0.2)) / 0.35))
+                stop_px = int(self.sm.get("hero_stop_2_5") or round(sell_px * 0.975))
+                hero_sc = float(self.sm.get("hero_score") or 70.0)
+                draw.text((rx0 + 32, ry0 + 208), "손절(-2.5%)", font=FONTS.get(28, 800), fill=self.INK_DARK)
+                draw.text((rx0 + 32, ry0 + 254), f"{stop_px:,}원", font=FONTS.get(32, 900), fill=(185, 28, 28))
+                draw.rounded_rectangle([rx0 + 300, ry0 + 200, rx1 - 28, ry0 + 308], radius=18, fill=(5, 150, 105, int(245 * sp)))
+                s_str = f"{hero_sc:.1f}점 PRIME"
+                rf = FONTS.get(46, 900)
+                rb = draw.textbbox((0, 0), s_str, font=rf)
+                px_mid = (rx0 + 300 + rx1 - 28) // 2
+                draw.text((px_mid - (rb[2] - rb[0]) // 2, ry0 + 224), s_str, font=rf, fill=self.TEXT_WHITE)
+            return
+
         draw.text((rx0 + 28, ry0 + 10), f"매매 영수증 · {self.tr.get('ticker_name', '카페24')} ({self.tr.get('mode', 'DRY_RUN')})", font=FONTS.get(25, 800), fill=self.CYAN)
         sr_txt = f"청산: {sell_reason}"
         sr_f = FONTS.get(20, 700)
@@ -1073,6 +1199,68 @@ class DarkQuantVisualEngine:
             draw.text((px_mid - (rb[2] - rb[0]) // 2, ry0 + 218), r_str, font=rf, fill=self.TEXT_WHITE)
 
     def _render_beat_4(self, draw: ImageDraw.ImageDraw, t_s: float, beat: Dict[str, Any], prog: float) -> None:
+        if self.is_surge:
+            next_lbl = str(self.sm.get("next_date_label") or "익일")
+            top5 = list(self.sm.get("core_top5") or [])[:5]
+            caution_txt = str(beat.get("screen_labels", {}).get("caution_line") or self.sm.get("caution_line") or "손절 -2.5% 원칙 준수")
+            draw.text((66, 224), f"내일({next_lbl}) 급등유망주 TOP 5", font=FONTS.get(38, 800), fill=self.TEXT_WHITE)
+            draw.rounded_rectangle([690, 222, self.SAFE_RIGHT_LO, 270], radius=14, fill=(10, 48, 36, 230), outline=self.EMERALD + (210,), width=2)
+            bg_lbl = "비과열 우선"
+            bg_f = FONTS.get(23, 800)
+            bg_bb = draw.textbbox((0, 0), bg_lbl, font=bg_f)
+            draw.text(((690 + self.SAFE_RIGHT_LO) // 2 - (bg_bb[2] - bg_bb[0]) // 2, 233), bg_lbl, font=bg_f, fill=self.EMERALD)
+
+            for i, p in enumerate(top5):
+                reveal = _clamp01((prog - i * 0.10) / 0.16)
+                if reveal <= 0.02:
+                    continue
+                y0 = 288 + i * 130 + int((1.0 - reveal) * 18)
+                y1 = y0 + 114
+                rank_n = int(p.get("rank", i + 1))
+                r_col = self.GOLD if rank_n == 1 else (self.EMERALD if rank_n <= 3 else self.CYAN)
+                draw.rounded_rectangle([56, y0, self.SAFE_RIGHT_LO, y1], radius=20, fill=self.CARD_BG, outline=(r_col + (210,) if rank_n <= 3 else self.CARD_BORDER), width=2 if rank_n > 1 else 3)
+
+                # Rank pill
+                draw.rounded_rectangle([72, y0 + 22, 134, y0 + 92], radius=14, fill=r_col)
+                rk_s = f"{rank_n}"
+                rkf = FONTS.get(34, 900)
+                rkb = draw.textbbox((0, 0), rk_s, font=rkf)
+                draw.text((103 - (rkb[2] - rkb[0]) // 2, y0 + 36), rk_s, font=rkf, fill=self.INK_DARK)
+
+                # Ticker + daily pct + tag
+                nm_s = str(p.get("name", ""))
+                close_v = int(p.get("close", 0))
+                ret_v = float(p.get("day_ret_pct", 0.0))
+                stop_v = int(p.get("ref_stop_2_5pct", 0))
+                tag_s = str(p.get("tag_short", ""))
+                draw.text((152, y0 + 18), f"{nm_s}", font=FONTS.get(30, 900), fill=self.TEXT_WHITE)
+                ret_col = self.CORAL if ret_v >= 0 else self.BLUE
+                meta_f = FONTS.get(20, 600)
+                meta_s = f"{close_v:,}원 ({'+' if ret_v >= 0 else ''}{ret_v:.2f}%) · {tag_s}"
+                while len(meta_s) > 12 and draw.textlength(meta_s, font=meta_f) > 560:
+                    meta_s = meta_s[:-2] + "…"
+                draw.text((152, y0 + 62), meta_s, font=meta_f, fill=ret_col if rank_n == 1 else self.TEXT_MUTED)
+
+                # Score badge + stop price
+                draw.rounded_rectangle([736, y0 + 14, 894, y0 + 66], radius=14, fill=(10, 48, 36, 240), outline=r_col + (220,), width=2)
+                sc_s = f"{float(p.get('surge_score', 0.0)):.1f}점"
+                scf = FONTS.get(26, 900)
+                scb = draw.textbbox((0, 0), sc_s, font=scf)
+                draw.text((815 - (scb[2] - scb[0]) // 2, y0 + 24), sc_s, font=scf, fill=r_col)
+                draw.text((742, y0 + 74), f"손절 {stop_v:,}", font=FONTS.get(19, 700), fill=self.TEXT_MUTED)
+
+            # Bottom caution bar (y: 952..1096)
+            draw.rounded_rectangle([56, 952, self.SAFE_RIGHT_LO, 1096], radius=22, fill=(44, 28, 12, 238), outline=self.GOLD + (225,), width=2)
+            draw.text((88, 972), "RISK GUARD · 상한가(+15%+) 추격 자제 원칙", font=FONTS.get(25, 800), fill=self.GOLD)
+            caut_f = FONTS.get(23, 700)
+            for cf_sz in (23, 21, 19):
+                tf = FONTS.get(cf_sz, 700)
+                if draw.textlength(caution_txt, font=tf) <= 796:
+                    caut_f = tf
+                    break
+            draw.text((88, 1024), caution_txt, font=caut_f, fill=self.TEXT_WHITE)
+            return
+
         evs = beat.get("events", {})
         shake_t = float(evs.get("MISSED_SHAKE", float(beat["start"]) + 0.3))
         lock_t = float(evs.get("PATCH_LOCK", float(beat["start"]) + 3.8))
@@ -1137,19 +1325,19 @@ class DarkQuantVisualEngine:
         b_l1 = draw.textbbox((0, 0), l1, font=f_l1)
         draw.text((cx_mid - (b_l1[2] - b_l1[0]) // 2, 332), l1, font=f_l1, fill=self.TEXT_WHITE)
 
-        l2 = "패치된 시스템 첫 실전 가동"
+        l2 = "TOP 5 시초 수급 · 눌림 실시간 추적" if self.is_surge else "패치된 시스템 첫 실전 가동"
         f_l2 = FONTS.get(36, 700)
         b_l2 = draw.textbbox((0, 0), l2, font=f_l2)
         draw.text((cx_mid - (b_l2[2] - b_l2[0]) // 2, 422), l2, font=f_l2, fill=self.CYAN)
 
         # Reveal banner inside card
         draw.rounded_rectangle([106, 510, 862, 682], radius=22, fill=(12, 46, 36, 245), outline=self.EMERALD + (240,), width=3)
-        l3 = "내일 오후 4시"
+        l3 = "내일 장 마감 후" if self.is_surge else "내일 오후 4시"
         f_l3 = FONTS.get(54, 900)
         b_l3 = draw.textbbox((0, 0), l3, font=f_l3)
         draw.text((cx_mid - (b_l3[2] - b_l3[0]) // 2, 534), l3, font=f_l3, fill=self.EMERALD)
 
-        l4 = "진짜 첫 매매 영수증 공개!"
+        l4 = "TOP 5 검증 결과 바로 공개!" if self.is_surge else "진짜 첫 매매 영수증 공개!"
         f_l4 = FONTS.get(34, 800)
         b_l4 = draw.textbbox((0, 0), l4, font=f_l4)
         draw.text((cx_mid - (b_l4[2] - b_l4[0]) // 2, 612), l4, font=f_l4, fill=self.TEXT_WHITE)

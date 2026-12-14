@@ -99,10 +99,26 @@ def _int_to_native_korean(n: int) -> str:
 
 
 def normalize_ticker_tts(name: str) -> str:
-    """'카페24' -> '카페 이십사' 등 브랜드 끝 숫자 발음 자연화(공백 분리)."""
+    """'카페24' -> '카페 이십사', 'LIG아큐버' -> '엘아이지 아큐버' 등 TTS 발음 자연화."""
     s = str(name or "").strip()
     if s == "카페24":
         return "카페 이십사"
+    acronym_map = {
+        "POSCO": "포스코 ",
+        "LIG": "엘아이지 ",
+        "SK": "에스케이 ",
+        "LG": "엘지 ",
+        "HD": "에이치디 ",
+        "DB": "디비 ",
+        "GS": "지에스 ",
+        "CJ": "씨제이 ",
+        "KT": "케이티 ",
+        "LS": "엘에스 ",
+    }
+    for k, v in acronym_map.items():
+        if s.upper().startswith(k):
+            s = v + s[len(k):].lstrip()
+            break
     m = re.match(r"^(.*?)(\d+)$", s)
     if m and int(m.group(2)) < 1000:
         return f"{m.group(1)} {_int_to_sino_korean(int(m.group(2)))}".strip()
@@ -759,6 +775,457 @@ def _pair_trades_from_jsonl(jsonl_path: str) -> List[Dict[str, Any]]:
     return closed
 
 
+def _next_krx_date_label(as_of_date: str) -> str:
+    from datetime import timedelta
+    td = (as_of_date or datetime.now().strftime("%Y%m%d")).replace("-", "")[:8]
+    try:
+        dt = datetime.strptime(td, "%Y%m%d") + timedelta(days=1)
+        while dt.weekday() >= 5:
+            dt += timedelta(days=1)
+        return f"{dt.month}/{dt.day}"
+    except Exception:
+        return "익일"
+
+
+def _load_daily_chart_for_surge(
+    code: str,
+    as_of_date: str,
+    fallback_close: float = 0.0,
+    fallback_gijun: float = 0.0,
+    api: Any = None,
+) -> Dict[str, Any]:
+    """일봉 60봉(종가·5일선·기준선·돌파/종가 마커)을 차트 렌더 포맷으로 변환합니다."""
+    cc = normalize_code(code)
+    df = pd.DataFrame()
+    for p, reader in (
+        (os.path.join(DEFAULT_TMP_DIR, "backtest_5m_100_cache", f"{cc}_1d.pkl"), pd.read_pickle),
+        (os.path.join(DEFAULT_TMP_DIR, "backtest_100_cache", f"{cc}_daily.csv"), lambda path: pd.read_csv(path, dtype={"date": str})),
+    ):
+        if os.path.exists(p):
+            try:
+                cand = reader(p)
+                if isinstance(cand, pd.DataFrame) and not cand.empty and "date" in cand.columns:
+                    max_d = str(cand["date"].astype(str).str.replace("-", "", regex=False).str[:8].max())
+                    if max_d >= as_of_date:
+                        df = cand
+                        break
+            except Exception:
+                pass
+
+    if df.empty and api is not False:
+        try:
+            real_api = api
+            if real_api is None:
+                import importlib.util
+                real_dir = os.path.join(PROJECT_ROOT, "real trading")
+                mv_dir = os.path.join(PROJECT_ROOT, "MovingAveragelineTraid", "execution")
+                for p in (PROJECT_ROOT, CURRENT_DIR, mv_dir, real_dir):
+                    if os.path.exists(p) and p not in sys.path:
+                        sys.path.insert(0, p)
+                cfg_p = os.path.join(real_dir, "config.py")
+                if os.path.exists(cfg_p) and "config" not in sys.modules:
+                    sp = importlib.util.spec_from_file_location("config", cfg_p)
+                    md = importlib.util.module_from_spec(sp)
+                    sys.modules["config"] = md
+                    sp.loader.exec_module(md)
+                from real_api_adapter import RealAPIAdapter
+                real_api = RealAPIAdapter()
+            if real_api is not None and hasattr(real_api, "get_daily_candles"):
+                df = real_api.get_daily_candles(cc)
+        except Exception:
+            df = pd.DataFrame()
+
+    if df is not None and not df.empty and len(df) >= 25:
+        from execution.indicators import calculate_theme_gijun_line
+        d = df.copy()
+        d.columns = [str(c).lower() for c in d.columns]
+        if "date" in d.columns:
+            d["date"] = d["date"].astype(str).str.replace("-", "", regex=False).str.replace("/", "", regex=False).str[:8]
+            d = d[d["date"] <= as_of_date].sort_values("date").drop_duplicates("date").reset_index(drop=True)
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in d.columns:
+                d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        if len(d) >= 25:
+            d = calculate_theme_gijun_line(d, p_fast=5, p_mid=20, p_slow=60)
+            win = d.tail(60).reset_index(drop=True)
+            bars: List[Dict[str, Any]] = []
+            entry_idx = max(0, len(win) - 2)
+            for idx, r in win.iterrows():
+                dt_s = str(r.get("date") or "")
+                t_lbl = f"{dt_s[4:6]}/{dt_s[6:8]}" if len(dt_s) >= 8 else f"{idx + 1}"
+                s5 = float(r["sma5"]) if pd.notna(r.get("sma5")) else None
+                gj = float(r["theme_gijun"]) if pd.notna(r.get("theme_gijun")) else None
+                bars.append({
+                    "time": t_lbl,
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r.get("volume") or 0.0),
+                    "sma10": round(s5, 2) if s5 and s5 > 0 else None,
+                    "sma60": round(gj, 2) if gj and gj > 0 else None,
+                })
+                if idx >= 1 and gj and gj > 0:
+                    prev_gj = win.loc[idx - 1, "theme_gijun"]
+                    if pd.notna(prev_gj) and float(prev_gj) > 0:
+                        if float(win.loc[idx - 1, "close"]) <= float(prev_gj) and float(r["close"]) > gj:
+                            entry_idx = idx
+            return {
+                "code": cc,
+                "bars": bars,
+                "entry_bar_idx": int(entry_idx),
+                "exit_bar_idx": len(bars) - 1,
+                "peak_bar_idx": len(bars) - 1,
+                "peak_price": float(win["high"].max()),
+                "total_0b_ticks": 0,
+                "total_0d": 0,
+                "max_gangdo": 0.0,
+            }
+
+    c_px = float(fallback_close or 10000.0)
+    g_px = float(fallback_gijun or c_px * 0.92)
+    bars = [
+        {"time": "기준", "open": g_px * 0.99, "high": g_px * 1.01, "low": g_px * 0.98, "close": g_px, "volume": 1000.0, "sma10": g_px, "sma60": g_px},
+        {"time": "오늘", "open": g_px, "high": c_px * 1.01, "low": g_px * 0.99, "close": c_px, "volume": 3000.0, "sma10": c_px * 0.97, "sma60": g_px},
+    ]
+    return {
+        "code": cc,
+        "bars": bars,
+        "entry_bar_idx": 0,
+        "exit_bar_idx": 1,
+        "peak_bar_idx": 1,
+        "peak_price": c_px,
+        "total_0b_ticks": 0,
+        "total_0d": 0,
+        "max_gangdo": 0.0,
+    }
+
+
+def build_tomorrow_surge_receipt(
+    target_date: Optional[str] = None,
+    picks_json: Optional[str] = None,
+    out_path: Optional[str] = None,
+    also_latest: bool = False,
+    top_n: int = 5,
+    api: Any = None,
+) -> Dict[str, Any]:
+    """내일의 급등유망주(tomorrow_surge_picks JSON) 기반 45초 5-Beat 쇼츠 페이로드·대본·자막을 생성합니다."""
+    td = (target_date or datetime.now().strftime("%Y%m%d")).replace("-", "")[:8]
+    src_path = picks_json or os.path.join(DEFAULT_TMP_DIR, f"tomorrow_surge_picks_{td}.json")
+    if not os.path.exists(src_path):
+        latest_fallback = os.path.join(DEFAULT_TMP_DIR, "tomorrow_surge_picks_latest.json")
+        if os.path.exists(latest_fallback):
+            src_path = latest_fallback
+        else:
+            raise FileNotFoundError(f"내일의 급등유망주 JSON을 찾을 수 없습니다: {src_path}")
+
+    with open(src_path, "r", encoding="utf-8") as fp:
+        picks_data = json.load(fp)
+
+    as_of = str(picks_data.get("as_of_date") or td).replace("-", "")[:8]
+    next_lbl = _next_krx_date_label(as_of)
+    all_ranked = list(picks_data.get("all_ranked") or picks_data.get("top_picks") or [])
+    if not all_ranked:
+        raise RuntimeError(f"후보 종목이 비어 있습니다: {src_path}")
+
+    non_overheat = [r for r in all_ranked if not bool(r.get("overheat_warning", False))]
+    overheat_list = [r for r in all_ranked if bool(r.get("overheat_warning", False))]
+
+    core_top5: List[Dict[str, Any]] = list(non_overheat[:top_n])
+    if len(core_top5) < top_n:
+        used_c = {str(x.get("code")) for x in core_top5}
+        for r in all_ranked:
+            if str(r.get("code")) not in used_c:
+                core_top5.append(r)
+                used_c.add(str(r.get("code")))
+            if len(core_top5) >= top_n:
+                break
+
+    hero = core_top5[0]
+    hero_cc = normalize_code(hero.get("code", ""))
+    hero_nm = str(hero.get("name") or hero_cc)
+    hero_nm_tts = normalize_ticker_tts(hero_nm)
+    hero_sc = float(hero.get("surge_score") or 0.0)
+    hero_px = int(round(float(hero.get("close") or 0.0)))
+    hero_ret = float(hero.get("day_ret_pct") or 0.0)
+    hero_tv = float(hero.get("tv_eok") or 0.0)
+    hero_tv_ratio = float(hero.get("tv_ratio") or 1.0)
+    hero_gj = int(round(float(hero.get("gijun") or 0.0)))
+    hero_sy = int(round(float(hero.get("seryek") or 0.0)))
+    hero_gh = int(round(float(hero.get("gate_high") or 0.0)))
+    hero_stop = int(round(float(hero.get("ref_stop_2_5pct") or round(hero_px * 0.975))))
+    hero_d5 = str(hero.get("d5_tier") or "NONE")
+    hero_supply_mult = float(hero.get("supply_mult") or 1.0)
+    eval_cnt = int(picks_data.get("evaluated_count") or len(all_ranked))
+
+    # TOP 2~5 이름/점수 정리
+    formatted_top5 = []
+    for idx, row in enumerate(core_top5, 1):
+        rs = [str(x) for x in (row.get("reasons") or [])]
+        tag_short = " · ".join(rs[:2]) if rs else str(row.get("d5_tier") or "")
+        if len(tag_short) > 20:
+            tag_short = tag_short[:19] + "…"
+        formatted_top5.append({
+            "rank": idx,
+            "code": normalize_code(row.get("code", "")),
+            "name": str(row.get("name") or row.get("code")),
+            "surge_score": round(float(row.get("surge_score") or 0.0), 1),
+            "close": int(round(float(row.get("close") or 0.0))),
+            "day_ret_pct": round(float(row.get("day_ret_pct") or 0.0), 2),
+            "tv_eok": round(float(row.get("tv_eok") or 0.0), 1),
+            "tv_ratio": round(float(row.get("tv_ratio") or 0.0), 1),
+            "gijun": int(round(float(row.get("gijun") or 0.0))),
+            "seryek": int(round(float(row.get("seryek") or 0.0))),
+            "gate_high": int(round(float(row.get("gate_high") or 0.0))),
+            "ref_stop_2_5pct": int(round(float(row.get("ref_stop_2_5pct") or 0))),
+            "d5_tier": str(row.get("d5_tier") or "NONE"),
+            "max_rvp": float(row.get("max_rvp") or 0.0),
+            "tag_short": tag_short,
+        })
+
+    p2 = formatted_top5[1] if len(formatted_top5) >= 2 else formatted_top5[0]
+    p3 = formatted_top5[2] if len(formatted_top5) >= 3 else p2
+    p4 = formatted_top5[3] if len(formatted_top5) >= 4 else p3
+    p5 = formatted_top5[4] if len(formatted_top5) >= 5 else p4
+
+    max_rvp_all = max([float(r.get("max_rvp") or 0.0) for r in core_top5] or [0.0])
+    overheat_names = [str(r.get("name") or r.get("code")) for r in overheat_list[:3]]
+    overheat_line = (
+        f"과열주의(+15%+): {', '.join(overheat_names)} · -2.5% 손절"
+        if overheat_names
+        else "전 종목 -2.5% 손절라인 기계적 준수"
+    )
+
+    chart_data = _load_daily_chart_for_surge(
+        hero_cc,
+        as_of_date=as_of,
+        fallback_close=float(hero_px),
+        fallback_gijun=float(hero_gj),
+        api=api,
+    )
+
+    ret_sign = "+" if hero_ret >= 0 else ""
+    hero_sc_tts = normalize_float_tts(hero_sc, 1)
+    hero_ret_tts = normalize_float_tts(hero_ret, 2)
+    hero_tv_mult_tts = normalize_float_tts(max(1.0, hero_tv_ratio), 1)
+
+    p2_tts = normalize_ticker_tts(p2["name"])
+    p3_tts = normalize_ticker_tts(p3["name"])
+    p4_tts = normalize_ticker_tts(p4["name"])
+    p5_tts = normalize_ticker_tts(p5["name"])
+
+    theme_tag = next((str(x) for x in (hero.get("reasons") or []) if "테마(" in str(x)), hero_d5)
+    next_month, next_day = (next_lbl.split("/", 1) + [""])[:2] if "/" in next_lbl else ("내", "일")
+    next_lbl_tts = (
+        f"{_int_to_sino_korean(int(next_month))}월 {_int_to_sino_korean(int(next_day))}일"
+        if next_month.isdigit() and next_day.isdigit()
+        else "내일"
+    )
+
+    beats = [
+        {
+            "id": "B1",
+            "name": "후킹",
+            "target_budget": 4.8,
+            "gap_after": 0.22,
+            "tts_text": (
+                f"오만 육천 개 데이터와 조건검색을 전부 돌려, "
+                f"{next_lbl_tts} 급등 확률 일 위 종목 {hero_nm_tts}, 뽑았습니다."
+            ),
+            "clauses": [
+                {"display": f"5.6만 일봉 · 조건검색 검증\n{next_lbl} 급등유망주 TOP 5", "highlight": "급등유망주", "tts_words": 7},
+                {"display": f"1위 확정: {hero_nm}\n종합 {hero_sc:.1f}점 PRIME", "highlight": hero_nm, "tts_words": 6, "event": "TICKER_REVEAL"},
+            ],
+            "screen_labels": {
+                "headline": f"{eval_cnt}개 중 TOP 5 압축",
+                "subline": f"{next_lbl} 1순위: {hero_nm} ({hero_sc:.1f}점)",
+            },
+        },
+        {
+            "id": "B2",
+            "name": "실증 검증 근거",
+            "target_budget": 10.6,
+            "gap_after": 0.22,
+            "tts_text": (
+                "백이십육 종목 백테스트에서 일봉 수급폭발과 기준선 돌파는 다음 날 칠 퍼센트 이상 급등 확률이 두 배 넘게 높았고, "
+                "장중 조건검색 일 등 대장주는 오십 퍼센트를 기록했습니다."
+            ),
+            "clauses": [
+                {"display": "126종목 56,237거래일 검증\n수급폭발 익일 +7% 29.6%", "highlight": "29.6%", "tts_words": 10},
+                {"display": "기준/세력선 당일 첫 돌파\n익일 급등률 기준선 대비 2배+", "highlight": "2배+", "tts_words": 8, "event": "VOLUME_SPIKE"},
+                {"display": "조건검색 Top-1 대장주\n익일 +7% 적중률 50% 확인", "highlight": "50% 확인", "tts_words": 7, "event": "ORDERFLOW_SURGE"},
+            ],
+            "screen_labels": {
+                "headline": "실증 데이터 3중 검증 스코어",
+                "subline": f"1위 {hero_nm} ({hero_sc:.1f}점) · {theme_tag}",
+            },
+        },
+        {
+            "id": "B3",
+            "name": "1순위 차트·타점",
+            "target_budget": 11.4,
+            "gap_after": 0.22,
+            "tts_text": (
+                f"오늘 일 위 {hero_nm_tts}는 거래대금 {_int_to_sino_korean(int(round(hero_tv)))} 억 원, "
+                f"평소 {hero_tv_mult_tts} 배 수급과 함께 기준선 {_int_to_sino_korean(hero_gj)} 원을 돌파하며 "
+                f"{hero_ret_tts} 퍼센트 강세 마감했습니다."
+            ),
+            "clauses": [
+                {"display": f"1위 {hero_nm} 일봉 분석\n기준선 {hero_gj:,}원 돌파", "highlight": f"{hero_gj:,}원", "tts_words": 11, "event": "BUY_FILL"},
+                {"display": f"거래대금 {hero_tv:.0f}억 ({hero_tv_ratio:.1f}배)\n{ret_sign}{hero_ret:.2f}% 고가권 마감", "highlight": f"{ret_sign}{hero_ret:.2f}%", "tts_words": 6, "event": "SELL_FILL"},
+                {"display": f"종합 {hero_sc:.1f}점 PRIME 확정\n손절라인 -2.5% {hero_stop:,}원", "highlight": f"{hero_stop:,}원", "tts_words": 4, "event": "RECEIPT_STAMP"},
+            ],
+            "screen_labels": {
+                "headline": f"{hero_nm} ({hero_cc}) 기준선 돌파",
+                "score_txt": f"{hero_sc:.1f}점",
+            },
+        },
+        {
+            "id": "B4",
+            "name": "비과열 TOP 5 공개",
+            "target_budget": 11.2,
+            "gap_after": 0.22,
+            "tts_text": (
+                f"이어서 이 위 {p2_tts} {_int_to_sino_korean(int(round(p2['surge_score'])))} 점, "
+                f"삼 위 {p3_tts}, 사 위 {p4_tts}, 오 위 {p5_tts}까지 비과열 다섯 종목을 추렸습니다. "
+                "이미 급등한 상한가주는 추격을 피하고 마이너스 이점오 퍼센트 손절 원칙을 지킵니다."
+            ),
+            "clauses": [
+                {"display": f"#2 {p2['name']}({p2['surge_score']:.1f}) · #3 {p3['name']}({p3['surge_score']:.1f})", "highlight": p2["name"], "tts_words": 9},
+                {"display": f"#4 {p4['name']}({p4['surge_score']:.1f}) · #5 {p5['name']}({p5['surge_score']:.1f})", "highlight": p4["name"], "tts_words": 6, "event": "MISSED_SHAKE"},
+                {"display": "상한가 과열주 추격 자제\n손절 -2.5% 원칙 엄수", "highlight": "-2.5% 원칙", "tts_words": 10, "event": "PATCH_LOCK"},
+            ],
+            "screen_labels": {
+                "headline": f"내일({next_lbl}) 공략 비과열 TOP 5",
+                "caution_line": overheat_line,
+            },
+        },
+        {
+            "id": "B5",
+            "name": "내일 예고·CTA",
+            "target_budget": 5.8,
+            "gap_after": 0.35,
+            "tts_text": (
+                "내일 아침 아홉 시 장이 열리면 이 다섯 종목이 얼마나 오르는지, "
+                "내일 장 마감 후 결과 영수증으로 바로 검증해 드립니다."
+            ),
+            "clauses": [
+                {"display": "내일 아침 9시 정규장 개장\nTOP 5 실시간 수급 추적", "highlight": "TOP 5", "tts_words": 9},
+                {"display": "내일 장 마감 후 결과 공개\n구독하고 확인하세요", "highlight": "구독", "tts_words": 7, "event": "CTA_DROP"},
+            ],
+            "screen_labels": {
+                "headline": f"내일({next_lbl}) 결과 검증 공개",
+                "cta": "구독하고 결과 보기",
+            },
+        },
+    ]
+
+    title = f"5.6만일 검증 끝! 내일({next_lbl}) 급등유망주 1위 {hero_nm}({hero_sc:.0f}점) · 비과열 TOP 5 #Shorts"
+    if len(title) > 95:
+        title = f"내일({next_lbl}) 급등유망주 TOP 5 | 1위 {hero_nm} {hero_sc:.1f}점 · 실증 수급폭발 #Shorts"
+    if len(title) > 95:
+        title = title[:87].rstrip() + " #Shorts"
+
+    top5_lines = "\n".join(
+        f"• {p['rank']}위 {p['name']}({p['code']}) | {p['surge_score']:.1f}점 | 종가 {p['close']:,}원({p['day_ret_pct']:+.2f}%) | 손절(-2.5%) {p['ref_stop_2_5pct']:,}원"
+        for p in formatted_top5
+    )
+    overheat_desc = f"\n⚠️ 당일 +15%+ 급등 과열(추격주의): {', '.join(overheat_names)}" if overheat_names else ""
+    description = (
+        f"축적된 126종목 56,237거래일 백테스트 + Stage1(테마·업종RS) + 장중 조건검색(Traiding)·체결강도 Top5 이력을 통합 스코어링해 추린 내일({next_lbl}) 급등유망주 TOP 5입니다.\n\n"
+        f"[내일({next_lbl}) 비과열 핵심 TOP 5]\n{top5_lines}{overheat_desc}\n\n"
+        f"[실증 근거 요약]\n"
+        f"• 일봉 수급폭발 양봉: 익일 고가 +7% 적중률 29.6% (기준선 13.4% 대비 2.2배)\n"
+        f"• 기준/세력선 당일 첫 돌파(거래 1.8배+·고가마감 65%+): 익일 +7% 적중률 26.7%\n"
+        f"• 장중 조건검색 Top-1 대장주: 최근 실전 로그 익일 +7% 적중률 50.0%\n\n"
+        f"⚠️ 투자 유의사항: 본 영상은 파이썬 퀀트 시스템 개발 및 백테스트 기록 공유 목적이며 특정 종목의 매수·매도 추천이나 투자 권유가 아닙니다. 모든 매매 판단과 책임은 본인에게 있습니다.\n\n"
+        f"#내일의급등주 #급등유망주 #{hero_nm} #{p2['name']} #{p3['name']} #파이썬자동매매 #퀀트투자 #주식단타 #Shorts"
+    )
+    tags = [
+        "내일의급등주", "급등유망주", "주식유망주", hero_nm, hero_cc,
+        p2["name"], p3["name"], "파이썬자동매매", "주식자동매매봇",
+        "퀀트투자", "일봉5대선", "수급폭발", "키움API", "Shorts",
+    ]
+    pinned_comment = (
+        f"📌 [{as_of} 장후 스캔 → {next_lbl} 급등유망주 비과열 TOP 5]\n"
+        f"{top5_lines}\n"
+        f"{'⚠️ 추격주의(+15%+): ' + ', '.join(overheat_names) if overheat_names else ''}\n\n"
+        f"※ 개발·백테스트 기록 공유이며 투자 권유가 아닙니다. 손절라인(-2.5%) 기준으로 내일 장중 흐름을 추적해 보겠습니다!"
+    ).strip()
+
+    payload: Dict[str, Any] = {
+        "schema_version": "1.1",
+        "date": as_of,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "scenario": "TOMORROW_SURGE_PICKS",
+        "trade_receipt": {
+            "mode": "LIVE_SCAN",
+            "ticker_name": hero_nm,
+            "ticker_code": hero_cc,
+            "buy_time": f"기준선 {hero_gj:,}",
+            "sell_time": f"종가 {hero_px:,}",
+            "buy_price": hero_gj if hero_gj > 0 else hero_px,
+            "sell_price": hero_px,
+            "hold_duration": f"{hero_sc:.1f}점",
+            "return_pct": round(hero_ret, 2),
+            "sell_reason": hero_d5,
+        },
+        "funnel": {
+            "universe_count": eval_cnt,
+            "candidate_count": len(core_top5),
+            "rvp_pct": int(round(max_rvp_all if max_rvp_all > 0 else hero_tv_ratio * 100.0)),
+            "acc3_count": int(hero.get("cond_hits") or 0),
+            "signal_time": f"{as_of[4:6]}/{as_of[6:8]} 장마감",
+        },
+        "patch": {
+            "actual_krw": 0,
+            "replay_pct": round(hero_ret, 2),
+            "tick_pct_limit": "-2.5% 손절",
+            "loop_label": "매일 18:25 갱신",
+        },
+        "surge_meta": {
+            "as_of_date": as_of,
+            "next_date_label": next_lbl,
+            "evaluated_count": eval_cnt,
+            "stage1_codes": int(picks_data.get("stage1_codes") or 0),
+            "cond_log_codes": int(picks_data.get("cond_log_codes") or 0),
+            "backtest_stocks": 126,
+            "backtest_days": 56237,
+            "supply_hit7_pct": 29.6,
+            "top1_hit7_pct": 50.0,
+            "hero_score": round(hero_sc, 1),
+            "hero_tv_eok": round(hero_tv, 1),
+            "hero_tv_ratio": round(hero_tv_ratio, 1),
+            "hero_supply_mult": round(hero_supply_mult, 1),
+            "hero_gijun": hero_gj,
+            "hero_seryek": hero_sy,
+            "hero_gate_high": hero_gh,
+            "hero_stop_2_5": hero_stop,
+            "hero_theme_tag": theme_tag,
+            "core_top5": formatted_top5,
+            "overheat_names": overheat_names,
+            "caution_line": overheat_line,
+        },
+        "chart_series": chart_data,
+        "beats": beats,
+        "youtube": {
+            "title": title,
+            "description": description,
+            "tags": tags,
+            "categoryId": "28",
+            "defaultLanguage": "ko",
+            "pinned_comment": pinned_comment,
+        },
+    }
+
+    final_out = out_path or os.path.join(DEFAULT_TMP_DIR, f"tomorrow_surge_receipt_{as_of}.json")
+    _atomic_write_json(final_out, payload)
+    if also_latest:
+        _atomic_write_json(os.path.join(DEFAULT_TMP_DIR, "tomorrow_surge_receipt_today.json"), payload)
+    return payload
+
+
 def build_shorts_receipt(
     target_date: Optional[str] = None,
     receipt_json: Optional[str] = None,
@@ -767,7 +1234,16 @@ def build_shorts_receipt(
     tick_cache_dir: str = DEFAULT_TICK_CACHE_DIR,
     out_path: Optional[str] = None,
     also_latest: bool = False,
+    source: str = "trade",
+    picks_json: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if str(source or "trade").strip().lower() == "tomorrow-surge":
+        return build_tomorrow_surge_receipt(
+            target_date=target_date,
+            picks_json=picks_json,
+            out_path=out_path,
+            also_latest=also_latest,
+        )
     td = (target_date or datetime.now().strftime("%Y%m%d")).replace("-", "")[:8]
     log_path = os.path.join(log_dir, f"scalp_120t_{td}.log")
     jsonl_path = os.path.join(log_dir, f"scalp_120t_{td}.jsonl")
@@ -923,9 +1399,11 @@ def build_shorts_receipt(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="120틱 봇 매매 영수증 & 쇼츠 5-Beat 데이터 빌더")
+    parser = argparse.ArgumentParser(description="120틱 봇 매매 영수증 / 내일의 급등유망주 쇼츠 5-Beat 빌더")
     parser.add_argument("--date", type=str, default=None, help="대상 일자 YYYYMMDD")
+    parser.add_argument("--source", choices=("trade", "tomorrow-surge"), default="trade")
     parser.add_argument("--receipt-json", type=str, default=None, help="명시적 trade_receipt JSON 경로")
+    parser.add_argument("--picks-json", type=str, default=None, help="명시적 tomorrow_surge_picks JSON 경로")
     parser.add_argument("--state-path", type=str, default=DEFAULT_STATE_PATH)
     parser.add_argument("--log-dir", type=str, default=DEFAULT_LOG_DIR)
     parser.add_argument("--tick-cache-dir", type=str, default=DEFAULT_TICK_CACHE_DIR)
@@ -941,6 +1419,8 @@ def main() -> None:
         tick_cache_dir=args.tick_cache_dir,
         out_path=args.out,
         also_latest=bool(args.also_latest),
+        source=args.source,
+        picks_json=args.picks_json,
     )
     print(
         f"✅ [Shorts Receipt 생성] date={res['date']} | scenario={res['scenario']} | "

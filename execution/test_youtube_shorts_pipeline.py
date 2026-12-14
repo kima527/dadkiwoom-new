@@ -334,6 +334,89 @@ class TestRunShortsPipeline(unittest.TestCase):
             self.assertEqual(rc2, EXIT_AUTH_REQUIRED)
             self.assertEqual(res2["status"], "AUTH_REQUIRED")
 
+    def test_tomorrow_surge_shorts_e2e_no_tts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            picks_p = os.path.join(tmp, "tomorrow_surge_picks_20261214.json")
+            with open(picks_p, "w", encoding="utf-8") as fp:
+                json.dump({
+                    "as_of_date": "20261214",
+                    "evaluated_count": 213,
+                    "stage1_codes": 197,
+                    "cond_log_codes": 105,
+                    "top_picks": [
+                        {
+                            "code": "121600", "name": "나노신소재", "surge_score": 71.4,
+                            "overheat_warning": False, "close": 82700, "day_ret_pct": 14.07,
+                            "tv_eok": 338.7, "tv_ratio": 3.4, "supply_mult": 3.2,
+                            "gijun": 73500, "seryek": 74020, "gate_high": 84300,
+                            "ref_stop_2_5pct": 80600, "d5_tier": "C_PARTIAL",
+                            "cond_hits": 1, "max_rvp": 0.0,
+                            "reasons": ["기준선&세력선 당일첫돌파", "일봉수급폭발", "테마(AMOLED_소재)"],
+                        },
+                        {
+                            "code": "236200", "name": "슈프리마", "surge_score": 70.0,
+                            "overheat_warning": False, "close": 70000, "day_ret_pct": 9.03,
+                            "tv_eok": 89.6, "tv_ratio": 1.3, "supply_mult": 3.1,
+                            "gijun": 64600, "seryek": 65720, "gate_high": 54100,
+                            "ref_stop_2_5pct": 68200, "d5_tier": "S_TRIPLE_BREAK",
+                            "cond_hits": 1, "max_rvp": 1014.0,
+                            "reasons": ["일봉5대선 S_TRIPLE", "Top1대장주(9회)"],
+                        },
+                        {
+                            "code": "041460", "name": "한국전자인증", "surge_score": 63.0,
+                            "overheat_warning": True, "close": 6150, "day_ret_pct": 29.47,
+                            "tv_eok": 1909.9, "tv_ratio": 2.3, "supply_mult": 2.7,
+                            "gijun": 5250, "seryek": 3750, "gate_high": 3090,
+                            "ref_stop_2_5pct": 5990, "d5_tier": "S_TRIPLE_BREAK",
+                            "cond_hits": 1, "max_rvp": 0.0,
+                            "reasons": ["일봉5대선 S_TRIPLE", "당일급등연속(+29.5%)"],
+                        },
+                    ],
+                }, fp, ensure_ascii=False)
+
+            fake_chart = {
+                "code": "121600",
+                "bars": [
+                    {"time": f"12/{i+1:02d}", "open": 70000 + i * 500, "high": 71000 + i * 600, "low": 69500 + i * 400, "close": 70500 + i * 550, "volume": 10000, "sma10": 70200 + i * 450, "sma60": 73500}
+                    for i in range(20)
+                ],
+                "entry_bar_idx": 14,
+                "exit_bar_idx": 19,
+                "peak_bar_idx": 19,
+                "peak_price": 83000.0,
+                "total_0b_ticks": 0,
+                "total_0d": 0,
+                "max_gangdo": 0.0,
+            }
+
+            mock_req = MagicMock()
+            mock_req.next_chunk.return_value = (None, {"id": "yt_surge_01"})
+            mock_yt = MagicMock()
+            mock_yt.videos.return_value.insert.return_value = mock_req
+            mock_yt.commentThreads.return_value.insert.return_value.execute.return_value = {"id": "c_surge"}
+
+            with patch("execution.shorts_receipt_builder._load_daily_chart_for_surge", return_value=fake_chart), \
+                 patch("execution.upload_youtube_shorts.time.sleep", return_value=None):
+                rc, res = run_shorts_pipeline(
+                    target_date="20261214",
+                    source="tomorrow-surge",
+                    picks_json=picks_p,
+                    fps=4,
+                    no_tts=True,
+                    post_comment=True,
+                    lock_path=os.path.join(tmp, "surge.lock"),
+                    youtube_service=mock_yt,
+                    tmp_dir=tmp,
+                    work_dir=os.path.join(tmp, "ws"),
+                    last_upload_path=os.path.join(tmp, "last_surge.json"),
+                )
+            self.assertEqual(rc, EXIT_OK)
+            self.assertEqual(res["receipt"]["scenario"], "TOMORROW_SURGE_PICKS")
+            self.assertEqual(res["receipt"]["trade_receipt"]["ticker_name"], "나노신소재")
+            self.assertEqual(res["upload"]["video_id"], "yt_surge_01")
+            self.assertIn("내일(", res["receipt"]["youtube"]["title"])
+            self.assertIn("한국전자인증", res["receipt"]["youtube"]["pinned_comment"])
+
 
 if __name__ == "__main__":
     unittest.main()
