@@ -1010,12 +1010,14 @@ class TestDaily5LinesBot(unittest.TestCase):
                     "candidates": [
                         {
                             "code": "111111",
-                            "theme_score": 80.0,
+                            "stage1_score": 48.0,
+                            "theme_match": {"theme_score": 80.0, "krx_theme_nm": "조선_MRO"},
                             "sector_rs": {"passed": True, "rs_swing": 10.5, "inds_cd": "126", "inds_nm": "운송장비/부품"},
                         },
                         {
                             "code": "222222",
-                            "theme_score": 0.0,
+                            "stage1_score": 12.0,
+                            "theme_match": {"theme_score": 0.0},
                             "sector_rs": {"passed": False, "rs_swing": -3.2, "inds_cd": "027", "inds_nm": "금융"},
                         },
                     ],

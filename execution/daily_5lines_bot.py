@@ -1041,8 +1041,11 @@ class Daily5LinesBot:
                         cc = normalize_code(c_row.get("code", ""))
                         if not cc:
                             continue
-                        if c_row.get("theme_score") is not None:
-                            ctx["theme_by_code"][cc] = float(c_row.get("theme_score") or 0.0)
+                        raw_ts = c_row.get("theme_score")
+                        if raw_ts is None and isinstance(c_row.get("theme_match"), dict):
+                            raw_ts = c_row["theme_match"].get("theme_score")
+                        if raw_ts is not None:
+                            ctx["theme_by_code"][cc] = float(raw_ts or 0.0)
                         if isinstance(c_row.get("sector_rs"), dict):
                             ctx["sector_rs_by_code"][cc] = dict(c_row["sector_rs"])
                     s1_summary = s1_data.get("sector_rs_summary") or {}

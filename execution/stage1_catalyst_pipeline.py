@@ -505,6 +505,7 @@ def run_stage1_pipeline(
             "dart_filings": (df_info or {}).get("filings") or [],
             "dart_score": round(dart_score, 1),
             "theme_match": tm,
+            "theme_score": round(theme_score, 2),
             "sector_rs": sec_rs,
             "daily_5line": d5,
             "daily_5line_score": d5["score"],
