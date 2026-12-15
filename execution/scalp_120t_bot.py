@@ -911,13 +911,17 @@ class Scalp120tBot:
         require_flow_all_trades: bool = True,
         flow_min_rvp_60s: float = 100.0,
         chart_timeframe: str = "5m",
-        entry_formula: str = "5m_3pct_high_break",
+        entry_formula: str = "h60_vwap_m5_tema_gc",
         exit_mode: str = "auto",
         gate_tema_p1: int = 5,
         gate_tema_p2: int = 20,
         tema_turn_period: int = 90,
         max_gijun_gate_disp_pct: float = 2.0,
         m5_rest_ttl_sec: float = 30.0,
+        m60_rest_ttl_sec: float = 120.0,
+        h60_gc_lookback_bars: int = 5,
+        m5_gc_lookback_bars: int = 1,
+        enable_macro_gate_filter: Optional[bool] = None,
         blue_arrow_lookback_bars: int = 5,
         entry_signal_cutoff_time: Any = dtime(14, 30, 0),
     ) -> None:
@@ -1004,11 +1008,11 @@ class Scalp120tBot:
         self.flow_min_rvp_60s = float(flow_min_rvp_60s)
         tf_norm = str(chart_timeframe or "5m").strip().lower()
         self.chart_timeframe = "5m" if tf_norm in ("5m", "5min", "5분봉") else "120t"
-        default_formula = "5m_3pct_high_break" if self.chart_timeframe == "5m" else "tema_blue"
+        default_formula = "h60_vwap_m5_tema_gc" if self.chart_timeframe == "5m" else "tema_blue"
         self.entry_formula = str(entry_formula or default_formula).strip().lower()
         em_norm = str(exit_mode or "auto").strip().lower()
         if em_norm in ("", "auto"):
-            if self.chart_timeframe == "5m" and self.entry_formula == "5m_3pct_high_break":
+            if self.chart_timeframe == "5m" and self.entry_formula in ("h60_vwap_m5_tema_gc", "5m_3pct_high_break"):
                 self.exit_mode_config = "5m_tema10_60_dc"
             elif self.chart_timeframe == "5m" and self.entry_formula == "5m_gijun_tema":
                 self.exit_mode_config = "5m_gijun_cross"
@@ -1023,6 +1027,13 @@ class Scalp120tBot:
         self.tema_turn_period = max(2, int(tema_turn_period))
         self.max_gijun_gate_disp_pct = max(0.0, float(max_gijun_gate_disp_pct))
         self.m5_rest_ttl_sec = max(5.0, float(m5_rest_ttl_sec))
+        self.m60_rest_ttl_sec = max(15.0, float(m60_rest_ttl_sec))
+        self.h60_gc_lookback_bars = max(0, int(h60_gc_lookback_bars))
+        self.m5_gc_lookback_bars = max(0, int(m5_gc_lookback_bars))
+        if enable_macro_gate_filter is None:
+            self.enable_macro_gate_filter = bool(self.entry_formula != "h60_vwap_m5_tema_gc")
+        else:
+            self.enable_macro_gate_filter = bool(enable_macro_gate_filter)
         self.blue_arrow_lookback_bars = max(0, int(blue_arrow_lookback_bars))
         self.entry_signal_cutoff_time = parse_hhmm_time(entry_signal_cutoff_time, dtime(14, 30, 0))
 
@@ -1047,6 +1058,8 @@ class Scalp120tBot:
         self._ka10099_master_loaded: bool = False
         self._daily_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._daily_5line_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._m60_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
+        self._m30_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._m5_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._m2_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
         self._m1_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
@@ -2900,6 +2913,60 @@ class Scalp120tBot:
         return pd.DataFrame()
 
     @staticmethod
+    def _resample_to_60m_df(df_sub: Optional[pd.DataFrame]) -> pd.DataFrame:
+        """하위 분봉(30분/5분/1분) DataFrame을 60분봉 OHLCV DataFrame으로 리샘플링합니다."""
+        src = _normalize_candle_df(df_sub)
+        if src.empty or "close" not in src.columns:
+            return pd.DataFrame()
+        if not isinstance(src.index, pd.DatetimeIndex):
+            if "time" not in src.columns:
+                return pd.DataFrame()
+            src = src.copy()
+            src["_dt"] = pd.to_datetime(src["time"], errors="coerce")
+            src = src.dropna(subset=["_dt"]).set_index("_dt")
+        if src.empty:
+            return pd.DataFrame()
+        src = src.sort_index()
+        agg_spec: Dict[str, str] = {"close": "last"}
+        if "open" in src.columns:
+            agg_spec["open"] = "first"
+        if "high" in src.columns:
+            agg_spec["high"] = "max"
+        if "low" in src.columns:
+            agg_spec["low"] = "min"
+        if "volume" in src.columns:
+            agg_spec["volume"] = "sum"
+        res = src.resample("60min").agg(agg_spec).dropna(subset=["close"])
+        if res.empty:
+            return pd.DataFrame()
+        res = res.reset_index().rename(columns={"index": "time", "_dt": "time"})
+        if "time" not in res.columns:
+            res["time"] = res.iloc[:, 0]
+        res["time"] = pd.to_datetime(res["time"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        res["is_forming"] = False
+        return _normalize_candle_df(res)
+
+    def _get_60m_df(self, code: str, df_5m: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        """REST 60분봉(ka10080, TTL 120초)을 조회하고, 미지원/공백 시 30분·5분봉을 60분봉으로 폴백 리샘플링합니다."""
+        cc = normalize_code(code)
+        df_rest = pd.DataFrame()
+        if hasattr(self.api, "get_60m_candles"):
+            df_rest = self._get_cached_df(
+                self._m60_cache, cc, ttl_sec=self.m60_rest_ttl_sec, fetcher=self.api.get_60m_candles
+            )
+        if df_rest.empty and hasattr(self.api, "get_30m_candles"):
+            df_30m = self._get_cached_df(
+                self._m30_cache, cc, ttl_sec=self.m60_rest_ttl_sec, fetcher=self.api.get_30m_candles
+            )
+            if not df_30m.empty:
+                df_rest = self._resample_to_60m_df(df_30m)
+        if df_rest.empty:
+            src_5m = df_5m if (df_5m is not None and not _normalize_candle_df(df_5m).empty) else self._m5_cache.get(cc, (0.0, None))[1]
+            if src_5m is not None and not _normalize_candle_df(src_5m).empty:
+                df_rest = self._resample_to_60m_df(src_5m)
+        return df_rest
+
+    @staticmethod
     def _extract_5m_bucket_keys(df_work: pd.DataFrame, fallback_ymd: str = "") -> pd.Series:
         """5분봉 행별 고유 5분 버킷 식별키('YYYYMMDD_HHMM' 또는 'HHMM') 생성."""
         if df_work is None or df_work.empty:
@@ -3090,6 +3157,60 @@ class Scalp120tBot:
             return _normalize_candle_df(pd.DataFrame(local_bars))
         return pd.DataFrame()
 
+    @staticmethod
+    def _resample_to_60m_df(df_sub: Optional[pd.DataFrame]) -> pd.DataFrame:
+        """하위 분봉(30분/5분/1분) DataFrame을 60분봉 OHLCV DataFrame으로 리샘플링합니다."""
+        src = _normalize_candle_df(df_sub)
+        if src.empty or "close" not in src.columns:
+            return pd.DataFrame()
+        if not isinstance(src.index, pd.DatetimeIndex):
+            if "time" not in src.columns:
+                return pd.DataFrame()
+            src = src.copy()
+            src["_dt"] = pd.to_datetime(src["time"], errors="coerce")
+            src = src.dropna(subset=["_dt"]).set_index("_dt")
+        if src.empty:
+            return pd.DataFrame()
+        src = src.sort_index()
+        agg_spec: Dict[str, str] = {"close": "last"}
+        if "open" in src.columns:
+            agg_spec["open"] = "first"
+        if "high" in src.columns:
+            agg_spec["high"] = "max"
+        if "low" in src.columns:
+            agg_spec["low"] = "min"
+        if "volume" in src.columns:
+            agg_spec["volume"] = "sum"
+        res = src.resample("60min").agg(agg_spec).dropna(subset=["close"])
+        if res.empty:
+            return pd.DataFrame()
+        res = res.reset_index().rename(columns={"index": "time", "_dt": "time"})
+        if "time" not in res.columns:
+            res["time"] = res.iloc[:, 0]
+        res["time"] = pd.to_datetime(res["time"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        res["is_forming"] = False
+        return _normalize_candle_df(res)
+
+    def _get_60m_df(self, code: str, df_5m: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        """REST 60분봉(ka10080, TTL 120초)을 조회하고, 미지원/공백 시 30분·5분봉을 60분봉으로 폴백 리샘플링합니다."""
+        cc = normalize_code(code)
+        df_rest = pd.DataFrame()
+        if hasattr(self.api, "get_60m_candles"):
+            df_rest = self._get_cached_df(
+                self._m60_cache, cc, ttl_sec=self.m60_rest_ttl_sec, fetcher=self.api.get_60m_candles
+            )
+        if df_rest.empty and hasattr(self.api, "get_30m_candles"):
+            df_30m = self._get_cached_df(
+                self._m30_cache, cc, ttl_sec=self.m60_rest_ttl_sec, fetcher=self.api.get_30m_candles
+            )
+            if not df_30m.empty:
+                df_rest = self._resample_to_60m_df(df_30m)
+        if df_rest.empty:
+            src_5m = df_5m if (df_5m is not None and not _normalize_candle_df(df_5m).empty) else self._m5_cache.get(cc, (0.0, None))[1]
+            if src_5m is not None and not _normalize_candle_df(src_5m).empty:
+                df_rest = self._resample_to_60m_df(src_5m)
+        return df_rest
+
     def _get_daily_5line_eval(
         self,
         code: str,
@@ -3140,6 +3261,8 @@ class Scalp120tBot:
         self._last_tick_dedup.pop(cc, None)
         self._t120_cache.pop(cc, None)
         self._rest_120t_seeded.discard(cc)
+        self._m60_cache.pop(cc, None)
+        self._m30_cache.pop(cc, None)
         self._m5_cache.pop(cc, None)
         self._rest_5m_seeded.discard(cc)
         with self._strength_lock:
@@ -4037,6 +4160,213 @@ class Scalp120tBot:
         )
         return True, msg, gc_key, sma10_target
 
+    @classmethod
+    def _prepare_tema10_60_series(
+        cls,
+        df_raw: Optional[pd.DataFrame],
+        cur_px: float = 0.0,
+        now_dt: Optional[datetime] = None,
+        bucket_hours: bool = False,
+    ) -> Tuple[pd.DataFrame, Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]:
+        """5분봉/60분봉 공통 형성봉 현재가 반영 및 TEMA(10)·TEMA(60) 시계열 산출."""
+        df_work = _normalize_candle_df(df_raw)
+        if df_work.empty or "close" not in df_work.columns or len(df_work) < 62:
+            return pd.DataFrame(), None, None, None
+
+        df_work = df_work.copy()
+        if isinstance(df_work.index, pd.DatetimeIndex) and "time" not in df_work.columns:
+            df_work["time"] = df_work.index.strftime("%Y-%m-%d %H:%M:%S")
+        df_work = df_work.reset_index(drop=True)
+
+        if cur_px and float(cur_px) > 0:
+            c_px = float(cur_px)
+            handled_hourly = False
+            if bucket_hours and now_dt is not None and "time" in df_work.columns:
+                last_ts = pd.to_datetime(df_work["time"].iloc[-1], errors="coerce")
+                if pd.notna(last_ts):
+                    last_bucket = (last_ts.date(), int(last_ts.hour))
+                    now_bucket = (now_dt.date(), int(now_dt.hour))
+                    if last_bucket == now_bucket:
+                        df_work.iat[-1, df_work.columns.get_loc("close")] = c_px
+                        if "is_forming" in df_work.columns:
+                            df_work.iat[-1, df_work.columns.get_loc("is_forming")] = True
+                        handled_hourly = True
+                    elif last_bucket < now_bucket:
+                        synth = df_work.iloc[[-1]].copy()
+                        synth.iat[0, synth.columns.get_loc("close")] = c_px
+                        synth.iat[0, synth.columns.get_loc("time")] = now_dt.replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                        if "is_forming" in synth.columns:
+                            synth.iat[0, synth.columns.get_loc("is_forming")] = True
+                        else:
+                            synth["is_forming"] = True
+                        df_work = pd.concat([df_work, synth], ignore_index=True)
+                        handled_hourly = True
+                    else:
+                        handled_hourly = True
+
+            if not handled_hourly:
+                has_forming_col = "is_forming" in df_work.columns
+                last_is_closed = (
+                    has_forming_col
+                    and pd.notna(df_work["is_forming"].iloc[-1])
+                    and (not bool(df_work["is_forming"].iloc[-1]))
+                )
+                if last_is_closed:
+                    last_close = float(pd.to_numeric(pd.Series([df_work["close"].iloc[-1]]), errors="coerce").iloc[0] or 0.0)
+                    if abs(last_close - c_px) > 1e-9:
+                        synth = df_work.iloc[[-1]].copy()
+                        synth.iat[0, synth.columns.get_loc("close")] = c_px
+                        synth.iat[0, synth.columns.get_loc("is_forming")] = True
+                        df_work = pd.concat([df_work, synth], ignore_index=True)
+                else:
+                    df_work.iat[-1, df_work.columns.get_loc("close")] = c_px
+
+        close_num = pd.to_numeric(df_work["close"], errors="coerce")
+        valid_mask = close_num.notna() & (close_num > 0)
+        if int(valid_mask.sum()) < 62:
+            return pd.DataFrame(), None, None, None
+
+        df_work = df_work.loc[valid_mask].reset_index(drop=True)
+        close_s = close_num.loc[valid_mask].astype(float).reset_index(drop=True)
+        t10_s = calc_tema(close_s, 10)
+        t60_s = calc_tema(close_s, 60)
+        return df_work, close_s, t10_s, t60_s
+
+    @classmethod
+    def _find_recent_tema10_60_gc(
+        cls,
+        df_work: pd.DataFrame,
+        t10_s: pd.Series,
+        t60_s: pd.Series,
+        lookback_bars: int,
+        require_strict_above: bool = False,
+    ) -> Tuple[bool, Optional[int], str, float, float]:
+        """TEMA10 >= TEMA60 상태와 lookback_bars 이내 무이탈 골든크로스(CrossUp) 발생 여부를 판정."""
+        last_idx = len(t10_s) - 1
+        cur_t10 = float(t10_s.iloc[last_idx])
+        cur_t60 = float(t60_s.iloc[last_idx])
+        if not (np.isfinite(cur_t10) and np.isfinite(cur_t60)) or cur_t60 <= 0:
+            return False, None, "TEMA 계산 불가", cur_t10, cur_t60
+
+        is_aligned = (cur_t10 > cur_t60) if require_strict_above else (cur_t10 >= cur_t60)
+        if not is_aligned:
+            return False, None, f"T10({cur_t10:,.1f}) < T60({cur_t60:,.1f})", cur_t10, cur_t60
+
+        gc_idx: Optional[int] = None
+        max_back = max(0, int(lookback_bars))
+        for k in range(last_idx, max(0, last_idx - max_back - 1), -1):
+            k_10, k_60 = float(t10_s.iloc[k]), float(t60_s.iloc[k])
+            p_10, p_60 = float(t10_s.iloc[k - 1]), float(t60_s.iloc[k - 1])
+            if not (np.isfinite(k_10) and np.isfinite(k_60) and np.isfinite(p_10) and np.isfinite(p_60)) or p_60 <= 0:
+                break
+            if k_10 < k_60:
+                break
+            if (p_10 <= p_60 and k_10 > k_60) or (p_10 < p_60 and k_10 >= k_60):
+                gc_idx = k
+                break
+
+        if gc_idx is None:
+            return (
+                False,
+                None,
+                f"최근 {max_back}봉 이내 골든크로스 없음(T10:{cur_t10:,.1f}>=T60:{cur_t60:,.1f})",
+                cur_t10,
+                cur_t60,
+            )
+
+        bars_ago = last_idx - gc_idx
+        return True, bars_ago, "", cur_t10, cur_t60
+
+    @classmethod
+    def evaluate_60m_vwap_5m_tema_gc_entry(
+        cls,
+        df_60m: Optional[pd.DataFrame],
+        df_5m: Optional[pd.DataFrame],
+        vwap_val: float = 0.0,
+        current_price: Optional[float] = None,
+        df_1m: Optional[pd.DataFrame] = None,
+        now_dt: Optional[datetime] = None,
+        h60_lookback_bars: int = 5,
+        m5_lookback_bars: int = 1,
+    ) -> Tuple[bool, str, str, float]:
+        """
+        매수 진입 판정:
+          1) 60분봉 TEMA(10) >= TEMA(60) 유지 & 최근 h60_lookback_bars(기본 5봉) 이내 골든크로스
+          2) 현재가 > 당일 VWAP (VWAP 선 위 안착)
+          3) 5분봉 TEMA(10) × TEMA(60) 골든크로스(최근 m5_lookback_bars 기본 0~1봉) 발생
+        """
+        live_px = float(current_price) if (current_price is not None and float(current_price) > 0) else 0.0
+        if live_px <= 0:
+            df5_raw = _normalize_candle_df(df_5m)
+            if not df5_raw.empty and "close" in df5_raw.columns:
+                live_px = float(pd.to_numeric(df5_raw["close"].iloc[-1], errors="coerce") or 0.0)
+        if live_px <= 0:
+            df60_raw = _normalize_candle_df(df_60m)
+            if not df60_raw.empty and "close" in df60_raw.columns:
+                live_px = float(pd.to_numeric(df60_raw["close"].iloc[-1], errors="coerce") or 0.0)
+        if live_px <= 0:
+            return False, "현재가 데이터 미비", "", 0.0
+
+        # 1) 60분봉 테마10 >= 테마60 (5봉 이내 골든크로스)
+        df60_w, c60_s, t10_60, t60_60 = cls._prepare_tema10_60_series(
+            df_60m, cur_px=live_px, now_dt=now_dt, bucket_hours=True
+        )
+        if t10_60 is None or t60_60 is None:
+            n_60 = len(_normalize_candle_df(df_60m))
+            return False, f"60분봉 유효 봉 부족({n_60} < 62)", "", 0.0
+        ok_60, bars_60, fail_60, h60_t10, h60_t60 = cls._find_recent_tema10_60_gc(
+            df60_w, t10_60, t60_60, lookback_bars=h60_lookback_bars, require_strict_above=False
+        )
+        if not ok_60 or bars_60 is None:
+            return False, f"60분봉 테마10-60 조건 미충족({fail_60})", "", 0.0
+
+        # 2) VWAP 선 위 가격 확인
+        vw = float(vwap_val or 0.0)
+        if (not np.isfinite(vw) or vw <= 0.0) and df_1m is not None:
+            fallback_ymd = now_dt.strftime("%Y%m%d") if now_dt is not None else datetime.now().strftime("%Y%m%d")
+            _, vw = cls._extract_today_df1_and_vwap(df_1m, fallback_ymd)
+        if not np.isfinite(vw) or vw <= 0.0:
+            return False, "당일 VWAP 미산출", "", 0.0
+        if live_px <= vw:
+            return False, f"VWAP 하단({live_px:,.0f} <= VWAP:{vw:,.0f})", "", 0.0
+
+        # 3) 5분봉 테마10-60 골든크로스 시점 확인
+        df5_w, c5_s, t10_5, t60_5 = cls._prepare_tema10_60_series(
+            df_5m, cur_px=live_px, now_dt=now_dt, bucket_hours=False
+        )
+        if t10_5 is None or t60_5 is None or c5_s is None:
+            n_5 = len(_normalize_candle_df(df_5m))
+            return False, f"5분봉 유효 봉 부족({n_5} < 62)", "", 0.0
+        ok_5, bars_5, fail_5, m5_t10, m5_t60 = cls._find_recent_tema10_60_gc(
+            df5_w, t10_5, t60_5, lookback_bars=m5_lookback_bars, require_strict_above=True
+        )
+        if not ok_5 or bars_5 is None:
+            return False, f"5분봉 테마10-60 골든크로스 대기({fail_5})", "", 0.0
+
+        s10_val = float(c5_s.rolling(10).mean().iloc[-1]) if len(c5_s) >= 10 else 0.0
+        sma10_target = snap_price_to_krx_tick(s10_val) if (np.isfinite(s10_val) and s10_val > 0) else 0.0
+        c_snapped = snap_price_to_krx_tick(live_px)
+        if sma10_target > 0 and c_snapped > 0:
+            sma10_target = min(sma10_target, c_snapped)
+
+        m5_gc_idx = len(df5_w) - 1 - bars_5
+        h60_gc_idx = len(df60_w) - 1 - bars_60
+        m5_key_series = cls._extract_5m_bucket_keys(df5_w.iloc[[m5_gc_idx]]) if not df5_w.empty else pd.Series([], dtype="string")
+        m5_gc_key = str(m5_key_series.iloc[-1]).strip() if (not m5_key_series.empty and str(m5_key_series.iloc[-1]).strip()) else f"idx5:{m5_gc_idx}"
+        h60_gc_key = (
+            str(df60_w["time"].iloc[h60_gc_idx]).strip().replace(" ", "_")
+            if ("time" in df60_w.columns and str(df60_w["time"].iloc[h60_gc_idx]).strip())
+            else f"idx60:{h60_gc_idx}"
+        )
+        gc_key = f"H60_VWAP_M5_TEMA_GC|{m5_gc_key}|{h60_gc_key}"
+        vwap_gap_pct = ((live_px - vw) / vw) * 100.0
+        msg = (
+            f"60분봉 테마10-60 GC({bars_60}봉전, T10:{h60_t10:,.1f}>=T60:{h60_t60:,.1f}) + "
+            f"VWAP상단({live_px:,.0f}>{vw:,.0f}, +{vwap_gap_pct:.2f}%) + "
+            f"5분봉 테마10-60 GC({bars_5}봉전, T10:{m5_t10:,.1f}>T60:{m5_t60:,.1f})"
+        )
+        return True, msg, gc_key, sma10_target
+
     def _evaluate_entry_formula(
         self,
         df_120t: Optional[pd.DataFrame],
@@ -4044,8 +4374,23 @@ class Scalp120tBot:
         now_time: Optional[dtime] = None,
         df_5m: Optional[pd.DataFrame] = None,
         now_dt: Optional[datetime] = None,
+        df_60m: Optional[pd.DataFrame] = None,
+        vwap_val: float = 0.0,
+        df_1m: Optional[pd.DataFrame] = None,
     ) -> Tuple[bool, str, str, float]:
         """설정된 진입 수식(entry_formula)에 따라 필터2 매수 신호를 판정합니다."""
+        if self.entry_formula == "h60_vwap_m5_tema_gc":
+            df5_target = df_5m if df_5m is not None else df_120t
+            return self.evaluate_60m_vwap_5m_tema_gc_entry(
+                df_60m=df_60m,
+                df_5m=df5_target,
+                vwap_val=vwap_val,
+                current_price=current_price,
+                df_1m=df_1m,
+                now_dt=now_dt,
+                h60_lookback_bars=self.h60_gc_lookback_bars,
+                m5_lookback_bars=self.m5_gc_lookback_bars,
+            )
         if self.entry_formula == "5m_3pct_high_break":
             df_target = df_5m if df_5m is not None else df_120t
             return self.evaluate_5m_3pct_high_break_entry(
@@ -4855,36 +5200,38 @@ class Scalp120tBot:
         today_ymd = now_dt.strftime("%Y%m%d")
         fails: List[str] = []
 
-        # 1) 주력 차트 중기 추세 정배열 (SMA60 > SMA120) 필수 — 역배열 데드캣 바운스 차단
-        tf_lbl = "5분봉" if self.chart_timeframe == "5m" else "120틱"
-        df120 = _normalize_candle_df(df_120t)
-        if df120.empty or "close" not in df120.columns:
-            fails.append(f"{tf_lbl} 차트 미형성")
-        else:
-            c120 = pd.to_numeric(df120["close"], errors="coerce").dropna().astype(float).reset_index(drop=True)
-            c120 = c120[c120 > 0]
-            if len(c120) < 120:
-                fails.append(f"{tf_lbl} 봉 부족({len(c120)}<120)")
+        # 1) 주력 차트 중기 추세 정배열 (SMA60 > SMA120) — 60분봉 TEMA10-60 전략은 60분봉 정배열로 대체
+        if self.entry_formula != "h60_vwap_m5_tema_gc":
+            tf_lbl = "5분봉" if self.chart_timeframe == "5m" else "120틱"
+            df120 = _normalize_candle_df(df_120t)
+            if df120.empty or "close" not in df120.columns:
+                fails.append(f"{tf_lbl} 차트 미형성")
             else:
-                if price > 0:
-                    c120.iloc[-1] = float(price)
-                s60 = float(c120.rolling(60).mean().iloc[-1])
-                s120 = float(c120.rolling(120).mean().iloc[-1])
-                if (not np.isfinite(s60)) or (not np.isfinite(s120)) or s60 <= s120:
-                    fails.append(f"중기역배열(SMA60:{s60:,.1f}<=SMA120:{s120:,.1f})")
+                c120 = pd.to_numeric(df120["close"], errors="coerce").dropna().astype(float).reset_index(drop=True)
+                c120 = c120[c120 > 0]
+                if len(c120) < 120:
+                    fails.append(f"{tf_lbl} 봉 부족({len(c120)}<120)")
+                else:
+                    if price > 0:
+                        c120.iloc[-1] = float(price)
+                    s60 = float(c120.rolling(60).mean().iloc[-1])
+                    s120 = float(c120.rolling(120).mean().iloc[-1])
+                    if (not np.isfinite(s60)) or (not np.isfinite(s120)) or s60 <= s120:
+                        fails.append(f"중기역배열(SMA60:{s60:,.1f}<=SMA120:{s120:,.1f})")
 
         # 2) 일중 VWAP 상단 안착 필수
         if vwap_val <= 0.0:
             fails.append("당일VWAP 미형성")
-        elif price <= vwap_val * 1.001:
-            fails.append(f"VWAP하단({price:,.0f}<=VWAP:{vwap_val:,.0f}+0.1%)")
+        elif price <= vwap_val * (1.0 if self.entry_formula == "h60_vwap_m5_tema_gc" else 1.001):
+            fails.append(f"VWAP하단({price:,.0f}<=VWAP:{vwap_val:,.0f})")
 
-        # 3) 전일 종가 대비 당일 상승 탄력 (+first_buy_min_day_ret_pct% 이상)
-        prev_close = self._extract_prev_close(df_daily, today_ymd)
-        if prev_close > 0.0:
-            day_ret = ((price - prev_close) / prev_close) * 100.0
-            if day_ret < self.first_buy_min_day_ret_pct:
-                fails.append(f"당일상승탄력부족({day_ret:+.2f}%<+{self.first_buy_min_day_ret_pct:g}%)")
+        # 3) 전일 종가 대비 당일 상승 탄력 (60분봉+VWAP 모드는 60m·VWAP 돌파가 대체)
+        if self.entry_formula != "h60_vwap_m5_tema_gc":
+            prev_close = self._extract_prev_close(df_daily, today_ymd)
+            if prev_close > 0.0:
+                day_ret = ((price - prev_close) / prev_close) * 100.0
+                if day_ret < self.first_buy_min_day_ret_pct:
+                    fails.append(f"당일상승탄력부족({day_ret:+.2f}%<+{self.first_buy_min_day_ret_pct:g}%)")
 
         # 4) 5분 캔들 위치 (장대 윗꼬리·5분 저점 이탈 회피)
         if q_metrics.get("has_candle_shape"):
@@ -4942,6 +5289,7 @@ class Scalp120tBot:
         require_condition_pick: bool = True,
         market: Optional[str] = None,
         df_5m: Optional[pd.DataFrame] = None,
+        df_60m: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
         """조건검색 편입 후보 종목에 대한 시장 지수 필터 + 3중 진입 필터 종합 판정."""
         cc = normalize_code(code)
@@ -5019,6 +5367,11 @@ class Scalp120tBot:
             df_signal = df_5m if df_5m is not None else self._get_5m_df(cc)
         else:
             df_signal = df_120t
+        df_60m_sig = (
+            df_60m
+            if df_60m is not None
+            else (self._get_60m_df(cc, df_5m=df_signal) if self.entry_formula == "h60_vwap_m5_tema_gc" else None)
+        )
 
         vwap_val, ma60_val, low_5m_val = self._compute_overheat_metrics(
             cc, df_120t=df_signal, df_1m=df_1m, now_dt=now, now_ts=ts
@@ -5036,7 +5389,7 @@ class Scalp120tBot:
         )
         gate_chase_mult = (1.0 + self.max_gate_chase_pct / 100.0) if self.max_gate_chase_pct > 0.0 else 0.0
         f1_chase_ok = not (gate_price > 0 and gate_chase_mult > 0.0 and price > gate_price * gate_chase_mult)
-        f1_ok = bool(gate_ok and f1_chase_ok)
+        f1_ok = bool(gate_ok and f1_chase_ok) if self.enable_macro_gate_filter else True
         if gate_ok and gate_price > 0:
             ref_gate_px = gate_price
         elif macro_gate_vals:
@@ -5052,6 +5405,9 @@ class Scalp120tBot:
             now_time=now.time(),
             df_5m=df_signal if self.chart_timeframe == "5m" else None,
             now_dt=now,
+            df_60m=df_60m_sig,
+            vwap_val=vwap_val,
+            df_1m=df_1m,
         )
         eff_vwap_disp_pct = (
             self.max_vwap_disp_pct + self.f2_signal_vwap_bonus_pct
@@ -5112,7 +5468,7 @@ class Scalp120tBot:
                 "reason": reason_out,
             }
 
-        if not gate_ok:
+        if self.enable_macro_gate_filter and (not gate_ok):
             reason_out = f"[필터1 미달] {gate_msg}"
             self._log_filter_reject(cc, name, "필터1 미달", gate_msg, now_ts=ts)
             self._log_decision_summary(
@@ -5124,7 +5480,7 @@ class Scalp120tBot:
             )
             return {"should_buy": False, "code": cc, "reason": reason_out}
 
-        if not f1_chase_ok:
+        if (self.enable_macro_gate_filter or self.max_gate_chase_pct > 0.0) and (not f1_chase_ok):
             chase_limit_px = gate_price * gate_chase_mult if gate_chase_mult > 0.0 else gate_price
             chase_msg = f"관문선 추격 상한 초과({price:,.0f} > {chase_limit_px:,.0f}, +{self.max_gate_chase_pct:g}%)"
             reason_out = f"[필터1 미달] {chase_msg}"
@@ -5151,7 +5507,7 @@ class Scalp120tBot:
             return {"should_buy": False, "code": cc, "reason": reason_out}
 
         if is_f2_dup:
-            dup_msg = f"동일 SMA10×WMA5-20 진입 파동 기매매({entry_gc_key})"
+            dup_msg = f"동일 매수 신호 파동 기매매({entry_gc_key})"
             reason_out = f"[필터2 중복차단] {dup_msg}"
             self._log_filter_reject(cc, name, "필터2 중복차단", dup_msg, now_ts=ts)
             self._log_decision_summary(
@@ -5307,14 +5663,12 @@ class Scalp120tBot:
                     "reason": reason_out,
                 }
 
-        # 4.8) 필터2 통과 후 최종 진입 전 역배열 차단 (SMA10 < SMA60)
+        # 4.8) 필터2 통과 후 최종 진입 전 역배열 차단 (5m TEMA 모드는 TEMA10 < TEMA60, 기존은 SMA10 < SMA60)
         if self.block_reverse_alignment:
-            _, s10_s_chk, s60_s_chk, _ = self._extract_sma10_60_series(df_signal, cur_px=price)
-            if s10_s_chk is not None and s60_s_chk is not None and len(s10_s_chk) > 0:
-                s10_chk = float(s10_s_chk.iloc[-1])
-                s60_chk = float(s60_s_chk.iloc[-1])
-                if np.isfinite(s10_chk) and np.isfinite(s60_chk) and s60_chk > 0 and s10_chk < s60_chk:
-                    rev_msg = f"역배열 차단: SMA10({s10_chk:,.1f}) < SMA60({s60_chk:,.1f})"
+            if self.entry_formula == "h60_vwap_m5_tema_gc" or self.exit_mode_config == "5m_tema10_60_dc":
+                td = self._eval_5m_tema10_60_details(df_signal, cur_px=price)
+                if td.get("is_bull_now") is False:
+                    rev_msg = f"역배열 차단: TEMA10({td.get('t10', 0.0):,.1f}) < TEMA60({td.get('t60', 0.0):,.1f})"
                     self._log_filter_reject(cc, name, "필터6 역배열차단", rev_msg, now_ts=ts)
                     self._log_decision_summary(
                         status="REJECT", code=cc, name=name, price=price,
@@ -5324,6 +5678,22 @@ class Scalp120tBot:
                         block_reason=rev_msg, reject_stage="F6_REVERSE_ALIGN", now_ts=ts,
                     )
                     return {"should_buy": False, "code": cc, "reverse_align_blocked": True, "reason": rev_msg}
+            else:
+                _, s10_s_chk, s60_s_chk, _ = self._extract_sma10_60_series(df_signal, cur_px=price)
+                if s10_s_chk is not None and s60_s_chk is not None and len(s10_s_chk) > 0:
+                    s10_chk = float(s10_s_chk.iloc[-1])
+                    s60_chk = float(s60_s_chk.iloc[-1])
+                    if np.isfinite(s10_chk) and np.isfinite(s60_chk) and s60_chk > 0 and s10_chk < s60_chk:
+                        rev_msg = f"역배열 차단: SMA10({s10_chk:,.1f}) < SMA60({s60_chk:,.1f})"
+                        self._log_filter_reject(cc, name, "필터6 역배열차단", rev_msg, now_ts=ts)
+                        self._log_decision_summary(
+                            status="REJECT", code=cc, name=name, price=price,
+                            gate_diff_pct=gate_diff_pct, f1_ok=f1_ok,
+                            f2_detail=f2_msg, f2_ok=f2_ok,
+                            rvp60=rvp60, accel3s=accel3s, net3m=net3m, f3_ok=f3_ok,
+                            block_reason=rev_msg, reject_stage="F6_REVERSE_ALIGN", now_ts=ts,
+                        )
+                        return {"should_buy": False, "code": cc, "reverse_align_blocked": True, "reason": rev_msg}
 
         # 4.9) 첫 매수 이후에도 공통 수급 검사: 3분 순매수 > 0 & RVP60 >= 100%
         if self.require_flow_all_trades:
@@ -5450,7 +5820,8 @@ class Scalp120tBot:
             "ob_pressure": q_metrics.get("ob_pressure"),
             "filter_msg": trigger_tag,
             "reason": (
-                f"✅ {gate_msg} + {trigger_tag} + RVP60={f3_info.get('rvp_60s')}% / "
+                f"✅ {((gate_msg + ' + ') if (self.enable_macro_gate_filter and gate_ok) else '')}{trigger_tag} + "
+                f"RVP60={f3_info.get('rvp_60s')}% / "
                 f"3초가속={f3_info.get('accel_3s')} / 품질={q_metrics.get('quality_score')} | "
                 f"{target_note} | 손절선:{entry_stop_price:,.0f}원"
             ),
@@ -6294,40 +6665,12 @@ class Scalp120tBot:
             "t60": 0.0,
             "bar_key": "",
         }
-        df_work = _normalize_candle_df(df_5m)
-        if df_work.empty or "close" not in df_work.columns or len(df_work) < 62:
+        df_work, close_s, t10_s, t60_s = cls._prepare_tema10_60_series(df_5m, cur_px=cur_px, bucket_hours=False)
+        if t10_s is None or t60_s is None:
             return out
 
-        df_work = df_work.copy()
-        if cur_px and cur_px > 0:
-            has_forming_col = "is_forming" in df_work.columns
-            last_is_closed = (
-                has_forming_col
-                and pd.notna(df_work["is_forming"].iloc[-1])
-                and (not bool(df_work["is_forming"].iloc[-1]))
-            )
-            if last_is_closed:
-                last_close = float(pd.to_numeric(pd.Series([df_work["close"].iloc[-1]]), errors="coerce").iloc[0] or 0.0)
-                if abs(last_close - float(cur_px)) > 1e-9:
-                    synth = df_work.iloc[[-1]].copy()
-                    synth.iat[0, synth.columns.get_loc("close")] = float(cur_px)
-                    synth.iat[0, synth.columns.get_loc("is_forming")] = True
-                    df_work = pd.concat([df_work, synth], ignore_index=True)
-            else:
-                df_work.iat[-1, df_work.columns.get_loc("close")] = float(cur_px)
-
-        close_num = pd.to_numeric(df_work["close"], errors="coerce")
-        valid_mask = close_num.notna() & (close_num > 0)
-        if int(valid_mask.sum()) < 62:
-            return out
-
-        df_work = df_work.loc[valid_mask].reset_index(drop=True)
-        close_s = close_num.loc[valid_mask].astype(float).reset_index(drop=True)
         if "is_forming" in df_work.columns and pd.notna(df_work["is_forming"].iloc[-1]):
             out["is_forming_bar"] = bool(df_work["is_forming"].iloc[-1])
-
-        t10_s = calc_tema(close_s, 10)
-        t60_s = calc_tema(close_s, 60)
         cur_t10, prev_t10 = float(t10_s.iloc[-1]), float(t10_s.iloc[-2])
         cur_t60, prev_t60 = float(t60_s.iloc[-1]), float(t60_s.iloc[-2])
         if np.isfinite(cur_t10) and np.isfinite(cur_t60) and cur_t60 > 0:
@@ -7174,7 +7517,9 @@ class Scalp120tBot:
         ])
         leader_desc = f"ON(조건Top1집중,교체{self.leader_switch_margin:.2f}x/+40)" if self.top1_leader_only else "OFF(다중평가)"
         fb_desc = "ON(첫매수무패가드)" if self.strict_first_buy else "OFF"
-        if self.entry_formula == "5m_3pct_high_break":
+        if self.entry_formula == "h60_vwap_m5_tema_gc":
+            formula_desc = f"60분봉테마10>=60({self.h60_gc_lookback_bars}봉GC)+VWAP위+5분봉테마10-60GC({self.m5_gc_lookback_bars}봉)"
+        elif self.entry_formula == "5m_3pct_high_break":
             formula_desc = "5분봉3%+기준봉->하락후고가돌파"
         elif self.entry_formula == "5m_gijun_tema":
             formula_desc = (
@@ -7185,7 +7530,11 @@ class Scalp120tBot:
             formula_desc = f"TEMA{self.tema_turn_period}+파란화살표(<={self.entry_signal_cutoff_time.strftime('%H:%M')})"
         else:
             formula_desc = "기존F2(WMA5-20/SMA20/60전환)"
-        rev_desc = "차단(S10<S60)" if self.block_reverse_alignment else "허용"
+        rev_desc = (
+            ("차단(T10<T60)" if (self.entry_formula == "h60_vwap_m5_tema_gc" or self.exit_mode_config == "5m_tema10_60_dc") else "차단(S10<S60)")
+            if self.block_reverse_alignment
+            else "허용"
+        )
         flow_desc = f"전매매(순매수>0&RVP>={self.flow_min_rvp_60s:g}%)" if self.require_flow_all_trades else "첫매수만"
         bot_tf_tag = "5분봉" if self.chart_timeframe == "5m" else "120틱"
         logger.info(
@@ -7313,8 +7662,12 @@ def main() -> None:
     parser.add_argument("--no-strict-first-buy", action="store_true", help="첫 번째 매매(trade_count=0) 고확신 무패 가드 해제")
     parser.add_argument("--leader-switch-margin", type=float, default=1.25, help="순환매 중 대장주 교체 압도 배수(기본 1.25)")
     parser.add_argument("--chart-timeframe", choices=["5m", "120t"], default="5m", help="주력 매매 차트 타임프레임(5m=5분봉 메인, 120t=120틱)")
-    parser.add_argument("--entry-formula", choices=["5m_3pct_high_break", "5m_gijun_tema", "tema_blue", "legacy"], default="5m_3pct_high_break", help="매수 진입 수식 선택(5m_3pct_high_break=5분봉 3%%+ 기준봉 하락후 고가돌파, 5m_gijun_tema=5분봉 기준선-관문선 이격+TEMA90전환, tema_blue=연두삼각형 TEMA90+파란화살표, legacy=기존 3중수식)")
+    parser.add_argument("--entry-formula", choices=["h60_vwap_m5_tema_gc", "5m_3pct_high_break", "5m_gijun_tema", "tema_blue", "legacy"], default="h60_vwap_m5_tema_gc", help="매수 진입 수식 선택(h60_vwap_m5_tema_gc=60분봉 테마10>=60 5봉GC+VWAP위+5분봉 테마10-60GC, 5m_3pct_high_break=5분봉 3%%+ 기준봉 하락후 고가돌파, 5m_gijun_tema=5분봉 기준선-관문선 이격+TEMA90전환, tema_blue=연두삼각형 TEMA90+파란화살표, legacy=기존 3중수식)")
     parser.add_argument("--exit-mode", choices=["auto", "5m_tema10_60_dc", "5m_gijun_cross", "120t_sma10_60_dc"], default="auto", help="매도 청산 수식 선택(auto=수식별 기본매도, 5m_tema10_60_dc=5분봉 테마 10-60 데드크로스)")
+    parser.add_argument("--h60-gc-lookback", type=int, default=5, help="60분봉 테마10-60 골든크로스 허용 최근 봉 수(기본 5)")
+    parser.add_argument("--m5-gc-lookback", type=int, default=1, help="5분봉 테마10-60 골든크로스 허용 최근 봉 수(기본 1)")
+    parser.add_argument("--enable-macro-gate-filter", action="store_true", help="2분봉/일봉 급등관문선(필터1) 진입 차단 강제 활성화")
+    parser.add_argument("--disable-macro-gate-filter", action="store_true", help="2분봉/일봉 급등관문선(필터1) 진입 차단 해제")
     parser.add_argument("--gate-p1", type=int, default=5, help="관문선 TEMA1 기간(기본 5)")
     parser.add_argument("--gate-p2", type=int, default=20, help="관문선 TEMA2 기간(기본 20)")
     parser.add_argument("--tema-turn-period", type=int, default=90, help="연두삼각형 Sm60 TEMA 기간(기본 90)")
@@ -7411,6 +7764,9 @@ def main() -> None:
             chart_timeframe=args.chart_timeframe,
             entry_formula=args.entry_formula,
             exit_mode=args.exit_mode,
+            h60_gc_lookback_bars=args.h60_gc_lookback,
+            m5_gc_lookback_bars=args.m5_gc_lookback,
+            enable_macro_gate_filter=(True if args.enable_macro_gate_filter else (False if args.disable_macro_gate_filter else None)),
             gate_tema_p1=args.gate_p1,
             gate_tema_p2=args.gate_p2,
             tema_turn_period=args.tema_turn_period,

@@ -43,6 +43,8 @@ class _DummyAPI:
         self.orderable_cash = float(orderable_cash)
         self.prices = {}
         self.daily_dfs = {}
+        self.m60_dfs = {}
+        self.m30_dfs = {}
         self.m5_dfs = {}
         self.m2_dfs = {}
         self.m1_dfs = {}
@@ -70,6 +72,12 @@ class _DummyAPI:
 
     def get_daily_candles(self, code: str) -> pd.DataFrame:
         return self.daily_dfs.get(code, pd.DataFrame())
+
+    def get_60m_candles(self, code: str) -> pd.DataFrame:
+        return self.m60_dfs.get(code, pd.DataFrame())
+
+    def get_30m_candles(self, code: str) -> pd.DataFrame:
+        return self.m30_dfs.get(code, pd.DataFrame())
 
     def get_5m_candles(self, code: str) -> pd.DataFrame:
         return self.m5_dfs.get(code, pd.DataFrame())
@@ -3744,8 +3752,11 @@ class TestScalp120tBot(unittest.TestCase):
                 log_dir=os.path.join(tmp_def, "logs"),
             )
             self.assertEqual(bot_def.chart_timeframe, "5m")
-            self.assertEqual(bot_def.entry_formula, "5m_3pct_high_break")
+            self.assertEqual(bot_def.entry_formula, "h60_vwap_m5_tema_gc")
             self.assertEqual(bot_def.exit_mode_config, "5m_tema10_60_dc")
+            self.assertFalse(bot_def.enable_macro_gate_filter)
+            self.assertEqual(bot_def.h60_gc_lookback_bars, 5)
+            self.assertEqual(bot_def.m5_gc_lookback_bars, 1)
             self.assertEqual(bot_def.gate_tema_p1, 5)
             self.assertEqual(bot_def.gate_tema_p2, 20)
             self.assertEqual(bot_def.tema_turn_period, 90)
@@ -4235,6 +4246,7 @@ class TestScalp120tBot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bot = Scalp120tBot(
                 api=api,
+                entry_formula="5m_3pct_high_break",
                 enable_ws=False,
                 enable_strength_worker=False,
                 strict_first_buy=False,
@@ -4343,6 +4355,218 @@ class TestScalp120tBot(unittest.TestCase):
             self.assertIsNotNone(exit_res, "5분봉 TEMA10-60 데드크로스 청산이 발동해야 함")
             self.assertIn("TEMA10_60_DC", str(exit_res.get("exit_type") or ""))
             self.assertIsNone(bot.state.get("position"))
+
+    def test_43_h60_tema10_60_vwap_m5_tema10_60_gc_entry_and_dc_exit(self):
+        """60분봉 TEMA10>=TEMA60(5봉 이내 GC) + VWAP 상단 + 5분봉 TEMA10-60 GC 매수 및 5분봉 TEMA10-60 DC 매도 통합 검증."""
+        from execution.indicators import calculate_tema
+
+        def _make_gc_series(anchor_gc_dt: datetime, step_min: int) -> tuple:
+            # 60봉 횡보(13,000) -> 12봉 급락(10,000: 확실한 TEMA10<TEMA60 역배열) -> 반등(TEMA10 x TEMA60 골든크로스)
+            closes = (
+                [13000.0] * 60
+                + [10000.0] * 12
+                + [10150.0 + 220.0 * i for i in range(20)]
+            )
+            tmp_s = pd.Series(closes, dtype=float)
+            t10 = calculate_tema(tmp_s, 10)
+            t60 = calculate_tema(tmp_s, 60)
+            gc_indices = [
+                k for k in range(62, len(closes))
+                if float(t10.iloc[k - 1]) <= float(t60.iloc[k - 1]) and float(t10.iloc[k]) > float(t60.iloc[k])
+            ]
+            self.assertTrue(gc_indices, "테스트 시계열에 TEMA10-60 골든크로스가 포함되어야 함")
+            gc_idx = gc_indices[-1]
+            rows = []
+            for i, c in enumerate(closes):
+                ts_i = anchor_gc_dt + timedelta(minutes=step_min * (i - gc_idx))
+                rows.append({
+                    "time": ts_i.strftime("%Y-%m-%d %H:%M:%S"),
+                    "open": float(c * 0.996),
+                    "high": float(c * 1.005),
+                    "low": float(c * 0.995),
+                    "close": float(c),
+                    "volume": 20000 + i * 200,
+                })
+            df_all = pd.DataFrame(rows)
+            return df_all, gc_idx
+
+        t_gc_dt = datetime(2026, 12, 15, 11, 10, 0)
+        df60_all, gc60_idx = _make_gc_series(datetime(2026, 12, 15, 11, 0, 0), step_min=60)
+        df5_all, gc5_idx = _make_gc_series(t_gc_dt, step_min=5)
+
+        df60_0 = df60_all.iloc[: gc60_idx + 1].copy()   # 0봉전 GC
+        df60_5 = df60_all.iloc[: gc60_idx + 6].copy()   # 5봉전 GC (허용 상한)
+        df60_6 = df60_all.iloc[: gc60_idx + 7].copy()   # 6봉전 GC (초과 차단)
+        df60_rev = df60_all.iloc[: gc60_idx].copy()     # 역배열 (TEMA10 <= TEMA60)
+
+        df5_0 = df5_all.iloc[: gc5_idx + 1].copy()      # 5분봉 0봉전 GC
+        df5_1 = df5_all.iloc[: gc5_idx + 2].copy()      # 5분봉 1봉전 GC (허용)
+        df5_2 = df5_all.iloc[: gc5_idx + 3].copy()      # 5분봉 2봉전 (만료)
+
+        t_gc5_dt = pd.to_datetime(df5_0["time"].iloc[-1]).to_pydatetime()
+        entry_px = float(df5_0["close"].iloc[-1])
+        df60_0_cur = df60_0.copy()
+        df60_0_cur.iloc[-1, df60_0_cur.columns.get_loc("time")] = t_gc5_dt.strftime("%Y-%m-%d %H:00:00")
+        df60_0_cur.iloc[-1, df60_0_cur.columns.get_loc("close")] = entry_px
+        vwap_good = round(entry_px * 0.98, 1)
+        vwap_high = round(entry_px * 1.02, 1)
+
+        # 1) 단독 수식 경계값 검증
+        ok_0, msg_0, gc_key_0, s10_px = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_0_cur, df5_0, vwap_val=vwap_good, current_price=entry_px, now_dt=t_gc5_dt,
+        )
+        self.assertTrue(ok_0, msg_0)
+        self.assertIn("60분봉 테마10-60 GC", msg_0)
+        self.assertIn("VWAP상단", msg_0)
+        self.assertIn("5분봉 테마10-60 GC", msg_0)
+        self.assertTrue(gc_key_0.startswith("H60_VWAP_M5_TEMA_GC|"))
+        self.assertGreater(s10_px, 0.0)
+
+        # 60분봉 5봉전 통과 / 6봉전 거절 / 역배열 거절
+        df60_5_cur = df60_5.copy()
+        df60_5_cur.iloc[-1, df60_5_cur.columns.get_loc("time")] = t_gc5_dt.strftime("%Y-%m-%d %H:00:00")
+        px_60_5 = float(df60_5_cur["close"].iloc[-1])
+        ok_60_5, msg_60_5, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_5_cur, df5_0, vwap_val=vwap_good, current_price=px_60_5, now_dt=t_gc5_dt,
+        )
+        self.assertTrue(ok_60_5, msg_60_5)
+
+        df60_6_cur = df60_6.copy()
+        df60_6_cur.iloc[-1, df60_6_cur.columns.get_loc("time")] = t_gc5_dt.strftime("%Y-%m-%d %H:00:00")
+        px_60_6 = float(df60_6_cur["close"].iloc[-1])
+        ok_60_6, msg_60_6, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_6_cur, df5_0, vwap_val=vwap_good, current_price=px_60_6, now_dt=t_gc5_dt,
+        )
+        self.assertFalse(ok_60_6)
+        self.assertIn("5봉 이내 골든크로스 없음", msg_60_6)
+
+        df60_rev_cur = df60_all.iloc[: gc60_idx - 2].copy()
+        df60_rev_cur.iloc[-1, df60_rev_cur.columns.get_loc("time")] = t_gc5_dt.strftime("%Y-%m-%d %H:00:00")
+        px_60_rev = float(df60_rev_cur["close"].iloc[-1])
+        ok_60_rev, msg_60_rev, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_rev_cur, df5_0, vwap_val=vwap_good, current_price=px_60_rev, now_dt=t_gc5_dt,
+        )
+        self.assertFalse(ok_60_rev)
+        self.assertIn("60분봉 테마10-60 조건 미충족", msg_60_rev)
+
+        # VWAP 하단 / 미산출 거절
+        ok_vw_fail, msg_vw_fail, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_0_cur, df5_0, vwap_val=vwap_high, current_price=entry_px, now_dt=t_gc5_dt,
+        )
+        self.assertFalse(ok_vw_fail)
+        self.assertIn("VWAP 하단", msg_vw_fail)
+
+        ok_vw_none, msg_vw_none, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_0_cur, df5_0, vwap_val=0.0, current_price=entry_px, now_dt=t_gc5_dt,
+        )
+        self.assertFalse(ok_vw_none)
+        self.assertIn("당일 VWAP 미산출", msg_vw_none)
+
+        # 5분봉 1봉전 허용 + 동일 gc_key 유지, 2봉전 거절
+        px_1 = float(df5_1["close"].iloc[-1])
+        ok_5_1, msg_5_1, gc_key_1, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_0_cur, df5_1, vwap_val=vwap_good, current_price=px_1, now_dt=t_gc5_dt + timedelta(minutes=5),
+        )
+        self.assertTrue(ok_5_1, msg_5_1)
+        self.assertEqual(gc_key_0, gc_key_1)
+
+        px_2 = float(df5_2["close"].iloc[-1])
+        ok_5_2, msg_5_2, _, _ = Scalp120tBot.evaluate_60m_vwap_5m_tema_gc_entry(
+            df60_0_cur, df5_2, vwap_val=vwap_good, current_price=px_2, now_dt=t_gc5_dt + timedelta(minutes=10),
+        )
+        self.assertFalse(ok_5_2)
+        self.assertIn("5분봉 테마10-60 골든크로스 대기", msg_5_2)
+
+        # 2) 기본 Scalp120tBot 통합: 2분/일봉 관문선 하단 & 5m SMA60<SMA120(지표 후행)에서도 매수 -> 5m TEMA10-60 DC 매도
+        api = _DummyAPI()
+        api.m60_dfs["294570"] = df60_0_cur.set_index(pd.to_datetime(df60_0_cur["time"]))
+        api.m5_dfs["294570"] = df5_0.set_index(pd.to_datetime(df5_0["time"]))
+        # 2분봉/일봉 관문선이 현재가보다 위에 있어도(과거 고점 관문선) 60분봉+VWAP+5분봉 전략은 차단하지 않아야 함
+        df_daily = _make_gate_above_df(n=40, gate_base=entry_px * 1.10, final_price=entry_px, freq="1D")
+        df_daily.iloc[-2, df_daily.columns.get_loc("close")] = round(entry_px * 0.96, 1)  # 전일 종가 대비 상승(+4.2%)
+        df_2m = _make_gate_above_df(n=40, gate_base=entry_px * 1.05, final_price=entry_px, freq="2min")
+        # 당일 1분봉 VWAP = vwap_good (< entry_px), 전일종가 대비 플러스
+        df_1m_rows = [
+            {"time": f"{t_gc5_dt.strftime('%Y-%m-%d')} 09:00:00", "open": vwap_good, "high": vwap_good, "low": vwap_good, "close": vwap_good, "volume": 100000},
+            {"time": t_gc5_dt.strftime("%Y-%m-%d %H:%M:%S"), "open": entry_px, "high": entry_px, "low": entry_px, "close": entry_px, "volume": 1000},
+        ]
+        df_1m = pd.DataFrame(df_1m_rows)
+        api.daily_dfs["294570"] = df_daily
+        api.m2_dfs["294570"] = df_2m
+        api.m1_dfs["294570"] = df_1m
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = Scalp120tBot(
+                api=api,
+                enable_ws=False,
+                enable_strength_worker=False,
+                state_path=os.path.join(tmp, "s.json"),
+                daily5_state_path=os.path.join(tmp, "d5.json"),
+                daily5_plan_path=os.path.join(tmp, "dp.json"),
+                universe_path=os.path.join(tmp, "u.json"),
+                tick_cache_dir=os.path.join(tmp, "tc"),
+                log_dir=os.path.join(tmp, "logs"),
+            )
+            t_eval = t_gc5_dt + timedelta(seconds=50)
+            bot.on_condition_insert("294570", "Traiding", price_hint=entry_px, name_hint="쿠콘", now_dt=t_eval, now_ts=t_eval.timestamp())
+            _seed_strong_orderflow_and_accel(bot, "294570", price=entry_px, now_dt=t_eval, n_ticks=36)
+
+            res_buy = bot.evaluate_entry_candidate(
+                "294570", "쿠콘", entry_px, None, df_2m, df_daily, df_1m,
+                now_dt=t_eval, now_ts=t_eval.timestamp(),
+            )
+            self.assertTrue(res_buy["should_buy"], res_buy)
+            self.assertEqual(res_buy["entry_gc_key"], gc_key_0)
+
+            pos = bot._enter_position(res_buy, now_dt=t_eval, now_ts=t_eval.timestamp())
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["exit_mode"], "5m_tema10_60_dc")
+            self.assertTrue(bool(pos["tema10_60_armed"]))
+
+            # 진입과 동일 봉 내 즉시 매도 금지
+            self.assertIsNone(
+                bot.evaluate_position_exit(current_price=entry_px * 0.99, now_dt=t_eval, now_ts=t_eval.timestamp() + 10.0)
+            )
+
+            # 이후 5분봉 급락 -> TEMA10 < TEMA60 데드크로스 시 청산
+            drop_start = t_gc5_dt + timedelta(minutes=5)
+            df_dc = df5_0.copy()
+            exit_res = None
+            for step_k in range(12):
+                bar_t = drop_start + timedelta(minutes=5 * step_k)
+                px_drop = round(entry_px - 160.0 * (step_k + 1), 0)
+                df_dc = pd.concat([
+                    df_dc,
+                    pd.DataFrame([{
+                        "time": bar_t.strftime("%Y-%m-%d %H:%M:%S"),
+                        "open": px_drop + 40.0, "high": px_drop + 50.0, "low": px_drop - 20.0, "close": px_drop, "volume": 20000,
+                    }]),
+                ], ignore_index=True)
+                exit_res = bot.evaluate_position_exit(
+                    current_price=px_drop,
+                    now_dt=bar_t,
+                    now_ts=bar_t.timestamp(),
+                    df_5m=df_dc,
+                )
+                if exit_res is not None:
+                    break
+            self.assertIsNotNone(exit_res, "5분봉 TEMA10-60 데드크로스 매도가 발동해야 함")
+            self.assertIsNone(bot.state.get("position"))
+
+            # 동일 진입 파동 중복 매수 차단(F2_DUP) 확인
+            res_dup = bot.evaluate_entry_candidate(
+                "294570", "쿠콘", entry_px, None, df_2m, df_daily, df_1m,
+                now_dt=t_eval, now_ts=t_eval.timestamp(),
+            )
+            self.assertFalse(res_dup["should_buy"])
+            self.assertIn("중복차단", res_dup["reason"])
+
+            # get_60m_candles 미구현 시 30분봉 -> 60분봉 리샘플링 폴백 확인
+            del api.m60_dfs["294570"]
+            bot._m60_cache.clear()
+            api.m30_dfs["294570"] = df60_0_cur.set_index(pd.to_datetime(df60_0_cur["time"]))
+            res_fb = bot._get_60m_df("294570")
+            self.assertGreaterEqual(len(res_fb), 62)
 
 
 if __name__ == "__main__":
